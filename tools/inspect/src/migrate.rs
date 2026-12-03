@@ -10,7 +10,8 @@ use contra_host::state::{Saved, SavedId, SavedPart};
 use contra_library::{Catalog, Prefs, index};
 use serde::{Deserialize, Serialize};
 
-const CONTRA_PLUGIN_ID: &str = "audio.matari.contra-v3";
+/// CONTRA's own plugin ID (`moose.toml`): what its saved states are keyed by.
+const CONTRA_PLUGIN_ID: &str = "io.github.githuhl.contra";
 
 #[derive(Deserialize)]
 struct BatchJob {
@@ -919,7 +920,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn oast_state_matches_contra_v3_hash_and_persist_layout() {
+    fn oast_state_matches_contras_id_hash_and_persist_layout() {
         let saved = Saved::new(vec![SavedPart::new(
             0,
             PathBuf::from("/music/Test.nki"),
@@ -936,7 +937,7 @@ mod tests {
             .get(8..16)
             .and_then(|b| b.try_into().ok())
             .map(u64::from_le_bytes);
-        assert_eq!(hash, Some(0xafec_6cd5_be98_053c));
+        assert_eq!(hash, Some(0xaf24_ed5e_ad0b_3392));
         // Skip header(16) + count(4) + 2*param(24) + extra_len(8) = 52
         let persist_len = blob
             .get(52..60)

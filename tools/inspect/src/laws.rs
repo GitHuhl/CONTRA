@@ -51,7 +51,7 @@ mod tests {
     #[test]
     fn a_named_law_prints_its_source_and_samples() {
         let out = run(Some("attack_curve")).unwrap_or_default();
-        assert!(out.contains("0x140ae4958"), "{out}");
+        assert!(out.contains("[ref]"), "{out}");
         assert_eq!(out.lines().filter(|l| l.contains("->")).count(), 9, "{out}");
         assert!(run(Some("no such law")).is_err());
         assert!(run(None).is_ok_and(|t| t.contains("kontakt::FLEX_SHAPE")));

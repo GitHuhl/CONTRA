@@ -85,6 +85,16 @@ const KEEP_TOOLS: &[&str] = &[
     "tools/vst3-probe/",
     "tools/upstream/",
 ];
+/// More Kontakt test data the tests read: KSP probes with what Kontakt
+/// measured for them, and the KSP-UI probe library.
+const TEST_DATA: &[(&str, &[&str])] = &[
+    ("tools/kontakt-oracle/probes/ksp/", &[".kspp", ".measured"]),
+    ("tools/ksp-ui/probes/", &[".ksp", ".drive", ".measured"]),
+    (
+        "tools/ksp-ui/lib/",
+        &[".nki", ".nkc", ".nkr", ".png", ".txt", ".json"],
+    ),
+];
 const DROP_EXT: &[&str] = &[
     ".py", ".sh", ".lua", ".java", ".mjs", ".js", ".cpp", ".html",
 ];
@@ -131,10 +141,14 @@ fn doomed(rel: &str) -> bool {
         }
     }
     if rel.starts_with("tools/") {
-        // Test data: two Kontakt instruments the format tests load, and the
-        // KSP scripts the compiler's tests run.
+        // Test data: Kontakt instruments the format tests load, the KSP
+        // scripts the compiler's tests run, and what Kontakt measured.
         if (rel.starts_with("tools/kontakt-reference/scenarios/") && rel.ends_with(".nki"))
             || (rel.starts_with("tools/ksp-conformance/cases/") && rel.ends_with(".ksp"))
+            || (rel.starts_with("tools/ksp-conformance/") && rel.ends_with(".json"))
+            || TEST_DATA.iter().any(|(dir, exts)| {
+                rel.starts_with(dir) && exts.iter().any(|e| rel.ends_with(e))
+            })
         {
             return false;
         }

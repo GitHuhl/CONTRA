@@ -1,0 +1,34 @@
+# Kontakt 8.13 at 100 % (shoot.sh, DPI=96), oracle run 2026-11-25, re-measured the same day with
+# $HIDE_WHOLE_CONTROL = 16 and $HIDE_PART_BG = 1 (the first run set 128 and 8; the trace did not
+# change): the callbacks the layers
+# page's clicks and drags ran, in order (one click per case, on the overlap; see gen.py layers()).
+# Cases with no uc line (the hidden panel's button, the lone mouse area's click and drags) heard
+# nothing. CONTRA checks them:
+# crates/app/host/tests/ui.rs (a_click_on_overlapping_controls_reaches_the_one_kontakt_picked).
+pc
+ucs,32771
+uc,db,1,0,0,0
+ucs,32772
+uc,fa,1,0,0,0
+ucs,32774
+uc,ga,1,0,0,0
+ucs,32776
+uc,ta,1,0,0,0
+ucs,32778
+uc,la,1,0,0,0
+ucs,32780
+uc,ha,1,0,0,0
+ucs,32783
+uc,pb,1,0,0,0
+ucs,32785
+uc,mb,1,0,0,0
+ucs,32788
+uc,pzo,1,0,0,0
+ucs,32791
+uc,cout,1,0,0,0
+ucs,32794
+uc,cbo,1,0,0,0
+ucs,32800
+uc,nout,1,0,0,0
+ucs,32801
+uc,nbo,1,0,0,0
