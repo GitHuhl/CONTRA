@@ -243,7 +243,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         // The slot the editor opens on: its choice between the pages above.
-        let shown = contra_host::view::View::of(&loaded.faces, &loaded.pages, &engine, Some(&path));
+        let shown = contra_host::view::View::of(&loaded.faces, &engine, Some(&path));
         if let Some(view) = shown {
             println!(
                 "{{\"name\":{:?},\"editor_slot\":{}}}",

@@ -4,15 +4,13 @@
 //! many frames its motion runs before the editor is idle again (and stops
 //! drawing). `cargo run --release -p contra-ui --example app_shot -- <out>`
 
-use std::collections::BTreeMap;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use contra_ui::Pictures;
 use contra_ui::app::{
-    self, Action, App, Envelope, Face, Filter, Format, Library, Part, PartTab, Pass, Sound, Stats,
-    Zone,
+    self, Action, App, Envelope, Filter, Format, Library, Part, PartTab, Pass, Sound, Stats, Zone,
 };
 use morf::prelude::{Buttons, Input, Point, PointerInput, Size, Ui};
 
@@ -78,26 +76,6 @@ impl Shot {
             .frame(r.el, Some(size), input, 1. / 60.)
             .map_err(|e| format!("{e:?}"))?;
         Ok((t.elapsed_us(), f.animating || decoding))
-    }
-
-    fn wait_pictures(&mut self) -> Result<(), Box<dyn Error>> {
-        let deadline = Instant::now() + std::time::Duration::from_secs(15);
-        loop {
-            let (_, animating) = self.frame(Input::default())?;
-            let pending = self
-                .app
-                .parts
-                .iter()
-                .filter_map(|p| p.face.as_ref())
-                .any(|f| f.pictures.pending() > 0);
-            if !pending && !animating {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                return Ok(());
-            }
-            std::thread::yield_now();
-        }
     }
 
     /// Frames until nothing moves: the ones an action costs after it.
@@ -214,7 +192,6 @@ fn specimen() -> App {
             library("Areia", Format::Kontakt, &["01 Areia - 16 Violins - Core Techniques", "02 Areia - 12 Violas"], false),
             library("Conflux", Format::Kontakt, &["Conflux"], true),
             library("Una Corda", Format::Kontakt, &["Una Corda Cotton", "Una Corda Felt"], false),
-            library("Falcon Factory", Format::Uvi, &["Analog Pad", "Glass Keys"], false),
         ],
         recent: vec![(0, 0), (2, 0), (4, 0)],
         stats: Stats { cpu: 3., peak: 9., voices: 12, ram_mb: 412, samples_mb: 180, disk_mbs: 1.4, cache_mb: 128 },
@@ -274,7 +251,7 @@ fn specimen() -> App {
             built: "2026-11-24 15:30 UTC",
             target: "x86_64-unknown-linux-gnu",
             formats: "CLAP · VST3 · Standalone",
-            changelog: include_str!("../../../../CHANGELOG.md"),
+            changelog: "",
         },
         // Real cover pictures to judge the tiles by: `CONTRA_SHOT_ART` lists
         // PNG paths (`:`-separated), handed out one per library in turn.
@@ -483,105 +460,6 @@ fn parts() -> Vec<Part> {
     ]
 }
 
-fn toontrack_kit_part(preset: &Path) -> Result<Part, Box<dyn Error>> {
-    let tree = contra_face::toontrack::interface(preset, &BTreeMap::new())
-        .ok_or_else(|| format!("no Toontrack kit interface for {}", preset.display()))?;
-    let lib = std::sync::Mutex::new(contra_face::Library::open(preset));
-    let pictures = Pictures::new(Box::new(move |name: &str| lib.lock().ok()?.read(name)));
-    let mut keys: Vec<(u8, u8)> = Vec::new();
-    for &(n, _) in &tree.keybed {
-        if let Some((_, hi)) = keys.last_mut().filter(|(_, hi)| *hi + 1 == n) {
-            *hi = n;
-        } else {
-            keys.push((n, n));
-        }
-    }
-    let name = preset.file_stem().map_or_else(
-        || "Toontrack Kit".into(),
-        |s| s.to_string_lossy().into_owned(),
-    );
-    let library = preset
-        .parent()
-        .and_then(|p| p.parent())
-        .and_then(|p| p.file_name())
-        .map_or_else(|| "Toontrack".into(), |s| s.to_string_lossy().into_owned());
-    Ok(Part {
-        name,
-        library,
-        channel: 1,
-        output: 1,
-        keys,
-        open: true,
-        tab: PartTab::Interface,
-        face: Some(Face {
-            tree,
-            pictures,
-            gesture: Default::default(),
-            meters: Default::default(),
-        }),
-        ..Part::default()
-    })
-}
-
-fn shoot_kit(s: &mut Shot, preset: &Path) -> Result<(), Box<dyn Error>> {
-    let part = toontrack_kit_part(preset)?;
-    let snare_rect = part.face.as_ref().and_then(|f| {
-        let page = f.tree.pages.first()?;
-        let w = f.tree.widgets.iter().find(|w| w.name == "drum_Snare")?;
-        Some((w.rect, page.size))
-    });
-    let swap_snare_idx = part
-        .face
-        .as_ref()
-        .and_then(|f| f.tree.widgets.iter().position(|w| w.name == "swap_Snare"));
-    s.app.parts = vec![part];
-    s.app.view.browser_hidden = true;
-    s.wait_pictures()?;
-    s.save("kit")?;
-
-    // Hover over the snare center to verify highlight overlay renders cleanly.
-    if let Some((rect, page_size)) = snare_rect
-        && let Some(surf) =
-            s.ui.scene()
-                .and_then(|sc| sc.surface(&contra_ui::view::page_surface(0)))
-    {
-        let scale = if page_size.width > 0.0 {
-            surf.frame.size.width / page_size.width
-        } else {
-            1.0
-        };
-        let pt = Point::new(
-            surf.frame.x + (rect.x + rect.width * 0.5) * scale,
-            surf.frame.y + (rect.y + rect.height * 0.5) * scale,
-        );
-        let input = Input {
-            pointer: PointerInput {
-                pos: Some(pt),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        s.frame(input.clone())?;
-        s.frame(input)?;
-        let (w, h) = s.size;
-        let file = s.out.join(format!("kit-hover-{w}.png"));
-        save(&file, w, h, &paint(&s.ui, w, h, s.zoom)?)?;
-        println!("{{\"state\":\"kit-hover\",\"width\":{w},\"shot\":{file:?}}}");
-    }
-
-    // Open the snare swap menu to verify alternatives popup renders cleanly.
-    if let Some(idx) = swap_snare_idx {
-        let menu_id = contra_ui::view::surface(0, idx);
-        if s.click(&menu_id).is_ok() {
-            let (w, h) = s.size;
-            let file = s.out.join(format!("kit-swap-{w}.png"));
-            save(&file, w, h, &paint(&s.ui, w, h, s.zoom)?)?;
-            println!("{{\"state\":\"kit-swap\",\"width\":{w},\"shot\":{file:?}}}");
-        }
-    }
-    Ok(())
-}
-
 fn main() -> Result<(), Box<dyn Error>> {
     let out = PathBuf::from(
         std::env::args_os()
@@ -590,8 +468,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
     std::fs::create_dir_all(&out)?;
     let fit = std::env::var_os("CONTRA_SHOT_FIT").is_some();
-    let kit_preset = std::env::var_os("CONTRA_SHOT_KIT").map(PathBuf::from);
-    let kit_only = std::env::var_os("CONTRA_SHOT_KIT_ONLY").is_some();
     // The smallest window, the default and about 1.8× it.
     let smallest = if fit { (590, 390) } else { (940, 600) };
     for size in [smallest, (1180, 780), (2124, 1404)] {
@@ -608,12 +484,6 @@ fn main() -> Result<(), Box<dyn Error>> {
             out: out.clone(),
             actions: Vec::new(),
         };
-        if kit_only {
-            if let Some(preset) = kit_preset.as_deref() {
-                shoot_kit(&mut s, preset)?;
-            }
-            continue;
-        }
         let t = Instant::now();
         s.frame(Input::default())?;
         println!(
@@ -720,24 +590,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         s.click("browser")?;
         s.save("browser-hidden")?;
         s.click("browser")?;
-        // A tester's counts: the format pills wrap to a second line.
+        // A tester's counts: 176 libraries.
         let one = s.app.libraries.first().cloned().unwrap_or_default();
         s.app.libraries = (0..176)
-            .map(|n| Library {
-                format: if n < 161 {
-                    Format::Kontakt
-                } else {
-                    Format::Uvi
-                },
+            .map(|_| Library {
+                format: Format::Kontakt,
                 ..one.clone()
             })
             .collect();
         s.app.view.library = None;
         s.settle()?;
-        s.save("format-chips")?;
-        if let Some(preset) = kit_preset.as_deref() {
-            shoot_kit(&mut s, preset)?;
-        }
         eprintln!("actions: {:?}", s.actions);
     }
     Ok(())

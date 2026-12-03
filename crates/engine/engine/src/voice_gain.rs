@@ -3,11 +3,11 @@
 
 use std::cell::Cell;
 
-use ir::TableValue::{Inharmonic, ModAmount, ModTune, Phase, PhaseRandom, Position, Warp};
-use ir::{EnvStage as S, RouteLaw as L};
 use contra_ir as ir;
 use contra_stream::Mix;
 use contra_voice::{Ahdsr, Gain, LAGS, Lag, Lags, Read};
+use ir::TableValue::{Inharmonic, ModAmount, ModTune, Phase, PhaseRandom, Position, Warp};
+use ir::{EnvStage as S, RouteLaw as L};
 
 use crate::effects::{self, product};
 use crate::ledger::Note;

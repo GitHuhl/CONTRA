@@ -61,11 +61,6 @@ use contra_stream::StreamClient;
 use contra_time::Frames;
 use contra_voice::{KeyUp, Scratch, Voice, VoiceStart};
 
-pub use fx_types::{EffectRequest, Prepared};
-pub use inspect::{
-    BusRouteObservation, EqRouteObservation, RouteObservation, SharedEffectObservation,
-    VoiceEffectObservation, VoiceObservation,
-};
 pub use contra_effects::response;
 pub use contra_effects::stem;
 pub use contra_events::{Event, HostNote, HostPattern, NoteExpression};
@@ -79,6 +74,11 @@ pub use contra_script_ui::{ENTRY, FIRST_FONT};
 pub use contra_time::SampleTime;
 pub use contra_vm::{Action, Faults, Foreign, Op, Program, Text, Vm, WidgetLook};
 pub use contra_voice::{Ahdsr, Envelope, Loop, Region, RenderMode};
+pub use fx_types::{EffectRequest, Prepared};
+pub use inspect::{
+    BusRouteObservation, EqRouteObservation, RouteObservation, SharedEffectObservation,
+    VoiceEffectObservation, VoiceObservation,
+};
 pub use ledger::NoteRef;
 pub use pgs::PgsBudget;
 pub use plan::{
@@ -97,8 +97,8 @@ pub use zone_commands::detect_sample;
 pub use zone_edits::{Edit, Unpurge, ZoneEdit};
 
 use buses::{BusState, Reroute};
-use group_masks::GroupMasks;
 use contra_behaviour::Behaviour;
+use group_masks::GroupMasks;
 use ledger::{Ledger, Note, Origin, Releases};
 use queue::{EventQueue, Work};
 use script::{CallbackContext, CallbackFrame, Kind, Running};

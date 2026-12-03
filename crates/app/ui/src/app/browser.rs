@@ -208,8 +208,6 @@ fn passes_filter(library: &super::Library, filter: LibraryFilter) -> bool {
 fn format_tag(format: Format) -> &'static str {
     match format {
         Format::Kontakt => "NK",
-        Format::Uvi => "UVI",
-        Format::Toontrack => "SD",
     }
 }
 
@@ -265,41 +263,6 @@ fn shelf_chip(
     .tip(tip)
     .id(id.to_owned());
     (interactive(el), changed)
-}
-
-fn format_chip(
-    ui: &mut Ui,
-    id: &str,
-    label: &str,
-    count: Option<usize>,
-    current: bool,
-) -> (El, bool) {
-    let hit = ui.get(id).activated();
-    let ink = if current {
-        Fill::from(Role::Ink)
-    } else {
-        secondary()
-    };
-    let mut parts = vec![
-        caption(label.to_owned())
-            .text_size(SMALL)
-            .fill(ink)
-            .lines(1),
-    ];
-    parts.extend(count.map(count_badge));
-    let named = count.map_or_else(|| label.to_owned(), |n| format!("{label} ({n})"));
-    let el = row(parts)
-        .gap(TIGHT)
-        .align(Align::Center)
-        .pad((TIGHT * 1.5, TIGHT))
-        .radius(NOTCH)
-        .shrink(0)
-        .fill(Role::Ink.alpha(if current { 0.16 } else { 0.05 }))
-        .focusable()
-        .a11y(A11y::Button)
-        .named(named)
-        .id(id.to_owned());
-    (interactive(el), hit)
 }
 
 fn libraries(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
@@ -447,34 +410,6 @@ fn libraries(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     }
     shelf_row.extend([spacer(), options.el, tiles.el]);
 
-    let format_bar = {
-        let unified = v.library_view == LibraryView::Unified;
-        let (all, hit) = format_chip(ui, "format-All", "All", None, unified);
-        if hit {
-            v.library_view = LibraryView::Unified;
-        }
-        let mut chips = vec![all];
-        for (format, label) in [
-            (Format::Kontakt, "Kontakt"),
-            (Format::Uvi, "Falcon / UVI"),
-            (Format::Toontrack, "Toontrack"),
-        ] {
-            let count = app.libraries.iter().filter(|l| l.format == format).count();
-            let current = !unified && v.format == format;
-            let (chip, hit) =
-                format_chip(ui, &format!("format-{label}"), label, Some(count), current);
-            if hit && !current {
-                (v.library_view, v.format, v.library) = (LibraryView::Separated, format, None);
-            }
-            chips.push(chip);
-        }
-        row(chips)
-            .wrap()
-            .gap(TIGHT * 0.5)
-            .line_gap(TIGHT * 0.5)
-            .align(Align::Center)
-    };
-
     let list = match app.view.shelf {
         Shelf::Recent => recent(ui, app, out),
         Shelf::Favorites => favorites_view(ui, app, out),
@@ -507,7 +442,6 @@ fn libraries(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             .gap(TIGHT)
             .align(Align::Center),
         row(shelf_row).gap(TIGHT).align(Align::Center),
-        format_bar,
     ]
     .gap(TIGHT)
     .pad(kit::edges(SPACE, SPACE, SPACE, SPACE))

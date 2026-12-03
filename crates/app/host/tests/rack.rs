@@ -1459,8 +1459,7 @@ fn an_array_saved_by_dialog_loads_back_from_the_file_picked() {
         end on";
     let (mut rack, mut audio) = rack();
     rack.set_saves(saves.clone());
-    rack.load_ir(0, scripted(&source, code), None)
-        .unwrap();
+    rack.load_ir(0, scripted(&source, code), None).unwrap();
     audio.process(BLOCK, &[(0, note(0))]);
     run(&mut rack, &mut audio, 4);
     let pick = rack.pick().expect("the save asks for a file");

@@ -288,4 +288,3 @@ pub(super) fn init_tables(engine: &mut Engine, client: &StreamClient) {
         engine.swap_plan(&mut Arc::new(plan), &[]);
     }
 }
-

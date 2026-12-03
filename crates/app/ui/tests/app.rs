@@ -536,7 +536,7 @@ fn morf_audit_passes_across_sizes_and_views() {
             built: "2026-11-24 12:00 UTC",
             target: "x86_64-unknown-linux-gnu",
             formats: "CLAP · VST3",
-            changelog: include_str!("../../../../CHANGELOG.md"),
+            changelog: "",
         },
         ..App::default()
     };
@@ -638,7 +638,7 @@ fn protected_library_surfaces_lock_badge_name_banner_and_passes_audit() {
         libraries: vec![
             Library {
                 name: "Locked Falcon Bank".into(),
-                format: Format::Uvi,
+                format: Format::Kontakt,
                 protection: app::Protection::Protected {
                     system: "PACE / iLok".into(),
                     detail: "PACE/iLok-encrypted UFS bank requires UVI Workstation/Falcon license"
@@ -649,7 +649,7 @@ fn protected_library_surfaces_lock_badge_name_banner_and_passes_audit() {
             },
             Library {
                 name: "Open Falcon Bank".into(),
-                format: Format::Uvi,
+                format: Format::Kontakt,
                 protection: app::Protection::Open,
                 presets: vec!["Pads/Warm Pad".into()],
                 ..Library::default()
@@ -657,7 +657,7 @@ fn protected_library_surfaces_lock_badge_name_banner_and_passes_audit() {
         ],
         ..App::default()
     };
-    app.view.format = Format::Uvi;
+    app.view.format = Format::Kontakt;
     settle(&mut ui, &mut app);
 
     // Card carries locked status in its accessibility name; no hover tip
@@ -749,7 +749,7 @@ fn no_missing_notdef_glyphs_in_browser_or_dropdowns() {
             },
             Library {
                 name: "Falcon Factory".into(),
-                format: Format::Uvi,
+                format: Format::Kontakt,
                 presets: vec!["Pads/Warm Pad".into()],
                 ..Library::default()
             },
@@ -783,120 +783,6 @@ fn no_missing_notdef_glyphs_in_browser_or_dropdowns() {
 }
 
 #[test]
-fn unified_and_separated_library_views_filter_and_sort_cleanly() {
-    let mut ui = contra_ui::ui();
-    let mut app = App {
-        libraries: vec![
-            Library {
-                name: "Beta Kontakt".into(),
-                format: Format::Kontakt,
-                presets: vec!["Instruments/A".into(), "Instruments/B".into()],
-                recalls: vec![0],
-                ..Library::default()
-            },
-            Library {
-                name: "Alpha Falcon".into(),
-                format: Format::Uvi,
-                presets: vec!["Pads/Warm".into()],
-                starred: true,
-                ..Library::default()
-            },
-            Library {
-                name: "Locked Bank".into(),
-                format: Format::Uvi,
-                protection: app::Protection::Protected {
-                    system: "PACE / iLok".into(),
-                    detail: "Locked".into(),
-                },
-                presets: Vec::new(),
-                ..Library::default()
-            },
-        ],
-        ..App::default()
-    };
-    settle(&mut ui, &mut app);
-
-    // Default is Unified ("All"): every format appears together, and
-    // the format tabs that separate them are always on screen.
-    assert_eq!(app.view.library_view, app::LibraryView::Unified);
-    assert!(ui.scene().and_then(|s| s.surface("library-0")).is_some());
-    assert!(ui.scene().and_then(|s| s.surface("library-1")).is_some());
-    assert!(ui.scene().and_then(|s| s.surface("library-2")).is_some());
-    assert!(ui.scene().and_then(|s| s.surface("format-All")).is_some());
-
-    // The format pills stay inside the sidebar, wrapping if they must.
-    let scene = ui.scene().expect("scene");
-    let edge = contra_ui::theme::SIDEBAR;
-    for id in ["format-All", "format-Kontakt", "format-Falcon / UVI"] {
-        let f = scene.surface(id).expect(id).frame;
-        assert!(
-            f.x >= 0. && f.x + f.size.width <= edge + 1.,
-            "{id} {f:?} past {edge}"
-        );
-    }
-
-    // A format tab separates: only Kontakt libraries remain.
-    click(&mut ui, &mut app, "format-Kontakt");
-    assert_eq!(app.view.library_view, app::LibraryView::Separated);
-    assert!(ui.scene().and_then(|s| s.surface("library-0")).is_some());
-    assert!(ui.scene().and_then(|s| s.surface("library-1")).is_none());
-
-    // Switch to Falcon / UVI tab.
-    click(&mut ui, &mut app, "format-Falcon / UVI");
-    assert_eq!(app.view.format, Format::Uvi);
-    assert!(ui.scene().and_then(|s| s.surface("library-0")).is_none());
-    assert!(ui.scene().and_then(|s| s.surface("library-1")).is_some());
-    assert!(ui.scene().and_then(|s| s.surface("library-2")).is_some());
-
-    // "All" unifies again.
-    click(&mut ui, &mut app, "format-All");
-    assert_eq!(app.view.library_view, app::LibraryView::Unified);
-    assert!(ui.scene().and_then(|s| s.surface("library-0")).is_some());
-    assert!(ui.scene().and_then(|s| s.surface("library-1")).is_some());
-
-    // Sort and filter live in one funnel menu: "Sort by" then "Show".
-    click(&mut ui, &mut app, "filter");
-    click(&mut ui, &mut app, "filter/0/1");
-    assert_eq!(app.view.sort, app::LibrarySort::NameDesc);
-    // It stays open across picks: the filter section is still there.
-    click(&mut ui, &mut app, "filter/1/1");
-    assert_eq!(app.view.library_filter, app::LibraryFilter::Playable);
-    app.view.sort = app::LibrarySort::NameAsc;
-    app.view.menu = None;
-    settle(&mut ui, &mut app);
-    // Playable excludes locked/empty libraries.
-    assert!(ui.scene().and_then(|s| s.surface("library-0")).is_some());
-    assert!(ui.scene().and_then(|s| s.surface("library-1")).is_some());
-    assert!(ui.scene().and_then(|s| s.surface("library-2")).is_none());
-
-    // Attribute filter: HasSnapshots keeps only libraries with snapshots/recalls.
-    app.view.library_filter = app::LibraryFilter::HasSnapshots;
-    settle(&mut ui, &mut app);
-    assert!(ui.scene().and_then(|s| s.surface("library-0")).is_some());
-    assert!(ui.scene().and_then(|s| s.surface("library-1")).is_none());
-
-    // Audit both Unified and Separated views cleanly.
-    app.view.library_filter = app::LibraryFilter::All;
-    for lv in [app::LibraryView::Unified, app::LibraryView::Separated] {
-        app.view.library_view = lv;
-        let findings = morf::audit::audit(
-            &mut ui,
-            [Size::new(900., 600.), Size::new(1180., 780.)],
-            |ui| app::view(ui, &mut app).el,
-        );
-        assert!(
-            findings.is_empty(),
-            "{lv:?} audit findings:\n{}",
-            findings
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("\n")
-        );
-    }
-}
-
-#[test]
 fn selected_and_hovered_library_pops_out_over_siblings_without_duplicate_banner() {
     let mut ui = contra_ui::ui();
     let mut app = App {
@@ -924,7 +810,7 @@ fn selected_and_hovered_library_pops_out_over_siblings_without_duplicate_banner(
             },
             Library {
                 name: "Dolce".into(),
-                format: Format::Uvi,
+                format: Format::Kontakt,
                 presets: vec!["Pads/Velvet".into()],
                 ..Library::default()
             },
@@ -1027,7 +913,7 @@ fn search_filters_recent_and_favorites_and_clear_button_empties_query() {
             },
             Library {
                 name: "Falcon Factory".into(),
-                format: Format::Uvi,
+                format: Format::Kontakt,
                 presets: vec!["WarmPad".into()],
                 favorites: vec![0],
                 ..Library::default()
@@ -1394,50 +1280,6 @@ fn settings_folders_stay_in_the_sheet_one_block_each() {
     }
 }
 
-/// With a tester's counts the format pills wrap in the sidebar: the grid
-/// starts below the last line, so "Falcon / UVI" is never under a tile.
-#[test]
-fn every_format_chip_sits_above_the_library_grid() {
-    let library = |n: usize, format| Library {
-        name: format!("Library {n}"),
-        format,
-        presets: vec!["Preset".into()],
-        ..Library::default()
-    };
-    let mut app = App {
-        libraries: (0..176)
-            .map(|n| {
-                library(
-                    n,
-                    if n < 161 {
-                        Format::Kontakt
-                    } else {
-                        Format::Uvi
-                    },
-                )
-            })
-            .collect(),
-        ..App::default()
-    };
-    let mut ui = contra_ui::ui();
-    settle(&mut ui, &mut app);
-    let scene = ui.scene().expect("scene");
-    let grid_top = (0..2)
-        .filter_map(|n| scene.surface(&format!("library-{n}")))
-        .map(|s| s.frame.y)
-        .fold(f64::INFINITY, f64::min);
-    for id in ["format-All", "format-Kontakt", "format-Falcon / UVI"] {
-        let f = scene.surface(id).expect(id).frame;
-        assert!(
-            f.y + f.size.height <= grid_top + 0.5,
-            "{id} {f:?} runs under the first tile row at y {grid_top}"
-        );
-    }
-    click(&mut ui, &mut app, "format-Falcon / UVI");
-    assert_eq!(app.view.format, Format::Uvi);
-    assert_eq!(app.view.library_view, app::LibraryView::Separated);
-}
-
 /// A wider window reflows instead of zooming: the chrome's text keeps its
 /// height, the browser widens and its grid adds columns.
 #[test]
@@ -1574,43 +1416,6 @@ fn the_browser_runs_full_height_and_the_keys_are_a_thin_strip_under_the_rack() {
         browser.1 + browser.3 >= 600. - 1.,
         "browser stops short: {browser:?}"
     );
-}
-
-#[test]
-fn the_scan_line_sits_below_the_format_tags() {
-    let mut ui = contra_ui::ui();
-    let mut app = App {
-        libraries: vec![
-            Library {
-                name: "Areia".into(),
-                format: Format::Kontakt,
-                ..Library::default()
-            },
-            Library {
-                name: "Cameo".into(),
-                format: Format::Uvi,
-                ..Library::default()
-            },
-        ],
-        scan: Some(app::ScanProgress {
-            folder: "Native Instruments Komplete 15 Collector's Edition Libraries".into(),
-            files: 1204,
-            found: 6,
-            machine: false,
-        }),
-        ..App::default()
-    };
-    settle(&mut ui, &mut app);
-    settle(&mut ui, &mut app);
-    let scan = surface(&ui, "scan-progress").unwrap_or_default();
-    assert!(scan.3 > 0., "no scan line");
-    for tag in ["format-All", "format-Kontakt", "format-Falcon / UVI"] {
-        let t = surface(&ui, tag).unwrap_or_default();
-        assert!(
-            t.1 + t.3 <= scan.1 + 0.5,
-            "{tag} {t:?} overlaps the scan line {scan:?}"
-        );
-    }
 }
 
 /// The rack mixer sits docked between the rack work area and the keyboard,

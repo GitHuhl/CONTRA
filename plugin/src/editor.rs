@@ -847,13 +847,11 @@ pub(crate) fn libraries(browser: &Browser) -> Vec<app::Library> {
     let kontakt = browser.kontakt();
     let user_content = kontakt.as_deref().and_then(std::path::Path::parent);
     (browser.catalog.libraries.iter())
+        // Only Kontakt libraries: CONTRA plays no other format.
+        .filter(|l| l.format == contra_library::Format::Kontakt)
         .map(|l| app::Library {
             name: l.name.clone(),
-            format: match l.format {
-                contra_library::Format::Kontakt => app::Format::Kontakt,
-                contra_library::Format::Uvi => app::Format::Uvi,
-                contra_library::Format::Toontrack => app::Format::Toontrack,
-            },
+            format: app::Format::Kontakt,
             protection: match &l.protection {
                 contra_library::ProtectionStatus::Open => app::Protection::Open,
                 contra_library::ProtectionStatus::Protected { system, detail } => {
@@ -931,7 +929,7 @@ pub(crate) fn art(paths: &[PathBuf]) -> Vec<String> {
 /// The bytes of the cover picture `key` names (see [`art`]).
 pub(crate) fn cover(key: &str) -> Option<Vec<u8>> {
     match key.split_once('\0') {
-        Some((bank, "")) => contra_host::bank_cover(Path::new(bank)),
+        Some((_, "")) => None,
         Some((container, name)) => Library::open(Path::new(container)).read(name),
         None => {
             let file = std::fs::File::open(key).ok()?;

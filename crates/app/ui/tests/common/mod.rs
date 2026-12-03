@@ -68,7 +68,7 @@ pub fn about_app() -> App {
             built: "2026-11-24 12:00 UTC",
             target: "x86_64-unknown-linux-gnu",
             formats: "CLAP · VST3",
-            changelog: include_str!("../../../../../CHANGELOG.md"),
+            changelog: "",
         },
         ..App::default()
     }

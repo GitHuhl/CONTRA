@@ -38,7 +38,8 @@ pub const BUILD: contra_ui::app::Build = contra_ui::app::Build {
     built: env!("CONTRA_BUILT"),
     target: env!("CONTRA_TARGET"),
     formats: env!("CONTRA_FORMATS"),
-    changelog: include_str!("../../CHANGELOG.md"),
+    // CONTRA keeps no changelog file: About shows the build alone.
+    changelog: "",
 };
 
 /// Stereo outputs the plugin offers: one per rack part.

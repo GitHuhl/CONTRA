@@ -188,11 +188,7 @@ fn candidates(count: usize, rank: impl Fn(usize) -> u8) -> Vec<usize> {
 impl View {
     /// The script's page the editor shows, read from `engine` as its init left it.
     #[must_use]
-    pub fn of(
-        faces: &[Option<Face>],
-        engine: &Engine,
-        path: Option<&Path>,
-    ) -> Option<Self> {
+    pub fn of(faces: &[Option<Face>], engine: &Engine, path: Option<&Path>) -> Option<Self> {
         let library = path.map(|p| RefCell::new(Library::open(p)));
         let meta = |p: &str| library.as_ref()?.borrow_mut().meta(p);
         let mut view = candidates(faces.len(), |slot| rank(faces, engine, slot))

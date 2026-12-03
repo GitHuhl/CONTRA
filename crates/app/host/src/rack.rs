@@ -830,8 +830,8 @@ impl Rack {
         let mut engine = Engine::new(Arc::new(loaded.plan), self.store.client(), self.rate);
         requests::init_tables(&mut engine, &self.store.client());
         let near = source.as_deref().or(path.as_deref());
-        let view = crate::view::View::of(&loaded.faces, &engine, near)
-            .map(|view| view.with_waves(waves));
+        let view =
+            crate::view::View::of(&loaded.faces, &engine, near).map(|view| view.with_waves(waves));
         let sounds = crate::sound::Sounds::new(self.rate, engine.group_sounds());
         let mixer = crate::mixer::Mixer::with_edits(engine.plan(), edits);
         let part_info = Part {
@@ -1567,8 +1567,7 @@ impl Rack {
             let s = &mut p.script;
             let needed = s.capture_needed
                 || epoch_advanced(&self.channels.persist_epochs, n, s.persist_epoch_seen);
-            let nothing =
-                |v: &crate::persist::Vars| v.vars.is_empty();
+            let nothing = |v: &crate::persist::Vars| v.vars.is_empty();
             if !needed || s.asked || s.vars.iter().all(nothing) {
                 continue;
             }

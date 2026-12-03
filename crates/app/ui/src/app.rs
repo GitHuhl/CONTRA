@@ -119,8 +119,6 @@ impl Protection {
 pub enum Format {
     #[default]
     Kontakt,
-    Uvi,
-    Toontrack,
 }
 
 #[derive(Debug, Default)]

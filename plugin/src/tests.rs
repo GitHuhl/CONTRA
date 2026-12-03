@@ -9,7 +9,7 @@ use contra_host::state::{Saved, SavedPart};
 use moose::core::{ExactEvent, ExactEventBody, ExactNoteAddress};
 use moose::prelude::*;
 
-use crate::{Dsp, Contra, ContraParams, Tick};
+use crate::{Contra, ContraParams, Dsp, Tick};
 
 pub(super) const RATE: f64 = 48_000.0;
 pub(super) const BLOCK: usize = 512;

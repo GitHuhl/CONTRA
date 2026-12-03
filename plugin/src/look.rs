@@ -3,8 +3,7 @@
 
 use contra_host::state::{SavedPartView, SavedView};
 use contra_ui::app::{
-    App, Format, LibraryFilter, LibrarySort, LibraryView, PartTab, Presentation, Shelf, Tab, Tiles,
-    View,
+    App, LibraryFilter, LibrarySort, LibraryView, PartTab, Presentation, Shelf, Tab, Tiles, View,
 };
 
 /// A tab as saved: Report keeps index 2 beside the retired Mixer tab (1), so
@@ -29,8 +28,6 @@ const PART_TABS: [PartTab; 7] = [
     PartTab::Scripts,
     PartTab::Editor,
 ];
-// Saved by index: new formats go at the end.
-const FORMATS: [Format; 3] = [Format::Kontakt, Format::Uvi, Format::Toontrack];
 const SHELVES: [Shelf; 3] = [Shelf::All, Shelf::Favorites, Shelf::Recent];
 const TILES: [Tiles; 2] = [Tiles::Grid, Tiles::Cards];
 const SORTS: [LibrarySort; 4] = [
@@ -102,7 +99,6 @@ pub fn saved(app: &App, slots: &[usize]) -> SavedView {
         octave: v.octave,
         scale: u8::try_from(v.scale).unwrap_or(0),
         face_scale: u8::try_from(v.face_scale).unwrap_or(0),
-        format: index(&FORMATS, &v.format),
         shelf: index(&SHELVES, &v.shelf),
         descending: v.sort == LibrarySort::NameDesc,
         separated: v.library_view == LibraryView::Separated,
@@ -142,7 +138,6 @@ pub fn apply(app: &mut App, s: &SavedView) {
         } else {
             LibraryView::Unified
         },
-        format: pick(&FORMATS, s.format),
         shelf: pick(&SHELVES, s.shelf),
         tiles: pick(&TILES, s.tiles),
         sort: if s.sort == 0 && s.descending {

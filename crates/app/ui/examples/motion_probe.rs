@@ -175,11 +175,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let libraries = (0..40)
         .map(|n| Library {
             name: format!("Library {n}"),
-            format: if n % 5 == 0 {
-                Format::Uvi
-            } else {
-                Format::Kontakt
-            },
+            format: Format::Kontakt,
             presets: vec!["A".into(), "B".into()],
             ..Library::default()
         })
