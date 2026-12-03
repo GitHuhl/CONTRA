@@ -34,36 +34,6 @@ thread_local! {
 /// Safepoints per call where Luau cannot yield and the slice is spent.
 const BLIND: u32 = 64;
 
-/// Safepoints per call of mlua's interrupt from now on. A run that must
-/// yield checks often at first (one host call can take tens of
-/// microseconds), then at every safepoint once its slice is spent: Luau can
-/// yield only at some of them (a loop edge, not inside a C call), and a loop
-/// with a fixed count of safepoints per turn would otherwise keep landing
-/// on the others.
-pub(crate) fn set_stride(every: u32) {
-    EVERY.with(|e| e.set(every.max(1)));
-    LEFT.with(|l| l.set(every.max(1)));
-    STEP.with(|s| s.set(every.max(1)));
-}
-
-/// The run's slice is spent: from now on only the safepoints Luau can yield
-/// at reach mlua's interrupt. The pattern matcher (`string.find`, `gmatch`)
-/// fires the interrupt at every step, inside a C call that cannot yield; a
-/// long match is hundreds of thousands of refused requests, and each one that
-/// ran the callback cost more than the match itself.
-pub(crate) fn set_past(past: bool) {
-    PAST.with(|p| p.set(past));
-    if past {
-        LEFT.with(|l| l.set(1));
-        STEP.with(|s| s.set(1));
-    }
-}
-
-/// What each call of mlua's interrupt stands for now.
-pub(crate) fn stride() -> u32 {
-    STEP.with(Cell::get)
-}
-
 unsafe extern "C-unwind" fn strided(state: *mut ffi::lua_State, gc: c_int) {
     if gc >= 0 {
         crate::probe::gc_edge();

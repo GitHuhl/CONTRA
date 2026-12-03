@@ -74,65 +74,6 @@ fn step(rack: &mut Rack, what: &str, path: &str) {
 
 #[test]
 #[ignore = "real libraries; a measurement"]
-fn what_each_swap_costs() {
-    if !Path::new(K).exists() {
-        return;
-    }
-    let store = Store::new(StoreConfig::DEFAULT).unwrap();
-    let (mut rack, _audio) = Rack::new(48_000, store, 512);
-    let as_ = format!("{K}/ANALOG STRINGS");
-    let dolce = format!("{K}/Audio Imperia Dolce/Instruments/01 7 1st Violins");
-    let ao = format!("{U}/UVI - Augmented Orchestra v1.1.2-R2R/Augmented Orchestra.ufs");
-    let ufs = Path::new(&ao);
-    let programs = contra_format_uvi::programs(ufs).unwrap_or_default();
-    eprintln!(
-        "AO programs: {:?}",
-        programs.iter().take(4).collect::<Vec<_>>()
-    );
-    step(
-        &mut rack,
-        "kontakt: first load",
-        &format!("{as_}/Instruments/ANALOG STRINGS.nki"),
-    );
-    step(
-        &mut rack,
-        "kontakt: snapshot",
-        &format!("{as_}/Snapshots/ANALOG STRINGS/Factory/9001 Punch.nksn"),
-    );
-    step(
-        &mut rack,
-        "kontakt: snapshot 2",
-        &format!("{as_}/Snapshots/ANALOG STRINGS/Factory/A Bit Indie.nksn"),
-    );
-    step(
-        &mut rack,
-        "kontakt: other library",
-        &format!("{dolce}/Dolce - 01 7 1st Violins - Legato.nki"),
-    );
-    step(
-        &mut rack,
-        "kontakt: same library",
-        &format!("{dolce}/Dolce - 02 7 1st Violins - Sustained.nki"),
-    );
-    step(
-        &mut rack,
-        "kontakt: same again",
-        &format!("{dolce}/Dolce - 03 7 1st Violins - Sustained Con Sordino.nki"),
-    );
-    let mut uvi = programs.iter().map(|p| format!("{ao}/{p}"));
-    if let (Some(a), Some(b)) = (uvi.next(), uvi.next()) {
-        step(&mut rack, "uvi: other library", &a);
-        step(&mut rack, "uvi: same bank", &b);
-    }
-    step(
-        &mut rack,
-        "uvi: other bank",
-        &format!("{U}/VWinds - Clarinets/VWinds-BbClarinet.ufs/Presets/Bb Clarinet.uvip"),
-    );
-}
-
-#[test]
-#[ignore = "real libraries; a measurement"]
 fn where_a_swap_spends_its_time() {
     if !Path::new(K).exists() {
         return;

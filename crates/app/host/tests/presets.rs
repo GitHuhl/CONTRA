@@ -24,7 +24,7 @@ fn catalog(dir: &Path) -> Catalog {
         single: true,
         auto: false,
     }];
-    let programs = |b: &Path| contra_format_uvi::programs(b).map_err(|e| e.to_string());
+    let programs = |_: &Path| Err("Kontakt libraries have no banks".to_owned());
     contra_library::scan(
         &roots,
         &Progress::default(),

@@ -911,47 +911,6 @@ fn a_sound_tab_decay_edit_is_heard_from_the_next_note() {
     );
 }
 
-/// A Lua script's state comes back on reload even when restoring it waits:
-/// `onLoad` here, as UVI's layer loads do, finishes in a task after a
-/// `wait`. The save must hold what the task set, not what was there before.
-#[test]
-fn a_lua_state_restored_after_a_wait_saves_as_restored() {
-    use contra_engine::ir;
-    let source = r#"
-        local layer = "default"
-        function onSave() return {layer = layer} end
-        function onLoad(data) run(function() wait(50) layer = data.layer end) end
-    "#;
-    let instrument = |saved: Vec<String>| ir::Instrument {
-        scripts: vec![ir::Script {
-            name: "state".into(),
-            slot: 0,
-            dialect: ir::Dialect::Lua,
-            source: source.into(),
-            saved,
-            data: Vec::new(),
-            links: Vec::new(),
-            container: None,
-            player: false,
-        }],
-        ..ir::Instrument::DEFAULT
-    };
-    let state = |rack: &Rack| {
-        let saved = rack.saved_scripts(0);
-        saved[0].iter().find(|s| s.starts_with("__state=")).cloned()
-    };
-    let saved = vec![r#"__state={["layer"]="chosen",}"#.to_owned()];
-    let (mut rack, mut audio) = rack();
-    rack.load_ir(0, instrument(saved.clone()), None).unwrap();
-    // A save asked for every block, over 200 ms: the wait ends inside it.
-    for _ in 0..40 {
-        rack.tick();
-        audio.process(BLOCK, &[]);
-    }
-    rack.tick();
-    assert_eq!(state(&rack), Some(saved[0].clone()));
-}
-
 /// A million-cell persistent array is captured a budget of cells a block,
 /// never all in one; an idle script is not read again, and what a callback
 /// wrote reaches the save once the next capture is read.
@@ -1424,7 +1383,7 @@ fn a_midi_object_saves_and_a_midi_file_loads_after_init() {
     );
     let (mut rack, mut audio) = rack();
     rack.set_saves(saves.clone());
-    let instrument = scripted(&dir.join("i.nki"), contra_engine::ir::Dialect::Ksp, &source);
+    let instrument = scripted(&dir.join("i.nki"), &source);
     rack.load_ir(0, instrument, None).unwrap();
     audio.process(BLOCK, &[(0, note(0))]);
     run(&mut rack, &mut audio, 16);
@@ -1453,18 +1412,13 @@ fn run(rack: &mut Rack, audio: &mut RackAudio, blocks: usize) {
 }
 
 /// An instrument at `source` with one script.
-fn scripted(
-    source: &std::path::Path,
-    dialect: contra_engine::ir::Dialect,
-    code: &str,
-) -> contra_engine::ir::Instrument {
+fn scripted(source: &std::path::Path, code: &str) -> contra_engine::ir::Instrument {
     use contra_engine::ir;
     ir::Instrument {
         source_path: Some(source.to_owned()),
         scripts: vec![ir::Script {
             name: "s".into(),
             slot: 0,
-            dialect,
             source: code.to_owned(),
             saved: Vec::new(),
             data: Vec::new(),
@@ -1481,7 +1435,6 @@ fn scripted(
 /// the answer goes on as a save or load by path under them.
 #[test]
 fn an_array_saved_by_dialog_loads_back_from_the_file_picked() {
-    use contra_engine::ir;
     let scratch = Scratch::new("array-dialog");
     let saves = scratch.0.join("saves");
     let source = scratch.0.join("lib/x.nki");
@@ -1506,7 +1459,7 @@ fn an_array_saved_by_dialog_loads_back_from_the_file_picked() {
         end on";
     let (mut rack, mut audio) = rack();
     rack.set_saves(saves.clone());
-    rack.load_ir(0, scripted(&source, ir::Dialect::Ksp, code), None)
+    rack.load_ir(0, scripted(&source, code), None)
         .unwrap();
     audio.process(BLOCK, &[(0, note(0))]);
     run(&mut rack, &mut audio, 4);
@@ -1522,45 +1475,6 @@ fn an_array_saved_by_dialog_loads_back_from_the_file_picked() {
     let written = std::fs::read_to_string(own.join("Mine.nka"));
     assert_eq!(written.unwrap(), "%perf\n4\n5\n");
     assert!(saved.contains(&"$result 145".to_owned()), "{saved:?}");
-}
-
-/// A UVI script's own presets: `browseForFile` asks the editor, `saveState`
-/// is written under the instrument's saves, and a later load of the
-/// instrument reads it back as the bank's own file.
-#[test]
-fn a_script_preset_saved_to_disk_loads_after_a_reload() {
-    use contra_engine::ir;
-    let scratch = Scratch::new("script-presets");
-    let saves = scratch.0.join("saves");
-    let source = scratch.0.join("lib/x.uvip");
-    let code = r#"
-        local air = Knob('air', 0, 0, 100)
-        function onNote(e)
-            browseForFile('save', 'Save', '', '*.VHFPreset', function(t)
-                air.value = 40
-                saveState(t.result)
-            end)
-        end"#;
-    let (mut rack, mut audio) = rack();
-    rack.set_saves(saves.clone());
-    rack.load_ir(0, scripted(&source, ir::Dialect::Lua, code), None)
-        .unwrap();
-    audio.process(BLOCK, &[(0, note(0))]);
-    run(&mut rack, &mut audio, 4);
-    let pick = rack.pick().expect("browseForFile asks for a file");
-    assert!(pick.save, "{pick:?}");
-    rack.picked(Some("Mine"));
-    run(&mut rack, &mut audio, 40);
-    let own = saves.join(source.strip_prefix("/").unwrap_or(&source));
-    let written = std::fs::read_to_string(own.join("Mine.VHFPreset")).expect("written");
-    assert!(written.contains(r#"["air"]=40"#), "{written}");
-    // Loaded again, the script opens the preset it saved.
-    let reload =
-        "local air = Knob('air', 0, 0, 100)\nfunction onInit() loadState('Mine.VHFPreset') end";
-    rack.load_ir(0, scripted(&source, ir::Dialect::Lua, reload), None)
-        .unwrap();
-    let saved = saved_now(&mut rack, &mut audio);
-    assert!(saved.iter().any(|e| e == "air=40"), "{saved:?}");
 }
 
 /// An install fades out the engine it replaces instead of cutting its
@@ -1980,81 +1894,6 @@ fn loudest(audio: &mut RackAudio) -> f32 {
         top = top.max(level(audio, 0).abs());
     }
     top
-}
-
-#[test]
-fn browser_keeps_protected_uvi_banks_without_listable_programs() {
-    use contra_host::browser::Browser;
-    use contra_library::{Format, ProtectionSystem};
-    use std::time::{Duration, Instant};
-
-    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("protected-uvi-browser");
-    let _ = std::fs::remove_dir_all(&root);
-    let banks = root.join("banks");
-    std::fs::create_dir_all(banks.join("Nested")).unwrap();
-
-    // Clear UFS directory metadata with one unlinked protected member.
-    let mut bank = vec![0; 320];
-    bank[..4].copy_from_slice(b"UFS2");
-    bank[4..8].copy_from_slice(&3u32.to_le_bytes());
-    let mut record = vec![0; 289];
-    record[..4].copy_from_slice(&0x6758_50e4u32.to_le_bytes());
-    record[4..14].copy_from_slice(b"Sample.bin");
-    record[260..268].copy_from_slice(&16u64.to_le_bytes());
-    record[268..276].copy_from_slice(&320u64.to_le_bytes());
-    record[276] = 9;
-    bank.extend_from_slice(&(record.len() as u64).to_le_bytes());
-    bank.extend_from_slice(&record);
-    let size = bank.len() as u64;
-    bank[32..40].copy_from_slice(&size.to_le_bytes());
-    let locked = banks.join("Locked.ufs");
-    std::fs::write(&locked, &bank).unwrap();
-    std::fs::write(banks.join("Nested/Locked.ufs"), &bank).unwrap();
-    bank[320 + 8 + 276] = 0;
-    std::fs::write(banks.join("Empty.ufs"), &bank).unwrap();
-    assert!(contra_format_uvi::programs(&locked).unwrap().is_empty());
-
-    let cache_dir = root.join("cache");
-    // Seed the old index exactly as the previous browser would have done.
-    let mut cache = contra_library::Cache::default();
-    contra_library::scan(
-        &[contra_library::Root {
-            path: banks.clone(),
-            single: false,
-            auto: false,
-        }],
-        &contra_library::Progress::default(),
-        &mut cache,
-        &|path| contra_format_uvi::programs(path).map_err(|e| e.to_string()),
-    )
-    .unwrap();
-    let index = cache_dir.join("contra-v3/library-index.json");
-    cache.save(&index).unwrap();
-    let mut old: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&index).unwrap()).unwrap();
-    old["version"] = 2.into();
-    std::fs::write(&index, serde_json::to_vec(&old).unwrap()).unwrap();
-
-    let mut browser = Browser::open(None, Some(&cache_dir));
-    browser.add_root(banks);
-    let start = Instant::now();
-    while browser.scanning() && start.elapsed() < Duration::from_secs(5) {
-        browser.poll();
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(!browser.scanning(), "UVI scan did not finish");
-    let libraries = &browser.catalog.libraries;
-    assert_eq!(libraries.len(), 2, "{libraries:?}");
-    for name in ["Locked", "Nested"] {
-        let library = libraries.iter().find(|l| l.name == name).unwrap();
-        assert_eq!(library.format, Format::Uvi);
-        assert!(library.presets.is_empty());
-        assert_eq!(
-            library.protection.system(),
-            Some(&ProtectionSystem::PaceIlok)
-        );
-    }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

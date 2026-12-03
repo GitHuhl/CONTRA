@@ -18,7 +18,9 @@ fn main() {
     let mut cache = Cache::default();
     for pass in ["cold", "cached"] {
         let start = Instant::now();
-        let Some(catalog) = contra_library::scan(&roots, &Progress::default(), &mut cache) else {
+        let none = |_: &std::path::Path| Err("Kontakt libraries have no banks".to_owned());
+        let Some(catalog) = contra_library::scan(&roots, &Progress::default(), &mut cache, &none)
+        else {
             return;
         };
         let ms = start.elapsed().as_secs_f64() * 1e3;

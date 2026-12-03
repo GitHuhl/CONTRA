@@ -17,7 +17,6 @@ pub struct Named {
     pub domain: [f32; 2],
 }
 
-const UNVERIFIED: &str = "unverified";
 const UNIT: [f32; 2] = [0.0, 1.0];
 
 macro_rules! law_entries {

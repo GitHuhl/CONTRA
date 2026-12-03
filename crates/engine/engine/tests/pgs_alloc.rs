@@ -181,8 +181,11 @@ fn note_controller_and_ui_callbacks_do_not_allocate_for_pgs() {
         warp_modes: vec![],
         mod_kinds: vec![],
         knobs: vec![],
+        foreign: None,
         files: None,
         arrays: vec![],
+        hears_own_releases: true,
+        held_release_ends_children: true,
     });
     let mut e = Engine::new(Arc::new(plan), store.client(), 48_000);
     let budget = e.pgs_budget();

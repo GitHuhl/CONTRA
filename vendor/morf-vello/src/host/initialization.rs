@@ -617,7 +617,7 @@ impl GpuInit {
 
 /// Says on stderr which GPU an editor draws with (CONTRA): the host's log
 /// and CONTRA's UI checks tell a GPU editor from a CPU fallback by it.
-fn ready(info: &morf_hal::wgpu::AdapterInfo, path: &str) {
+fn ready(info: &morf_hal::AdapterInfo, path: &str) {
     eprintln!(
         "mui-baseview: GPU ready backend={:?} adapter={:?} type={:?} driver={:?} path={path}",
         info.backend, info.name, info.device_type, info.driver
