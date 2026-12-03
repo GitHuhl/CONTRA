@@ -269,7 +269,6 @@ pub struct Rack {
     interfaces: Interfaces,
     native: Vec<native::Native>,
     snapshot_bases: Vec<Option<Arc<contra_format_kontakt::SnapshotBase>>>,
-    lua_runtime: Vec<requests::PartLuaRuntime>,
     known: (u64, Arc<Vec<PathBuf>>),
     multi: Option<PathBuf>,
     moved: Vec<(PathBuf, PathBuf)>,
@@ -349,9 +348,6 @@ impl Rack {
             generation: 0,
             native: Vec::new(),
             snapshot_bases: (0..MAX_PARTS).map(|_| None).collect(),
-            lua_runtime: (0..MAX_PARTS)
-                .map(|_| requests::PartLuaRuntime::default())
-                .collect(),
             known: (0, Arc::default()),
             loads: loader::Loads::default(),
             looks_sent: 0,
@@ -758,14 +754,6 @@ impl Rack {
         saves: Option<&Path>,
     ) -> Built {
         crate::relink::apply(moved, &mut instrument);
-        let own = picks::script_files(saves, instrument.source_path.as_deref());
-        for s in instrument
-            .scripts
-            .iter_mut()
-            .filter(|s| s.dialect == ir::Dialect::Lua)
-        {
-            s.data.extend(own.iter().cloned());
-        }
         let saved = instrument.scripts.iter().map(|s| s.saved.clone()).collect();
         let source = instrument.source_path.clone();
         let slots = instrument.scripts.iter().map(|s| s.slot).collect();
@@ -842,17 +830,10 @@ impl Rack {
         let mut engine = Engine::new(Arc::new(loaded.plan), self.store.client(), self.rate);
         requests::init_tables(&mut engine, &self.store.client());
         let near = source.as_deref().or(path.as_deref());
-        let view = crate::view::View::of(&loaded.faces, &loaded.pages, &engine, near)
-            .map(|view| view.with_waves(waves))
-            .or_else(|| {
-                let preset = near.filter(|p| contra_format_toontrack::format::is_preset(p))?;
-                let tree = crate::ui::toontrack::interface(preset, &overrides)?;
-                Some(crate::view::View::direct(tree))
-            });
+        let view = crate::view::View::of(&loaded.faces, &engine, near)
+            .map(|view| view.with_waves(waves));
         let sounds = crate::sound::Sounds::new(self.rate, engine.group_sounds());
         let mixer = crate::mixer::Mixer::with_edits(engine.plan(), edits);
-        let lua_runtimes = std::mem::take(&mut loaded.lua_runtimes);
-        let lua_slot_samples = std::mem::take(&mut loaded.lua_slot_samples);
         let part_info = Part {
             source,
             recall: engine.recall_law(),
@@ -883,9 +864,6 @@ impl Rack {
             },
         };
         self.install(part, Box::new(engine), part_info);
-        if let Some(rt) = self.lua_runtime.get_mut(part) {
-            rt.attach(lua_runtimes, lua_slot_samples);
-        }
         Ok(())
     }
 
@@ -907,9 +885,6 @@ impl Rack {
                 .is_some_and(|b| info.source.as_deref() != Some(b.path()))
         {
             *cached = None;
-        }
-        if let Some(rt) = self.lua_runtime.get_mut(part) {
-            rt.reset();
         }
         self.generation += 1;
         info.script.generation = self.generation;
@@ -959,9 +934,6 @@ impl Rack {
             *slot = None;
             if let Some(base) = self.snapshot_bases.get_mut(part) {
                 *base = None;
-            }
-            if let Some(rt) = self.lua_runtime.get_mut(part) {
-                rt.reset();
             }
             if let Some(generation) = generation {
                 self.send(Command::Remove { part, generation });
@@ -1065,17 +1037,6 @@ impl Rack {
                     keys,
                 });
             }
-        } else if let Some((slot, n)) = view.widget(widget) {
-            p.modified = true;
-            self.send(Command::Widget {
-                part,
-                generation,
-                ui_seq,
-                slot,
-                n,
-                value,
-                cell,
-            });
         } else if let Some((slot, id, value)) = view.control(widget, value) {
             p.modified |= saves(&p.script.vars, slot, id);
             self.send(Command::Control {
@@ -1590,22 +1551,11 @@ impl Rack {
             self.looks_sent += 1;
             self.send(Command::Look(frame));
         }
-        while let Some(mut c) = self.channels.captured.recv() {
+        while let Some(c) = self.channels.captured.recv() {
             if let Some(Some(p)) = self.parts.get_mut(c.part)
                 && p.script.generation == c.generation
             {
                 p.script.persist_epoch_seen = p.script.persist_epoch_seen.max(c.persist_epoch);
-                let failed = picks::write_script_files(
-                    self.saves.as_deref(),
-                    p.source.as_deref(),
-                    c.take_files(),
-                );
-                p.diagnostics
-                    .extend(failed.into_iter().map(|detail| ir::Diagnostic {
-                        impact: ir::Impact::Cosmetic,
-                        feature: "preset".into(),
-                        detail,
-                    }));
                 p.script.asked = false;
                 crate::persist::landed(c, &mut p.script.latest, &mut p.script.spare);
             }
@@ -1618,7 +1568,7 @@ impl Rack {
             let needed = s.capture_needed
                 || epoch_advanced(&self.channels.persist_epochs, n, s.persist_epoch_seen);
             let nothing =
-                |v: &crate::persist::Vars| v.vars.is_empty() && v.widgets.is_empty() && !v.state;
+                |v: &crate::persist::Vars| v.vars.is_empty();
             if !needed || s.asked || s.vars.iter().all(nothing) {
                 continue;
             }
@@ -1636,7 +1586,6 @@ impl Rack {
                 break;
             }
         }
-        self.flush_lua_replies();
     }
 }
 

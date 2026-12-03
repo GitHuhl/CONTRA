@@ -2,17 +2,16 @@
 //! shows, built once the part's `on init` ran, kept current with what the
 //! script changes since ([`LookFrame`]), and how a widget the user moves
 //! reaches the script that owns it. A KSP script's tree is built from its
-//! controls; a Lua script's from the page it made ([`crate::ui::lua`]).
+//! controls.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Arc;
 
-use contra_engine::{ControlLook, Engine, FIRST_FONT, Key, MenuItem, Page, Text, WidgetLook};
+use contra_engine::{ControlLook, Engine, FIRST_FONT, Key, MenuItem, Page, Text};
 use contra_ui_model as model;
 
-use crate::ui::lua::Page as _;
 use crate::ui::{Changes, Face, Library, Live, Looks, Waves};
 
 const MAX_PATCHES: usize = 16;
@@ -158,43 +157,22 @@ pub struct View {
 
 enum Shown {
     Ksp(Box<Live>),
-    Lua(Box<model::Interface>),
     Direct(Box<model::Interface>),
 }
 
-fn lua_own_page(engine: &Engine, at: u8) -> Option<Box<contra_lua::Ui>> {
-    engine
-        .vm(at)
-        .and_then(contra_engine::Vm::own_page)
-        .and_then(|p| p.downcast::<contra_lua::Ui>().ok())
-}
-
-fn performs(
-    faces: &[Option<Face>],
-    pages: &[Option<contra_lua::Ui>],
-    engine: &Engine,
-    slot: usize,
-) -> bool {
+fn performs(faces: &[Option<Face>], engine: &Engine, slot: usize) -> bool {
     let Ok(at) = u8::try_from(slot) else {
         return false;
     };
     if let Some(Some(face)) = faces.get(slot) {
         return engine.page(at).is_some_and(|page| page.performance) || face.has_view();
     }
-    let now = lua_own_page(engine, at);
-    now.as_deref()
-        .or_else(|| pages.get(slot)?.as_ref())
-        .is_some_and(|page| page.performance)
+    false
 }
 
-fn rank(
-    faces: &[Option<Face>],
-    pages: &[Option<contra_lua::Ui>],
-    engine: &Engine,
-    slot: usize,
-) -> u8 {
+fn rank(faces: &[Option<Face>], engine: &Engine, slot: usize) -> u8 {
     let player = matches!(faces.get(slot), Some(Some(face)) if face.player);
-    match (performs(faces, pages, engine, slot), player) {
+    match (performs(faces, engine, slot), player) {
         (true, false) => 0,
         (true, true) => 1,
         (false, _) => 2,
@@ -212,16 +190,14 @@ impl View {
     #[must_use]
     pub fn of(
         faces: &[Option<Face>],
-        pages: &[Option<contra_lua::Ui>],
         engine: &Engine,
         path: Option<&Path>,
     ) -> Option<Self> {
         let library = path.map(|p| RefCell::new(Library::open(p)));
         let meta = |p: &str| library.as_ref()?.borrow_mut().meta(p);
-        let count = faces.len().max(pages.len());
-        let mut view = candidates(count, |slot| rank(faces, pages, engine, slot))
+        let mut view = candidates(faces.len(), |slot| rank(faces, engine, slot))
             .into_iter()
-            .find_map(|slot| Self::at_slot(slot, faces, pages, engine, &meta))?;
+            .find_map(|slot| Self::at_slot(slot, faces, engine, &meta))?;
         view.library = library.map(RefCell::into_inner);
         Some(view)
     }
@@ -238,31 +214,14 @@ impl View {
     fn at_slot(
         slot: usize,
         faces: &[Option<Face>],
-        pages: &[Option<contra_lua::Ui>],
         engine: &Engine,
         meta: &dyn Fn(&str) -> Option<model::ImageMeta>,
     ) -> Option<Self> {
         let at = u8::try_from(slot).ok()?;
-        if let Some(Some(face)) = faces.get(slot) {
-            let live = Live::new(face, at, engine, meta).ok()?;
-            let frame = LookFrame::new(at, &live, face, engine);
-            return Some(Self::build(at, Shown::Ksp(Box::new(live)), Some(frame)));
-        }
-        let now = lua_own_page(engine, at);
-        let page = now.as_deref().or(pages.get(slot)?.as_ref())?;
-        let mut tree = crate::ui::lua::tree(page, meta);
-        let mut text = Text::EMPTY;
-        for (n, w) in (0u32..).zip(0..tree.widgets.len()) {
-            let Some(look) = engine.widget(at, n) else {
-                continue;
-            };
-            let words = tree.widgets.get(w).is_some_and(|w| worded(&w.kind))
-                && engine.widget_text(at, n, &mut text);
-            crate::ui::lua::apply(&mut tree, w, look, words.then(|| text.as_str()));
-        }
-        tree.keybed = crate::ui::lua::keybed(engine.keys());
-        let frame = LookFrame::lua(at, &tree);
-        Some(Self::build(at, Shown::Lua(Box::new(tree)), Some(frame)))
+        let face = faces.get(slot)?.as_ref()?;
+        let live = Live::new(face, at, engine, meta).ok()?;
+        let frame = LookFrame::new(at, &live, face, engine);
+        Some(Self::build(at, Shown::Ksp(Box::new(live)), Some(frame)))
     }
 
     #[must_use]
@@ -328,14 +287,14 @@ impl View {
     pub fn tree(&self) -> &model::Interface {
         match &self.shown {
             Shown::Ksp(live) => &live.tree,
-            Shown::Lua(tree) | Shown::Direct(tree) => tree,
+            Shown::Direct(tree) => tree,
         }
     }
 
     fn tree_mut(&mut self) -> &mut model::Interface {
         match &mut self.shown {
             Shown::Ksp(live) => &mut live.tree,
-            Shown::Lua(tree) | Shown::Direct(tree) => tree,
+            Shown::Direct(tree) => tree,
         }
     }
 
@@ -344,7 +303,7 @@ impl View {
         &mut self,
         faces: &[Option<Face>],
         path: Option<&Path>,
-        mut frame: Box<LookFrame>,
+        frame: Box<LookFrame>,
     ) {
         let whole = frame.state == Filled::Whole;
         if whole {
@@ -352,31 +311,6 @@ impl View {
         }
         let patch = match &mut self.shown {
             Shown::Direct(_) => return,
-            Shown::Lua(tree) => whole.then(|| {
-                let (old_assets, old_styles) = (tree.assets.len(), tree.styles.len());
-                let changed = frame.apply(tree);
-                let keybed = crate::ui::lua::keybed(&frame.keys);
-                let keys = (keybed != tree.keybed).then(|| {
-                    tree.keybed = keybed;
-                    KeyState::from_tree(tree)
-                });
-                (!changed.is_empty() || keys.is_some()).then(|| {
-                    let from = self.revision;
-                    self.revision += 1;
-                    TreePatch::from_diff(
-                        from,
-                        self.revision,
-                        tree,
-                        changed,
-                        true,
-                        old_assets,
-                        old_styles,
-                        None,
-                        None,
-                        keys,
-                    )
-                })
-            }),
             Shown::Ksp(live) => {
                 let Some(face) = faces.get(usize::from(self.slot)).and_then(Option::as_ref) else {
                     return;
@@ -432,15 +366,6 @@ impl View {
             self.push_patch(patch);
         }
         self.frame = Some(frame.kept());
-    }
-
-    #[must_use]
-    pub fn widget(&self, widget: usize) -> Option<(u8, u32)> {
-        let Shown::Lua(_) = self.shown else {
-            return None;
-        };
-        let id = self.tree().widgets.get(widget)?.source_id?;
-        Some((self.slot, u32::try_from(id).ok()?))
     }
 
     pub fn tap(&mut self, widget: usize, value: f64) -> Option<Vec<(u8, i32, i64)>> {
@@ -522,16 +447,6 @@ struct Look {
     menu: Vec<MenuItem>,
 }
 
-type ArrayRead = (u32, bool, Box<[f64]>);
-
-#[derive(Clone)]
-struct MenuRead {
-    n: u32,
-    revision: Option<u32>,
-    fresh: bool,
-    items: Vec<Text>,
-}
-
 /// What a part's [`Live`] reads of its script, copied out of the engine on the audio thread.
 pub struct LookFrame {
     pub(crate) part: usize,
@@ -543,12 +458,6 @@ pub struct LookFrame {
     cells: Box<[(u32, Option<i64>)]>,
     strings: Box<[(u32, Text)]>,
     page: Option<Page>,
-    widgets: Box<[Option<WidgetLook>]>,
-    reads: Vec<u32>,
-    texts: Box<[(u32, bool, Text)]>,
-    images: Box<[(u32, bool, Text)]>,
-    arrays: Box<[ArrayRead]>,
-    menus: Box<[MenuRead]>,
     fonts: Arc<[String]>,
     keys: Vec<Key>,
     pressed_support: bool,
@@ -580,12 +489,6 @@ impl LookFrame {
             cells: Box::default(),
             strings: Box::default(),
             page: None,
-            widgets: Box::default(),
-            reads: Vec::new(),
-            texts: Box::default(),
-            images: Box::default(),
-            arrays: Box::default(),
-            menus: Box::default(),
             fonts: Arc::from([]),
             keys: Vec::new(),
             pressed_support: false,
@@ -629,93 +532,6 @@ impl LookFrame {
         })
     }
 
-    fn lua(slot: u8, tree: &model::Interface) -> Box<Self> {
-        let indexed = || (0u32..).zip(&tree.widgets);
-        Box::new(Self {
-            widgets: vec![None; tree.widgets.len()].into(),
-            reads: readable(tree),
-            texts: indexed()
-                .filter(|(_, w)| worded(&w.kind) || matches!(w.kind, model::Kind::Menu { .. }))
-                .map(|(n, _)| (n, false, Text::EMPTY))
-                .collect(),
-            images: indexed()
-                .filter(|(_, w)| w.images.iter().any(|i| i.role == model::Role::Background))
-                .map(|(n, _)| (n, false, Text::EMPTY))
-                .collect(),
-            arrays: indexed()
-                .filter_map(|(n, w)| match &w.kind {
-                    model::Kind::Table { cells, .. } => {
-                        Some((n, false, cells.clone().into_boxed_slice()))
-                    }
-                    _ => None,
-                })
-                .collect(),
-            menus: indexed()
-                .filter_map(|(n, w)| match &w.kind {
-                    model::Kind::Menu { items } => Some(MenuRead {
-                        n,
-                        revision: None,
-                        fresh: false,
-                        items: Vec::with_capacity((items.len() * ROOM).max(MIN_ROOM)),
-                    }),
-                    _ => None,
-                })
-                .collect(),
-            keys: Vec::with_capacity(128),
-            ..Self::empty(slot)
-        })
-    }
-
-    fn apply(&mut self, tree: &mut model::Interface) -> Vec<usize> {
-        let mut texts = self.texts.iter().filter(|t| t.1).peekable();
-        let mut changed = Vec::new();
-        for m in self.menus.iter().filter(|m| m.fresh) {
-            if let Some(model::Kind::Menu { items }) =
-                tree.widgets.get_mut(m.n as usize).map(|w| &mut w.kind)
-            {
-                let now: Vec<model::MenuItem> = (1..)
-                    .zip(&m.items)
-                    .map(|(value, text)| model::MenuItem {
-                        text: text.as_str().to_owned(),
-                        value,
-                        visible: true,
-                    })
-                    .collect();
-                if *items != now {
-                    *items = now;
-                    changed.push(m.n as usize);
-                }
-            }
-        }
-        for (n, look) in self.widgets.iter_mut().enumerate() {
-            let text = texts.next_if(|t| t.0 as usize == n).map(|t| t.2.as_str());
-            if let Some(look) = look.take()
-                && crate::ui::lua::apply(tree, n, look, text)
-            {
-                changed.push(n);
-            }
-        }
-        for (n, _, path) in self.images.iter().filter(|i| i.1) {
-            if crate::ui::lua::picture(tree, *n as usize, path.as_str()) {
-                changed.push(*n as usize);
-            }
-        }
-        for (n, has, cells) in &self.arrays {
-            if *has
-                && let Some(w) = tree.widgets.get_mut(*n as usize)
-                && !matches!(&w.value, Some(model::Value::Reals(old)) if old.as_slice() == cells.as_ref())
-            {
-                w.value = Some(model::Value::Reals(cells.to_vec()));
-                changed.push(*n as usize);
-            }
-        }
-        let reads = readable(tree);
-        self.reads.clear();
-        self.reads.extend(reads);
-        sort_dedup(&mut changed);
-        changed
-    }
-
     /// Copies the reads out of `engine`; on the audio thread, in place.
     pub(crate) fn fill(&mut self, engine: &Engine) {
         let mut whole = true;
@@ -747,47 +563,6 @@ impl LookFrame {
         whole &= copy(&mut self.keys, engine.keys());
         self.pressed_support = engine.pressed_support();
         self.message = Text::from_str_cut(engine.last_message()).0;
-        for &n in &self.reads {
-            if let Some(look) = self.widgets.get_mut(n as usize) {
-                *look = engine.widget(self.slot, n);
-            }
-        }
-        let reads = &self.reads;
-        let visible = |n: &u32| reads.binary_search(n).is_ok();
-        for (n, has, text) in &mut *self.texts {
-            *has = visible(n) && engine.widget_text(self.slot, *n, text);
-        }
-        for (n, has, path) in &mut *self.images {
-            *has = visible(n) && engine.widget_image(self.slot, *n, path);
-        }
-        for (n, has, cells) in &mut *self.arrays {
-            *has = visible(n) && vm.is_some_and(|vm| vm.widget_cells(*n, cells));
-        }
-        for m in &mut *self.menus {
-            m.fresh = false;
-            let look = visible(&m.n)
-                .then(|| self.widgets.get(m.n as usize).copied().flatten())
-                .flatten();
-            let (Some(look), Some(vm)) = (look, vm) else {
-                continue;
-            };
-            if m.revision == Some(look.items) {
-                continue;
-            }
-            m.items.clear();
-            let mut text = Text::EMPTY;
-            let mut fits = true;
-            while vm.widget_item(m.n, m.items.len() as u32, &mut text) {
-                if m.items.len() == m.items.capacity() {
-                    fits = false;
-                    break;
-                }
-                m.items.push(text);
-            }
-            whole &= fits;
-            m.fresh = fits;
-            m.revision = fits.then_some(look.items);
-        }
         self.state = if whole {
             Filled::Whole
         } else {
@@ -819,21 +594,6 @@ impl LookFrame {
                 .collect(),
             cells: self.cells.clone(),
             strings: self.strings.clone(),
-            widgets: self.widgets.clone(),
-            reads: self.reads.clone(),
-            arrays: self.arrays.clone(),
-            menus: self
-                .menus
-                .iter()
-                .map(|m| MenuRead {
-                    revision: None,
-                    fresh: false,
-                    items: Vec::with_capacity(m.items.capacity() * 2),
-                    ..*m
-                })
-                .collect(),
-            texts: self.texts.clone(),
-            images: self.images.clone(),
             fonts: Arc::clone(&self.fonts),
             keys: self.keys.clone(),
             state: Filled::No,
@@ -850,20 +610,6 @@ impl LookFrame {
         let at = list.binary_search_by_key(&key, |c| c.0).ok()?;
         Some(&list.get(at)?.1)
     }
-}
-
-fn worded(kind: &model::Kind) -> bool {
-    matches!(
-        kind,
-        model::Kind::Label | model::Kind::ValueEdit { .. } | model::Kind::Knob { .. }
-    )
-}
-
-fn readable(tree: &model::Interface) -> Vec<u32> {
-    (0u32..)
-        .zip(&tree.widgets)
-        .filter_map(|(n, w)| w.parent.is_none_or(|p| tree.visible(p)).then_some(n))
-        .collect()
 }
 
 fn copy<T: Copy>(to: &mut Vec<T>, from: &[T]) -> bool {
@@ -941,56 +687,5 @@ mod tests {
     fn the_instruments_own_view_wins_over_a_folded_players() {
         let ranks = [2, 2, 2, 1, 0, 2];
         assert_eq!(candidates(6, |s| ranks[s]), [4, 3, 0, 1, 2, 5]);
-    }
-
-    #[test]
-    fn copied_table_cells_update_the_live_tree() {
-        let page = contra_lua::compile(r#"Table{"curve", 2, 0, 0, 1, false}"#, &[], &[])
-            .unwrap()
-            .ui;
-        let mut tree = crate::ui::lua::tree(&page, &|_| None);
-        let mut frame = LookFrame::lua(0, &tree);
-        frame.arrays[0].1 = true;
-        frame.arrays[0].2.copy_from_slice(&[0.25, 0.75]);
-        assert!(!frame.apply(&mut tree).is_empty());
-        assert_eq!(
-            tree.widgets[0].value,
-            Some(model::Value::Reals(vec![0.25, 0.75]))
-        );
-        assert!(frame.apply(&mut tree).is_empty());
-    }
-
-    #[test]
-    fn an_outgrown_lua_frame_comes_back_with_more_room() {
-        let page = contra_lua::compile(r#"Menu{"m", {"a"}}"#, &[], &[])
-            .unwrap()
-            .ui;
-        let tree = crate::ui::lua::tree(&page, &|_| None);
-        let mut frame = LookFrame::lua(0, &tree);
-        let room = frame.menus[0].items.capacity();
-        frame.state = Filled::Overflowed;
-        let frame = frame.kept();
-        assert_eq!(frame.menus[0].items.capacity(), room * 2);
-        assert!(frame.state == Filled::No);
-    }
-
-    #[test]
-    fn copied_menu_items_replace_the_dropdown() {
-        let page = contra_lua::compile(r#"Menu{"m", {"a"}}"#, &[], &[])
-            .unwrap()
-            .ui;
-        let mut tree = crate::ui::lua::tree(&page, &|_| None);
-        let mut frame = LookFrame::lua(0, &tree);
-        let menu = &mut frame.menus[0];
-        menu.items
-            .extend([Text::from_str_cut("a").0, Text::from_str_cut("b").0]);
-        menu.fresh = true;
-        assert!(!frame.apply(&mut tree).is_empty());
-        let model::Kind::Menu { items } = &tree.widgets[0].kind else {
-            panic!("a menu");
-        };
-        let texts: Vec<_> = items.iter().map(|i| (i.text.as_str(), i.value)).collect();
-        assert_eq!(texts, [("a", 1), ("b", 2)]);
-        assert!(frame.apply(&mut tree).is_empty());
     }
 }

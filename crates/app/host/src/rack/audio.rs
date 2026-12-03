@@ -518,7 +518,6 @@ impl RackAudio {
                 p.engine.set_click(t.slot, id, [false; 3], 0);
                 p.engine.set_control(t.slot, id, value);
             }
-            Control::Widget(n) => p.engine.set_widget(t.slot, n, plain, None),
         }
         self.ui_scripts_ns += ns_since(start);
         self.mark_part_dirty(t.part);
@@ -916,7 +915,6 @@ impl RackAudio {
             | Command::ControlText { part, .. }
             | Command::DropItem { part, .. }
             | Command::ControlDrop { part, .. }
-            | Command::Widget { part, .. }
             | Command::Sound { part, .. }
             | Command::SetParam { part, .. }
             | Command::SlotEdit { part, .. }
@@ -959,7 +957,6 @@ impl RackAudio {
             Command::ControlText { .. } | Command::DropItem { .. } => !ch.typed.is_full(),
             Command::Control { .. }
             | Command::ControlDrop { .. }
-            | Command::Widget { .. }
             | Command::SetParam { .. }
             | Command::SlotEdit { .. }
             | Command::BusMute { .. }
@@ -1291,17 +1288,6 @@ impl RackAudio {
                 p.engine.set_click(slot, id, [false; 3], 0);
                 p.engine.drop_event(slot, drop, over);
                 p.engine.set_control(slot, id, 0);
-            }),
-            Command::Widget {
-                part,
-                generation,
-                ui_seq,
-                slot,
-                n,
-                value,
-                cell,
-            } => self.run_ui_cmd(part, generation, Some(ui_seq), true, |p| {
-                p.engine.set_widget(slot, n, value, cell);
             }),
             Command::SetParam {
                 part,

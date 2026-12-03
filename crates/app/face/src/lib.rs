@@ -14,7 +14,6 @@ mod keybed;
 mod looks;
 mod nui;
 mod picture;
-pub mod toontrack;
 mod waves;
 mod widget;
 use contra_ui_model as ui;

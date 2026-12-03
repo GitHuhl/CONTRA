@@ -1,4 +1,4 @@
-//! A part's script state for the project: persistent KSP variables and Lua widgets,
+//! A part's script state for the project: persistent KSP variables,
 //! captured incrementally on the audio thread via [`Capture`] and serialized to saved form.
 
 use std::collections::HashMap;
@@ -6,14 +6,10 @@ use std::collections::HashMap;
 use contra_engine::{Engine, Text};
 use contra_ksp::{Cells, FIRST_UI_ID, Persistence, Script};
 
-use crate::ui::lua::Page as _;
-
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Vars {
     pub script: usize,
     pub vars: Vec<Var>,
-    pub widgets: Vec<(Box<str>, u32)>,
-    pub state: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -66,29 +62,6 @@ impl Vars {
     }
 
     #[must_use]
-    pub fn lua(script: usize, page: &contra_lua::Ui) -> Self {
-        const VALUED: [&str; 6] = [
-            "Knob",
-            "Slider",
-            "NumBox",
-            "Menu",
-            "OnOffButton",
-            "MultiStateButton",
-        ];
-        let widgets = (0u32..)
-            .zip(&page.widgets)
-            .filter(|(_, w)| w.persistent && !w.name.is_empty() && VALUED.contains(&&*w.kind))
-            .map(|(n, w)| (w.name.as_str().into(), n))
-            .collect();
-        Self {
-            script,
-            widgets,
-            state: true,
-            ..Self::default()
-        }
-    }
-
-    #[must_use]
     pub fn recall(&self, saved: &[String]) -> contra_engine::Saved {
         let restore = contra_ksp::restore(saved, |key| {
             let var = self.vars.iter().find(|v| contra_ksp::named(&v.name, key))?;
@@ -119,10 +92,6 @@ pub struct Capture {
     controls: Box<[(u8, usize, usize)]>,
     text_spans: Box<[Span]>,
     texts: Box<[Text]>,
-    widgets: Box<[(u8, u32)]>,
-    widget_values: Box<[Option<f64>]>,
-    states: Box<[State]>,
-    files: Box<[State]>,
     seen: Box<[Option<u32>]>,
     fresh: Box<[bool]>,
     at: Cursor,
@@ -148,11 +117,8 @@ enum Cursor {
     Done,
 }
 
-type State = (u8, Box<[u8]>, Option<usize>);
-
 const TEXT_WEIGHT: usize = size_of::<Text>() / size_of::<i64>();
 const CONTROL_WEIGHT: usize = 16;
-const STATE: usize = 16 << 10;
 
 fn is_fresh(fresh: &[bool], slot: u8) -> bool {
     fresh.get(usize::from(slot)).copied().unwrap_or(false)
@@ -231,14 +197,6 @@ impl Capture {
             .filter(|s| s.control)
             .flat_map(|s| (0..s.len).map(move |n| (s.slot, s.base + n, s.to + n)))
             .collect();
-        let widgets: Box<[(u8, u32)]> = slotted()
-            .flat_map(|(slot, v)| v.widgets.iter().map(move |&(_, n)| (slot, n)))
-            .collect();
-        let states: Box<[State]> = slotted()
-            .filter(|(_, v)| v.state)
-            .map(|(slot, _)| (slot, vec![0; STATE].into(), None))
-            .collect();
-        let files = states.clone();
         Box::new(Self {
             part,
             generation,
@@ -248,10 +206,6 @@ impl Capture {
             spans,
             controls,
             text_spans,
-            widget_values: vec![None; widgets.len()].into(),
-            widgets,
-            states,
-            files,
             seen: vec![None; slots.len()].into(),
             fresh: vec![false; slots.len()].into(),
             at: Cursor::Start,
@@ -323,38 +277,6 @@ impl Capture {
             *fresh = now.is_none() || *seen != now;
             *seen = now;
         }
-        for (slot, room, len) in self
-            .states
-            .iter_mut()
-            .filter(|s| is_fresh(&self.fresh, s.0))
-        {
-            *len = engine.save_state(*slot, room);
-        }
-        for (slot, room, len) in self.files.iter_mut() {
-            *len = is_fresh(&self.fresh, *slot)
-                .then(|| engine.take_file(*slot, room))
-                .flatten();
-        }
-        for (value, &(slot, n)) in self
-            .widget_values
-            .iter_mut()
-            .zip(self.widgets.iter())
-            .filter(|(_, w)| is_fresh(&self.fresh, w.0))
-        {
-            *value = engine.widget(slot, n).map(|w| w.value);
-        }
-    }
-
-    pub(crate) fn take_files(&mut self) -> Vec<(String, String)> {
-        self.files
-            .iter_mut()
-            .filter_map(|(_, room, len)| {
-                let (path, text) = std::str::from_utf8(room.get(..len.take()?)?)
-                    .ok()?
-                    .split_once('\n')?;
-                Some((path.to_owned(), text.to_owned()))
-            })
-            .collect()
     }
 
     pub(crate) fn is_at_start(&self) -> bool {
@@ -389,24 +311,6 @@ impl Capture {
             &last.texts,
             &self.fresh,
         );
-        for ((mine, _), theirs) in self
-            .widget_values
-            .iter_mut()
-            .zip(self.widgets.iter())
-            .zip(last.widget_values.iter())
-            .filter(|((_, w), _)| !is_fresh(&self.fresh, w.0))
-        {
-            *mine = *theirs;
-        }
-        for (mine, theirs) in self
-            .states
-            .iter_mut()
-            .zip(last.states.iter_mut())
-            .filter(|(s, _)| !is_fresh(&self.fresh, s.0))
-        {
-            std::mem::swap(&mut mine.1, &mut theirs.1);
-            mine.2 = theirs.2;
-        }
     }
 }
 
@@ -470,7 +374,6 @@ pub fn saved(loaded: &[Vec<String>], slots: &[Vars], capture: &Capture) -> Vec<V
         )
         .collect();
     let mut out = loaded.to_vec();
-    lua_saved(&mut out, slots, capture);
     for (slot, vars) in slots.iter().enumerate() {
         let (Ok(slot), Some(entries)) = (u8::try_from(slot), out.get_mut(vars.script)) else {
             continue;
@@ -522,43 +425,6 @@ fn numbers_entry(name: &str, cells: &[i64], real: bool) -> String {
     entry
 }
 
-fn lua_saved(out: &mut [Vec<String>], slots: &[Vars], capture: &Capture) {
-    let read: HashMap<(u8, u32), Option<f64>> = capture
-        .widgets
-        .iter()
-        .copied()
-        .zip(capture.widget_values.iter().copied())
-        .collect();
-    for (slot, vars) in slots.iter().enumerate() {
-        let (Ok(slot), Some(entries)) = (u8::try_from(slot), out.get_mut(vars.script)) else {
-            continue;
-        };
-        let mut by_name: HashMap<String, usize> = entries
-            .iter()
-            .enumerate()
-            .filter_map(|(n, e)| Some((e.split_once('=')?.0.to_owned(), n)))
-            .collect();
-        let state = capture
-            .states
-            .iter()
-            .find(|s| s.0 == slot)
-            .and_then(|(_, room, len)| std::str::from_utf8(room.get(..(*len)?)?).ok())
-            .map(|s| {
-                (
-                    contra_lua::STATE.into(),
-                    format!("{}={s}", contra_lua::STATE),
-                )
-            });
-        let values = vars.widgets.iter().filter_map(|(name, n)| {
-            let value = read.get(&(slot, *n)).copied().flatten()?;
-            Some((name.to_string(), format!("{name}={value}")))
-        });
-        for (name, entry) in values.chain(state) {
-            upsert_entry(entries, &mut by_name, name, entry);
-        }
-    }
-}
-
 fn bare(name: &str) -> String {
     name.trim_start_matches(['$', '%', '~', '?', '@', '!'])
         .to_ascii_lowercase()
@@ -566,30 +432,6 @@ fn bare(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_lua_pages_persistent_widgets_save_as_name_equals_value() {
-        let page = contra_lua::compile(
-            r#"Knob{"Air", 64, 0, 127} Knob{"Temp", 1, persistent=false}
-               OnOffButton{"Hold", false} Label{"Says"}"#,
-            &[],
-            &[],
-        )
-        .unwrap()
-        .ui;
-        let vars = Vars::lua(0, &page);
-        assert_eq!(vars.widgets, [("Air".into(), 0), ("Hold".into(), 2)]);
-        let mut capture = Capture::new(0, 0, std::slice::from_ref(&vars));
-        capture.widget_values = [Some(100.), Some(1.)].into();
-        let state = br#"{["ccVel"]=100,}"#;
-        let (_, room, len) = &mut capture.states[0];
-        room[..state.len()].copy_from_slice(state);
-        *len = Some(state.len());
-        let loaded = vec![vec!["Air=64".to_owned(), "Other=3".to_owned()]];
-        let out = saved(&loaded, std::slice::from_ref(&vars), &capture);
-        let state = r#"__state={["ccVel"]=100,}"#;
-        assert_eq!(out, [vec!["Air=100", "Other=3", "Hold=1", state]]);
-    }
 
     #[test]
     fn captured_values_replace_the_loaded_ones_in_kontakts_form() {

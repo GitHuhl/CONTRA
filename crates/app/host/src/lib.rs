@@ -17,8 +17,6 @@ pub mod script;
 pub mod sound;
 pub mod state;
 pub use contra_face as ui;
-/// The picture a UVI bank shows in the browser.
-pub use contra_format_uvi::cover as bank_cover;
 pub mod view;
 
 mod error {
@@ -31,8 +29,6 @@ mod error {
         Format(#[from] contra_format::FormatError),
         #[error(transparent)]
         Kontakt(#[from] contra_format_kontakt::Error),
-        #[error(transparent)]
-        Uvi(#[from] contra_format_uvi::Error),
         #[error("part {part} is past the rack's {max}")]
         PartOutOfRange { part: usize, max: usize },
         #[error("every part is in use")]

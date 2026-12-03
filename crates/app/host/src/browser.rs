@@ -266,7 +266,6 @@ impl Browser {
                 scanning.found.store(0, Ordering::Relaxed);
                 let roots = discover::merge(&user, &all, &hidden);
                 let mut cache = cache_path.as_deref().map(Cache::load).unwrap_or_default();
-                cache.invalidate_protected(contra_format_uvi::has_cached_key);
                 let Some(mut catalog) = contra_library::scan_incremental(
                     &roots,
                     &scanning,
@@ -621,37 +620,12 @@ impl Browser {
     }
 }
 
+/// Kontakt libraries have no banks of programs to list.
 fn inspect_bank(b: &Path) -> Result<contra_library::BankListing, contra_library::BankError> {
-    if b.extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("sf2") || e.eq_ignore_ascii_case("sf3"))
-    {
-        return contra_format_sf2::list_presets(b)
-            .map(|list| contra_library::BankListing {
-                presets: list
-                    .into_iter()
-                    .map(|p| {
-                        let trimmed = p.name.trim();
-                        let safe = if trimmed.is_empty() {
-                            "Preset".to_string()
-                        } else {
-                            trimmed.replace(['/', '\\'], "-")
-                        };
-                        format!("{:03}:{:03} {safe}.sf2p", p.bank, p.program)
-                    })
-                    .collect(),
-                protection: contra_library::ProtectionStatus::Open,
-            })
-            .map_err(|e| contra_library::BankError::failed(e.to_string()));
-    }
-    contra_format_uvi::inspect_programs(b)
-        .map(|(presets, protection)| contra_library::BankListing {
-            presets,
-            protection,
-        })
-        .map_err(|e| match e.protection() {
-            Some(status) => contra_library::BankError::protected(status.clone()),
-            None => contra_library::BankError::failed(e.to_string()),
-        })
+    Err(contra_library::BankError::failed(format!(
+        "{}: not a Kontakt instrument",
+        b.display()
+    )))
 }
 
 fn save(path: &Path, value: &impl serde::Serialize) {

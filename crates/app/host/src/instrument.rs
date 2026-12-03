@@ -1,14 +1,14 @@
 //! Loading an instrument file into a plan the engine plays: the format reads
 //! it into the IR, prepare loads its samples, its script is compiled.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use contra_engine::{Plan, ir};
-use contra_format::{EntryRef, FormatError, FormatId, LoadCx, LoadOptions, Notes, Registry};
+use contra_format::{EntryRef, FormatError, LoadCx, LoadOptions, Notes, Registry};
 use contra_prepare::prepare;
 use contra_stream::Store;
 
@@ -46,13 +46,7 @@ pub fn registry() -> &'static Registry {
     static REGISTRY: OnceLock<Registry> = OnceLock::new();
     REGISTRY.get_or_init(|| {
         let mut reg = Registry::new();
-        reg.register(contra_format_native::Native)
-            .register(contra_format_sfz::Sfz)
-            .register(contra_format_decentsampler::DecentSampler)
-            .register(contra_format_sf2::Sf2)
-            .register(contra_format_toontrack::Toontrack)
-            .register(contra_format_uvi::Uvi)
-            .register(contra_format_kontakt::Kontakt);
+        reg.register(contra_format_kontakt::Kontakt);
         reg
     })
 }
@@ -72,12 +66,14 @@ pub struct Loaded {
     pub name: String,
     pub plan: Plan,
     pub diagnostics: Vec<ir::Diagnostic>,
+    /// By script slot, what a KSP script's UI tree is built from
+    /// ([`crate::ui::interface`] once the engine ran `on init`).
     pub faces: Vec<Option<crate::ui::Face>>,
-    pub pages: Vec<Option<contra_lua::Ui>>,
+    /// By script slot, its persistent variables ([`crate::persist`]).
     pub persist: Vec<crate::persist::Vars>,
+    /// By script slot, a KSP script's catalog names as compiled: the
+    /// engine-parameter id `SYMBOL_BASE + n` it passes is name n.
     pub symbols: Vec<Box<[Box<str>]>>,
-    pub lua_runtimes: Vec<(Arc<contra_lua::RuntimeChannel>, String)>,
-    pub lua_slot_samples: HashMap<(u32, u16), (PathBuf, u64)>,
 }
 
 pub fn read(path: &Path) -> Result<ir::Instrument, Error> {
@@ -214,14 +210,6 @@ fn read_file(
         .sniff_file(path)
         .map_err(|e| FormatError::io(path, e))?
     {
-        Some((fmt, _)) if fmt.id() == FormatId::Uvi => {
-            let next = std::cell::Cell::new(0);
-            let swaps = |script: &ir::Script| {
-                let n = next.replace(next.get() + 1);
-                script_swaps(script, saved.get(n).unwrap_or(&script.saved))
-            };
-            Ok(contra_format_uvi::load_with(path, &swaps)?)
-        }
         Some((fmt, _)) => {
             let mut notes = Notes::default();
             let options = LoadOptions {
@@ -242,11 +230,6 @@ pub struct Preset {
     pub base: PathBuf,
     pub saved: Vec<Vec<String>>,
     pub effects: bool,
-}
-
-#[must_use]
-pub fn sf2_slot(path: &Path) -> Option<(&Path, u16, u16)> {
-    contra_format_sf2::parse_slot(path)
 }
 
 #[must_use]
@@ -350,53 +333,14 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
         progress.set_stage(contra_protocol::LoadStage::Scripts as u8);
     }
     let scripts_start = Instant::now();
-    let (mut faces_time, mut faces, mut pages) = (Duration::ZERO, Vec::new(), Vec::new());
-    let (mut persist, mut symbols, mut lua_runtimes) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut faces_time, mut faces) = (Duration::ZERO, Vec::new());
+    let (mut persist, mut symbols) = (Vec::new(), Vec::new());
     diagnostics.extend(instrument.diagnostics);
     plan.knob_blends = instrument.knob_blends.clone();
     plan.knob_lfos = instrument.knob_lfos.clone();
     let (mut factory_folder, mut conditions, mut origin) = (None, Vec::<String>::new(), None);
 
     for (n, script) in instrument.scripts.iter().enumerate() {
-        if script.dialect == ir::Dialect::Lua {
-            COMPILES.fetch_add(1, Ordering::Relaxed);
-            match contra_lua::compile(&script.source, &lua_modules(script), &script.saved) {
-                Ok(mut compiled) => {
-                    lua_runtimes.push((compiled.enable_runtime(), lua_script_dir(script)));
-                    persist.push(crate::persist::Vars::lua(n, &compiled.ui));
-                    pages.push(Some(std::mem::take(&mut compiled.ui)));
-                    let slot = u8::try_from(plan.scripts.len()).unwrap_or(u8::MAX);
-                    for k in instrument.knob_mods.iter().filter(|k| k.script == n) {
-                        let found = contra_engine::Foreign::controls(&compiled)
-                            .iter()
-                            .rposition(|c| *c == k.name);
-                        if let Some(id) = found.and_then(|i| i32::try_from(i).ok()) {
-                            plan.knob_mods.push(contra_engine::KnobModPlan {
-                                slot,
-                                id,
-                                source: k.source,
-                                scale: k.scale,
-                            });
-                        } else {
-                            diagnostics.push(ir::Diagnostic {
-                                impact: ir::Impact::Audible,
-                                feature: "script knob route to a missing control".into(),
-                                detail: format!("{}: {}", script.name, k.name),
-                            });
-                        }
-                    }
-                    plan.scripts.push(crate::script::lua_plan(compiled));
-                    symbols.push(Box::default());
-                    faces.push(None);
-                }
-                Err(e) => diagnostics.push(ir::Diagnostic {
-                    impact: ir::Impact::Broken,
-                    feature: "script compile".into(),
-                    detail: format!("{}: {e}", script.name),
-                }),
-            }
-            continue;
-        }
         if script.container != origin {
             conditions.clear();
             origin.clone_from(&script.container);
@@ -464,7 +408,6 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
                 face.player = script.player;
                 faces.push(Some(face));
                 faces_time += start.elapsed();
-                pages.push(None);
                 persist.push(crate::persist::Vars::of(n, &compiled));
             }
             Err(e) => diagnostics.push(ir::Diagnostic {
@@ -486,21 +429,6 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
     if declares("NO_SYS_SCRIPT_PEDAL") {
         plan.sustain_pedal = contra_engine::SustainPedal::ToScripts;
     }
-    let mut lua_slot_samples = HashMap::new();
-    if !lua_runtimes.is_empty() {
-        for (g, group) in instrument.groups.iter().enumerate() {
-            let Ok(group_id) = u32::try_from(g) else {
-                continue;
-            };
-            for z in &group.zones {
-                if let Some(s) = instrument.samples.get(z.sample) {
-                    lua_slot_samples
-                        .entry((group_id, z.slot))
-                        .or_insert_with(|| (s.file.clone(), s.offset));
-                }
-            }
-        }
-    }
     Loaded {
         timings: BuildTimings {
             files: files_time,
@@ -512,45 +440,9 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
         plan,
         diagnostics,
         faces,
-        pages,
         persist,
         symbols,
-        lua_runtimes,
-        lua_slot_samples,
     }
-}
-
-fn lua_script_dir(script: &ir::Script) -> String {
-    let Some((_, bytes)) = script.data.iter().find(|(name, _)| name == "__dir.lua") else {
-        return String::new();
-    };
-    let text = String::from_utf8_lossy(bytes);
-    text.trim()
-        .strip_prefix("return")
-        .map(str::trim)
-        .and_then(|s| s.strip_prefix('"')?.strip_suffix('"'))
-        .map(|inner| inner.replace("\\\"", "\"").replace("\\\\", "\\"))
-        .unwrap_or_default()
-}
-
-fn script_swaps(script: &ir::Script, saved: &[String]) -> Vec<contra_format_uvi::Swap> {
-    contra_lua::sample_loads(&script.source, &lua_modules(script), saved)
-        .into_iter()
-        .map(|l| contra_format_uvi::Swap {
-            group: l.group,
-            slot: l.slot,
-            path: l.path,
-            root: l.root,
-        })
-        .collect()
-}
-
-fn lua_modules(script: &ir::Script) -> Vec<(String, String)> {
-    script
-        .data
-        .iter()
-        .map(|(name, bytes)| (name.clone(), String::from_utf8_lossy(bytes).into_owned()))
-        .collect()
 }
 
 fn line_at(source: &str, at: usize) -> &str {

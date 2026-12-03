@@ -14,16 +14,16 @@ const BLOCK: usize = 128;
 const MAX_BLOCK: usize = 4096;
 const TAIL_SECONDS: u64 = 20;
 
-pub fn run(path: &Path, scenario_name: &str, oracle: bool) -> Result<(Value, String)> {
+pub fn run(path: &Path, scenario_name: &str) -> Result<(Value, String)> {
     let events = if scenario_name == "user" {
         scenario::user()
     } else {
         scenario::file(Path::new(scenario_name))?
     };
-    run_events(path, scenario_name, events, oracle, false)
+    run_events(path, scenario_name, events)
 }
 
-pub fn segment(path: &Path, part: u64, oracle: bool) -> Result<(Value, String)> {
+pub fn segment(path: &Path, part: u64) -> Result<(Value, String)> {
     let names = [
         "legato slow",
         "legato fast",
@@ -35,15 +35,13 @@ pub fn segment(path: &Path, part: u64, oracle: bool) -> Result<(Value, String)> 
     let name = names
         .get(usize::try_from(part)?)
         .context("invalid segment")?;
-    run_events(path, name, scenario::user_segment(part), oracle, true)
+    run_events(path, name, scenario::user_segment(part))
 }
 
 fn run_events(
     path: &Path,
     scenario_name: &str,
     events: Vec<scenario::Input>,
-    oracle: bool,
-    first_onset: bool,
 ) -> Result<(Value, String)> {
     let end = events.last().map_or(0, |e| e.frame);
     ensure!(end <= u64::from(RATE) * 3600, "scenario exceeds one hour");
@@ -58,7 +56,6 @@ fn run_events(
     let mut ir = contra_host::instrument::read(path)
         .map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?;
     // CONTRA_SCRIPT_SOURCE=<dir>: script n's source is <dir>/n.ksp when that file exists
-    // (the oracle capture loads the same files, so both sides run the same edited script).
     // A file past the last script plays in the next empty slot (a probe).
     if let Some(dir) = std::env::var_os("CONTRA_SCRIPT_SOURCE") {
         for n in 0..5 {
@@ -89,7 +86,7 @@ fn run_events(
         .collect();
     // KSP sources by slot, to name the array a runtime fault hit.
     let sources: Vec<Option<String>> = (ir.scripts.iter())
-        .map(|s| (s.dialect == contra_engine::ir::Dialect::Ksp).then(|| s.source.clone()))
+        .map(|s| Some(s.source.clone()))
         .collect();
     let mut store = Store::new(StoreConfig::DEFAULT).context("creating sample store")?;
     let loaded = contra_host::instrument::build(ir, RATE, &mut store);
@@ -348,8 +345,8 @@ fn run_events(
         std::fs::write(file, &times).context("writing CONTRA_INSPECT_TIMES")?;
     }
     let script_faults = faults(&engine.script_faults(), &sources);
-    let ui = ui_build(path, &loaded.faces, &loaded.pages, &engine);
-    let shown = ui_shown(path, &loaded.faces, &loaded.pages, &engine);
+    let ui = ui_build(path, &loaded.faces, &engine);
+    let shown = ui_shown(path, &loaded.faces, &engine);
     let loudest_remaining = engine
         .inspect_voices()
         .map(|v| v.last_peak)
@@ -434,26 +431,6 @@ fn run_events(
         && wait_timeouts == 0
         && stream_stats.read_errors == 0
         && stream_stats.requests_refused == 0;
-    // CONTRA_INSPECT_WAV=<file>: also write what v3 rendered, for offline A/B.
-    if let Some(out) = std::env::var_os("CONTRA_INSPECT_WAV") {
-        super::oracle::wav(Path::new(&out), &rendered)?;
-    }
-    let reference = if oracle {
-        if complete {
-            Some(
-                match super::oracle::run(path, &events, &rendered, first_onset) {
-                    Ok(value) => value,
-                    Err(error) => json!({"status":"error", "reason":format!("{error:#}")}),
-                },
-            )
-        } else {
-            Some(
-                json!({"status":"error", "reason":"v3 render incomplete; oracle comparison skipped"}),
-            )
-        }
-    } else {
-        None
-    };
     let mut summary = format!(
         "{}: scenario {scenario_name}, {} input events\n  peak {peak:.6}, clipped samples {clipped}, max sample jump {jump:.6}\n  {} voices active {:.3} s after last note-off (per-voice last-render peak before group FX in JSON)\n  loudest remaining voice peak {loudest_remaining:.8}; EQ route snapshots: {}; max CC-window HF energy {burst_peak:.8}\n  missing sample frames: {}; offline wait timeouts: {wait_timeouts}; render complete: {complete}; audio FNV-1a: {fingerprint}\n",
         loaded.name,
@@ -475,35 +452,6 @@ fn run_events(
         timing.get("p99_us").and_then(Value::as_f64).unwrap_or(0.0),
         timing.get("max_us").and_then(Value::as_f64).unwrap_or(0.0)
     ));
-    if let Some(reference) = &reference {
-        let status = reference
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("error");
-        let detail = reference
-            .get("reason")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let difference = reference
-            .get("comparison")
-            .and_then(|r| r.get("level_diff_db"))
-            .and_then(Value::as_f64);
-        let peak_difference = reference
-            .get("comparison")
-            .and_then(|r| r.get("peak_diff_db"))
-            .and_then(Value::as_f64);
-        let native_jump = reference
-            .get("native_metrics")
-            .and_then(|r| r.get("max_sample_jump"))
-            .and_then(Value::as_f64);
-        let db =
-            |v: Option<f64>| v.map_or_else(|| "unavailable".to_owned(), |x| format!("{x:+.2} dB"));
-        let jump = native_jump.map_or_else(|| "unavailable".to_owned(), |x| format!("{x:.6}"));
-        summary.push_str(&format!(
-            "  oracle: {status}; native minus v3 RMS {}, peak {}; native max jump {jump} {detail}\n",
-            db(difference), db(peak_difference)
-        ));
-    }
     let unanswered_pars = engine.unanswered_pars();
     let unanswered_par_names: Vec<Value> = unanswered_pars
         .iter()
@@ -516,7 +464,7 @@ fn run_events(
     let mut out = json!({"schema_version":1,"command":"play","instrument":path,"engine":"v3",
         "result":{"scenario":scenario_name,"rate":RATE,"events":events.iter().map(|e|json!({"frame":e.frame,"event":e.description})).collect::<Vec<_>>(),
         "trace":trace,"stage_events":stage_events,"script_symbols":script_symbols,"symbol_base":contra_ksp::SYMBOL_BASE,"route_events":route_events,"route_event_semantics":"values evaluated during CC or note-on processing before smoothing, combining and clamping; dependency flags are structural","trace_events_dropped":dropped,"remaining_voices":left,"metrics":{"peak":peak,"rms":rms,"clipped_samples":clipped,"max_sample_jump":jump,"cc_hf_bursts":bursts,"octave_bands":octave_bands,"octave_time":octave_time},
-        "oracle":reference,"diagnostics":diagnostics,"engine_stats":format!("{stats:?}"), "process_ms":process_time.as_secs_f64() * 1e3, "load_ms":load_ms, "script_faults":script_faults, "unhandled_actions":engine.unhandled_actions().iter().map(|(a, n)| json!([format!("{a:?}"), n])).collect::<Vec<_>>(), "unanswered_pars":unanswered_pars.iter().take(40).map(|(p, n)| json!([p, n])).collect::<Vec<_>>(), "action_calls":engine.action_calls().iter().take(12).map(|(a, n)| json!([format!("{a:?}"), n])).collect::<Vec<_>>(), "peak_voices":peak_voices, "blocks_with_voices":voice_blocks, "block_timing":timing, "load_timing":load_timing, "play_timing":play_timing, "event_blocks_mono_ns":event_blocks, "audio_s":stop as f64 / f64::from(RATE), "stream_stats":format!("{stream_stats:?}"), "missing_blocks":missing_blocks, "settle_timeouts":wait_timeouts, "render_complete":complete,"audio_fnv1a64":fingerprint,"unavailable":["instantaneous per-route smoothed values", "controller dependencies hidden inside arbitrary script state"]}});
+        "diagnostics":diagnostics,"engine_stats":format!("{stats:?}"), "process_ms":process_time.as_secs_f64() * 1e3, "load_ms":load_ms, "script_faults":script_faults, "unhandled_actions":engine.unhandled_actions().iter().map(|(a, n)| json!([format!("{a:?}"), n])).collect::<Vec<_>>(), "unanswered_pars":unanswered_pars.iter().take(40).map(|(p, n)| json!([p, n])).collect::<Vec<_>>(), "action_calls":engine.action_calls().iter().take(12).map(|(a, n)| json!([format!("{a:?}"), n])).collect::<Vec<_>>(), "peak_voices":peak_voices, "blocks_with_voices":voice_blocks, "block_timing":timing, "load_timing":load_timing, "play_timing":play_timing, "event_blocks_mono_ns":event_blocks, "audio_s":stop as f64 / f64::from(RATE), "stream_stats":format!("{stream_stats:?}"), "missing_blocks":missing_blocks, "settle_timeouts":wait_timeouts, "render_complete":complete,"audio_fnv1a64":fingerprint,"unavailable":["instantaneous per-route smoothed values", "controller dependencies hidden inside arbitrary script state"]}});
     if let Some(result) = out.get_mut("result").and_then(Value::as_object_mut) {
         result.insert(
             "unanswered_par_names".into(),
@@ -569,14 +517,9 @@ fn resolve_par_name(par_id: i32, script_symbols: &[Box<[Box<str>]>]) -> String {
 /// (visible, not a panel). A page can build and still draw nothing (Airy
 /// Soul opened on its folded Chords player's lone menu); null when the
 /// instrument has no page.
-fn ui_shown(
-    path: &Path,
-    faces: &[Option<contra_host::ui::Face>],
-    pages: &[Option<contra_lua::Ui>],
-    engine: &Engine,
-) -> Value {
+fn ui_shown(path: &Path, faces: &[Option<contra_host::ui::Face>], engine: &Engine) -> Value {
     let shown = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        contra_host::view::View::of(faces, pages, engine, Some(path))
+        contra_host::view::View::of(faces, engine, Some(path))
     }));
     let Ok(Some(view)) = shown else {
         return Value::Null;
@@ -626,12 +569,7 @@ fn has_wallpaper(tree: &contra_ui_model::Interface) -> bool {
 
 /// Each script slot's UI as the scenario left it: a build error (a panic too)
 /// or the unsupported source features by name, with no authored values.
-fn ui_build(
-    path: &Path,
-    faces: &[Option<contra_host::ui::Face>],
-    pages: &[Option<contra_lua::Ui>],
-    engine: &Engine,
-) -> Vec<Value> {
+fn ui_build(path: &Path, faces: &[Option<contra_host::ui::Face>], engine: &Engine) -> Vec<Value> {
     let library = std::cell::RefCell::new(contra_host::ui::Library::open(path));
     let meta = |name: &str| library.borrow_mut().meta(name);
     let features = |tree: &contra_ui_model::Interface| {
@@ -641,21 +579,18 @@ fn ui_build(
         }
         json!({"widgets": tree.widgets.len(), "unsupported": n})
     };
-    let one = |slot: usize, face: &Option<contra_host::ui::Face>, page: &Option<contra_lua::Ui>| {
-        Some(match (face, page) {
-            (Some(face), _) => {
-                match contra_host::ui::interface(face, u8::try_from(slot).ok()?, engine, &meta) {
-                    Ok(tree) => features(&tree),
-                    Err(e) => json!({"error": e.to_string()}),
-                }
-            }
-            (None, Some(page)) => features(&contra_host::ui::lua::tree(page, &meta)),
-            (None, None) => return None,
-        })
+    let one = |slot: usize, face: &Option<contra_host::ui::Face>| {
+        let face = face.as_ref()?;
+        Some(
+            match contra_host::ui::interface(face, u8::try_from(slot).ok()?, engine, &meta) {
+                Ok(tree) => features(&tree),
+                Err(e) => json!({"error": e.to_string()}),
+            },
+        )
     };
-    (faces.iter().zip(pages).enumerate())
-        .filter_map(|(slot, (face, page))| {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| one(slot, face, page)))
+    (faces.iter().enumerate())
+        .filter_map(|(slot, face)| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| one(slot, face)))
                 .unwrap_or_else(|_| Some(json!({"error": "panic"})))
                 .map(|mut v| {
                     if let Some(fields) = v.as_object_mut() {

@@ -95,15 +95,6 @@ pub enum Command {
         drop: bool,
         over: bool,
     },
-    Widget {
-        part: usize,
-        generation: u64,
-        ui_seq: u64,
-        slot: u8,
-        n: u32,
-        value: f64,
-        cell: Option<u32>,
-    },
     Sound {
         part: usize,
         generation: u64,
