@@ -153,6 +153,18 @@ impl XcbWindow {
         )
     }
 
+    pub fn set_net_wm_name(
+        &self, title: &str,
+    ) -> Result<VoidCookie<'_, XCBConnection>, ConnectionError> {
+        self.connection.conn.change_property8(
+            PropMode::REPLACE,
+            self.window_id.get(),
+            self.connection.atoms._NET_WM_NAME,
+            self.connection.atoms.UTF8_STRING,
+            title.as_bytes(),
+        )
+    }
+
     pub fn enable_wm_protocols(&self) -> Result<VoidCookie<'_, XCBConnection>, ConnectionError> {
         self.connection.conn.change_property32(
             PropMode::REPLACE,
@@ -170,6 +182,18 @@ impl XcbWindow {
             self.connection.atoms.XdndAware,
             AtomEnum::ATOM,
             &[5u32], // Latest version; hasn't changed since 2002
+        )
+    }
+
+    pub fn set_xembed_info(&self) -> Result<VoidCookie<'_, XCBConnection>, ConnectionError> {
+        let atom = self.connection.atoms._XEMBED_INFO;
+        let info = super::xembed::INFO;
+        self.connection.conn.change_property32(
+            PropMode::REPLACE,
+            self.window_id.get(),
+            atom,
+            atom,
+            &info,
         )
     }
 

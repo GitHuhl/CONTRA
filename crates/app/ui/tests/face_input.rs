@@ -9,7 +9,7 @@ use contra_ui::{Pictures, view};
 use contra_ui_model::{
     self as model, Interface, Kind, MenuItem, Page, PageRef, Range, Rect, Size, Widget, WidgetRef,
 };
-use mui::prelude::{
+use morf::prelude::{
     Buttons, Input, Key, KeyPress, Mods, Point, PointerInput, Size as ViewSize, Ui, Vec2,
 };
 
@@ -80,7 +80,7 @@ impl Face {
         edit.value = Some(model::Value::Integer(0));
         edit.drag = Some(model::Drag {
             axis: model::Orientation::Vertical,
-            sweep: model::Sweep::PerUnit(4.),
+            sweep: model::Sweep::Points(400.),
         });
         edit.reports_release = true;
         let mut table = Widget::new(
@@ -132,7 +132,7 @@ impl Face {
             (1., &[]),
         );
         let el = match popup {
-            Some(menu) => mui::prelude::stack([page, menu]),
+            Some(menu) => morf::prelude::stack([page, menu]),
             None => page,
         };
         let frame = self
@@ -237,10 +237,13 @@ fn library_controls_answer_the_pointer_as_kontakt_plays_them() {
     // A menu floats its items; a pick sets the value and closes it.
     f.click(&input::surface(0, 2), Mods::default());
     assert_eq!(f.gesture.menu, Some(2));
-    f.click(&format!("{}-2", input::surface(0, 2)), Mods::default());
+    f.click(
+        &format!("{}-popup/2", input::surface(0, 2)),
+        Mods::default(),
+    );
     assert_eq!(f.value(2), 2.);
     assert_eq!(f.gesture.menu, None);
-    // A value edit sweeps 4 points a unit: up 20 is 5.
+    // A value edit sweeping its 100 units in 400 points: up 20 is 5.
     let edit = input::surface(0, 3);
     let start = f.at(&edit);
     f.pointer(start, true, Mods::default());
@@ -381,5 +384,481 @@ fn a_momentary_button_rebuilt_while_held_reports_its_release() {
     assert!(
         release.iter().any(|e| e.to == Set::Value(0.)),
         "{release:?}"
+    );
+}
+
+/// A native page's knob with both a drag and a tap gesture (Conflux's
+/// macros, Bend, Mod) lowers to the knob and a tap area right over it: a
+/// drag on the area turns the knob, and the area still reports its press
+/// and release, which run the page's own callbacks.
+#[test]
+fn a_knob_under_its_own_tap_area_turns_and_still_taps() {
+    let mut f = Face::new();
+    let rect = f.tree.widgets.first().map(|w| w.rect).unwrap_or_default();
+    f.tree.widgets.insert(
+        1,
+        Widget::new(
+            "native_ui tap 1 2",
+            PageRef(0),
+            rect,
+            Kind::Button { momentary: true },
+        ),
+    );
+    f.frame(Input::default());
+    let start = f.at(&input::surface(0, 1));
+    let mut edits = f.pointer(start, true, Mods::default());
+    for dy in [20., 60., 100.] {
+        edits.extend(f.pointer(Point::new(start.x, start.y - dy), true, Mods::default()));
+    }
+    edits.extend(f.pointer(Point::new(start.x, start.y - 100.), false, Mods::default()));
+    edits.extend(f.frame(Input::default()));
+    assert_eq!(f.value(0), 50.);
+    let taps: Vec<_> = (edits.iter())
+        .filter(|e| e.widget == WidgetRef(1))
+        .map(|e| &e.to)
+        .collect();
+    assert_eq!(taps, [&Set::Value(1.), &Set::Value(0.)]);
+}
+
+/// A pad runs its callback once on the press and once on the release, not
+/// once per cell it holds: a press and release that do not move send two
+/// edits (Kontakt 8 oracle, probe gate.ksp).
+#[test]
+fn an_xy_pad_calls_back_on_its_press_and_its_release() {
+    let mut f = Face::new();
+    let mut pad = Widget::new(
+        "?pad",
+        PageRef(0),
+        Rect::new(220, 150, 100, 100),
+        Kind::Xy {
+            cursors: 1,
+            sensitivity: [None; 2],
+            mouse_mode: Some(1),
+        },
+    );
+    pad.value = Some(model::Value::Reals(vec![0.5, 0.5]));
+    pad.reports_release = true;
+    f.tree.widgets.push(pad);
+    let n = f.tree.widgets.len() - 1;
+    f.frame(Input::default());
+    let edits = f.click(&input::surface(0, n), Mods::default());
+    assert_eq!(edits.len(), 2, "{edits:?}");
+}
+
+/// A file selector lists its folders then the files its type takes; a
+/// click selects a row and opens a folder's column, and a second click on
+/// a file (a double-click) picks it (Kontakt 8 oracle, probes fs3/fs4.ksp).
+#[test]
+fn a_file_selector_selects_on_a_click_and_picks_on_a_double_click() {
+    let base = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("fs-pick");
+    std::fs::create_dir_all(base.join("sub")).unwrap();
+    for f in ["a.mid", "b.wav", "sub/x.mid"] {
+        std::fs::write(base.join(f), b"").unwrap();
+    }
+    let mut f = Face::new();
+    f.tree.widgets.push(Widget::new(
+        "$files",
+        PageRef(0),
+        Rect::new(100, 200, 300, 85),
+        Kind::FileSelector {
+            base_path: Some(base.to_string_lossy().into_owned()),
+            files: model::Files::Any,
+            column_width: None,
+            tops: Vec::new(),
+        },
+    ));
+    let n = f.tree.widgets.len() - 1;
+    f.frame(Input::default());
+    let id = input::surface(0, n);
+    let (x, y) =
+        f.ui.scene()
+            .and_then(|s| s.surface(id.as_str()))
+            .map_or((0., 0.), |s| (s.frame.x, s.frame.y));
+    let row = |r: f64| Point::new(x + 40., y + 8. + 17. * r);
+    let a = base.join("a.mid").to_string_lossy().into_owned();
+    let mut first = f.pointer(row(1.), true, Mods::default());
+    first.extend(f.pointer(row(1.), false, Mods::default()));
+    first.extend(f.frame(Input::default()));
+    assert!(
+        first
+            .iter()
+            .any(|e| e.to == Set::Browse(a.clone(), vec![0])),
+        "{first:?}"
+    );
+    assert!(
+        !first.iter().any(|e| matches!(e.to, Set::Text(_))),
+        "{first:?}"
+    );
+    let mut second = f.pointer(row(1.), true, Mods::default());
+    second.extend(f.pointer(row(1.), false, Mods::default()));
+    second.extend(f.frame(Input::default()));
+    assert!(
+        second.iter().any(|e| e.to == Set::Text(a.clone())),
+        "{second:?}"
+    );
+    // b.wav is not listed: row 2 is empty, and the folder opens a column.
+    let mut sub = f.pointer(row(0.), true, Mods::default());
+    sub.extend(f.pointer(row(0.), false, Mods::default()));
+    sub.extend(f.frame(Input::default()));
+    let folder = base.join("sub").to_string_lossy().into_owned();
+    assert!(
+        sub.iter()
+            .any(|e| e.to == Set::Browse(folder.clone(), vec![0, 0])),
+        "{sub:?}"
+    );
+}
+
+/// A file drag that leaves the window (or is cancelled) takes the pointer
+/// with it: the mouse area it was over hears it leave, and the next drag
+/// over it is an enter again.
+#[test]
+fn a_file_drag_leaving_the_window_leaves_its_mouse_area() {
+    let mut f = Face::new();
+    f.tree.widgets.push(Widget::new(
+        "$area",
+        PageRef(0),
+        Rect::new(300, 150, 60, 60),
+        Kind::MouseArea {
+            takes: [1, 0, 0],
+            drag: true,
+        },
+    ));
+    let area = WidgetRef(f.tree.widgets.len() - 1);
+    f.frame(Input::default());
+    let at = f.at(&input::surface(0, area.0));
+    let drag = input::FileDrag {
+        at,
+        paths: vec!["/s/kick.wav".into()],
+        dropped: false,
+    };
+    let over = |edits: &[Edit]| -> Vec<bool> {
+        (edits.iter())
+            .filter(|e| e.widget == area)
+            .filter_map(|e| match e.to {
+                Set::Drop { over, .. } => Some(over),
+                _ => None,
+            })
+            .collect()
+    };
+    let enter = |f: &mut Face| {
+        f.pointer(at, false, Mods::default());
+        let page = (&f.tree, PageRef(0));
+        input::files(&f.ui, 0, page, 1., &drag, &mut f.gesture)
+    };
+    assert_eq!(over(&enter(&mut f)), [true]);
+    let mut gone = f.frame(Input::default());
+    gone.extend(f.frame(Input::default()));
+    assert_eq!(over(&gone), [false], "it heard the drag leave");
+    assert_eq!(over(&enter(&mut f)), [true], "and hears the next one enter");
+}
+
+/// A native page's hover area is set while the pointer is over it and let
+/// go when it leaves (Conflux shows its macros' assign toggles while the
+/// row is hovered); its marker must be a surface the scene keeps.
+#[test]
+fn a_hover_area_answers_the_pointer_over_it() {
+    let mut f = Face::new();
+    let mut area = Widget::new(
+        "native_ui tap 1 2",
+        PageRef(0),
+        Rect::new(300, 150, 60, 30),
+        Kind::Button { momentary: true },
+    );
+    area.intercepts_mouse = false;
+    f.tree.widgets.push(area);
+    let n = WidgetRef(f.tree.widgets.len() - 1);
+    f.frame(Input::default());
+    let at = f.at(&input::surface(0, n.0));
+    let inside = Point::new(at.x + 20., at.y + 10.);
+    let mut edits = f.pointer(inside, false, Mods::default());
+    edits.extend(f.pointer(inside, false, Mods::default()));
+    edits.extend(f.pointer(Point::new(5., 5.), false, Mods::default()));
+    edits.extend(f.pointer(Point::new(5., 5.), false, Mods::default()));
+    let set: Vec<_> = (edits.iter())
+        .filter(|e| e.widget == n)
+        .map(|e| &e.to)
+        .collect();
+    assert_eq!(set, [&Set::Value(1.), &Set::Value(0.)]);
+}
+
+/// A page that rebuilds while a control is dragged moves every widget
+/// after a changed one (Conflux shows its assign toggles beside the macro
+/// being dragged): the drag goes on with the same control, and a held
+/// tap still reports its release.
+#[test]
+fn a_drag_and_a_held_tap_survive_a_rebuild_that_moves_them() {
+    let mut f = Face::new();
+    if let Some(knob) = f.tree.widgets.first_mut() {
+        knob.source_id = Some(32768);
+    }
+    let rect = Rect::new(250, 150, 40, 40);
+    f.tree.widgets.push(Widget::new(
+        "native_ui tap 1 2",
+        PageRef(0),
+        rect,
+        Kind::Button { momentary: true },
+    ));
+    let tap = f.tree.widgets.len() - 1;
+    f.frame(Input::default());
+    let knob = f.at(&input::surface(0, 0));
+    let held = f.at(&input::surface(0, tap));
+    // The knob: pressed, then the page puts a label before it.
+    f.pointer(knob, true, Mods::default());
+    f.pointer(Point::new(knob.x, knob.y - 20.), true, Mods::default());
+    let label = Widget::new("", PageRef(0), Rect::new(0, 280, 10, 10), Kind::Label);
+    f.tree.widgets.insert(0, label.clone());
+    f.pointer(Point::new(knob.x, knob.y - 40.), true, Mods::default());
+    f.pointer(Point::new(knob.x, knob.y - 40.), false, Mods::default());
+    f.frame(Input::default());
+    assert_eq!(
+        f.value(1),
+        20.,
+        "the knob, now widget 1, went on to 40 points up"
+    );
+    assert!(!f.gesture.held(), "and let go");
+    // The tap: held, the page puts another label before it, let go.
+    let mut edits = f.pointer(held, true, Mods::default());
+    edits.extend(f.pointer(held, true, Mods::default()));
+    f.tree.widgets.insert(0, label);
+    edits.extend(f.pointer(held, false, Mods::default()));
+    edits.extend(f.frame(Input::default()));
+    let moved = WidgetRef(tap + 2);
+    let set: Vec<_> = (edits.iter())
+        .filter(|e| e.widget == WidgetRef(tap + 1) || e.widget == moved)
+        .map(|e| (e.widget, &e.to))
+        .collect();
+    assert_eq!(
+        set,
+        [
+            (WidgetRef(tap + 1), &Set::Value(1.)),
+            (moved, &Set::Value(0.))
+        ]
+    );
+}
+
+/// A menu floated open closes when the page hides its control, rather than
+/// pick for whatever widget takes its place.
+#[test]
+fn an_open_menu_closes_when_its_control_is_hidden() {
+    let mut f = Face::new();
+    f.frame(Input::default());
+    f.click(&input::surface(0, 2), Mods::default());
+    assert_eq!(f.gesture.menu, Some(2));
+    if let Some(menu) = f.tree.widgets.get_mut(2) {
+        menu.hidden = true;
+    }
+    f.frame(Input::default());
+    assert_eq!(f.gesture.menu, None);
+}
+
+/// A hover area hidden while the pointer is over it hears the pointer
+/// leave, so the page does not stay hovered.
+#[test]
+fn a_hover_area_hidden_under_the_pointer_hears_it_leave() {
+    let mut f = Face::new();
+    let mut area = Widget::new(
+        "native_ui tap 1 2",
+        PageRef(0),
+        Rect::new(300, 150, 60, 30),
+        Kind::Button { momentary: true },
+    );
+    area.intercepts_mouse = false;
+    f.tree.widgets.push(area);
+    let n = f.tree.widgets.len() - 1;
+    f.frame(Input::default());
+    let at = f.at(&input::surface(0, n));
+    let inside = Point::new(at.x + 20., at.y + 10.);
+    let mut edits = f.pointer(inside, false, Mods::default());
+    edits.extend(f.pointer(inside, false, Mods::default()));
+    if let Some(w) = f.tree.widgets.get_mut(n) {
+        w.hidden = true;
+    }
+    edits.extend(f.pointer(inside, false, Mods::default()));
+    edits.extend(f.pointer(inside, false, Mods::default()));
+    let set: Vec<_> = (edits.iter())
+        .filter(|e| e.widget == WidgetRef(n))
+        .map(|e| &e.to)
+        .collect();
+    assert_eq!(set, [&Set::Value(1.), &Set::Value(0.)]);
+}
+
+#[test]
+fn a_replacement_tap_at_the_same_panel_offset_does_not_hear_the_release() {
+    let mut f = Face::new();
+    let left = f.tree.widgets.len();
+    for x in [10, 210] {
+        f.tree.widgets.push(Widget::new(
+            "",
+            PageRef(0),
+            Rect::new(x, 200, 150, 80),
+            Kind::Panel,
+        ));
+    }
+    let tap = f.tree.widgets.len();
+    for parent in [left, left + 1] {
+        let mut area = Widget::new(
+            "native_ui tap 1 2",
+            PageRef(0),
+            Rect::new(10, 10, 40, 20),
+            Kind::Button { momentary: true },
+        );
+        area.parent = Some(WidgetRef(parent));
+        f.tree.widgets.push(area);
+    }
+    f.frame(Input::default());
+    let at = f.at(&input::surface(0, tap));
+    f.pointer(at, true, Mods::default());
+    let press = f.pointer(at, true, Mods::default());
+    assert!(
+        press
+            .iter()
+            .any(|e| e.widget == WidgetRef(tap) && e.to == Set::Value(1.))
+    );
+
+    f.tree.widgets.remove(tap);
+    let mut release = f.pointer(at, false, Mods::default());
+    release.extend(f.frame(Input::default()));
+    assert!(release.is_empty(), "{release:?}");
+}
+
+#[test]
+fn an_entry_keeps_its_focus_and_target_if_the_tree_changes_just_after_opening() {
+    let mut f = Face::new();
+    let a = f.tree.widgets.len() - 1;
+    f.tree.widgets[a].text = "first".into();
+    f.tree.widgets[a].source_id = Some(1);
+    let b = a + 1;
+    let mut second = Widget::new(
+        "@second",
+        PageRef(0),
+        Rect::new(230, 100, 80, 18),
+        Kind::TextEdit,
+    );
+    second.text = "second".into();
+    second.source_id = Some(2);
+    f.tree.widgets.push(second);
+    f.frame(Input::default());
+    f.click(&input::surface(0, b), Mods::default());
+    let focus =
+        f.ui.focus_key()
+            .expect("the open entry is focused")
+            .to_owned();
+
+    // The next read sees A at B's old index, before it has revisited the open entry.
+    f.tree.widgets.insert(
+        a,
+        Widget::new("", PageRef(0), Rect::new(0, 280, 10, 10), Kind::Label),
+    );
+    f.frame(Input {
+        text: "!".into(),
+        ..Input::default()
+    });
+    assert_eq!(f.ui.focus_key(), Some(focus.as_str()));
+    f.frame(Input {
+        keys: vec![KeyPress {
+            key: Key::Enter,
+            mods: Mods::default(),
+        }],
+        ..Input::default()
+    });
+    let edits = f.frame(Input::default());
+    assert_eq!(
+        edits.iter().map(|e| (e.widget, &e.to)).collect::<Vec<_>>(),
+        [(WidgetRef(b + 1), &Set::Text("second!".into()))]
+    );
+    assert_eq!(f.tree.widgets[b].text, "first");
+}
+
+#[test]
+fn a_hidden_hover_area_in_another_panel_does_not_hear_the_other_hovered() {
+    let mut f = Face::new();
+    let left = f.tree.widgets.len();
+    for x in [10, 210] {
+        f.tree.widgets.push(Widget::new(
+            "",
+            PageRef(0),
+            Rect::new(x, 200, 150, 80),
+            Kind::Panel,
+        ));
+    }
+    let first = f.tree.widgets.len();
+    for (i, parent) in [left, left + 1].into_iter().enumerate() {
+        let mut area = Widget::new(
+            "native_ui hover",
+            PageRef(0),
+            Rect::new(10, 10, 40, 20),
+            Kind::Button { momentary: true },
+        );
+        area.parent = Some(WidgetRef(parent));
+        area.intercepts_mouse = false;
+        area.hidden = i == 1;
+        f.tree.widgets.push(area);
+    }
+    let hidden = first + 1;
+    f.frame(Input::default());
+    let at = f.at(&input::surface(0, first));
+    let inside = Point::new(at.x + 10., at.y + 10.);
+    let mut edits = f.pointer(inside, false, Mods::default());
+    edits.extend(f.pointer(inside, false, Mods::default()));
+    assert!(
+        edits
+            .iter()
+            .any(|e| e.widget == WidgetRef(first) && e.to == Set::Value(1.))
+    );
+    assert!(
+        edits.iter().all(|e| e.widget != WidgetRef(hidden)),
+        "hidden sibling in another panel got hover edits: {edits:?}"
+    );
+}
+
+#[test]
+fn binding_param_knob_drag_preserves_fractional_real_value() {
+    let mut f = Face::new();
+    let mut knob = Widget::new(
+        "cutoff",
+        PageRef(0),
+        Rect::new(260, 10, 40, 40),
+        Kind::Knob {
+            range: Range {
+                min: 0.0,
+                max: 1.0,
+                default: 0.5,
+                step: None,
+            },
+            display: model::Display::default(),
+        },
+    );
+    knob.binding = model::Binding::Param(model::ParamBinding::with_map(
+        model::ir::Scope::Group(0),
+        model::ir::ParamAddr::FilterCutoff { insert: 0 },
+        model::ParamMap::Exponential {
+            min: 20.0,
+            max: 20_000.0,
+        },
+    ));
+    let n = f.tree.widgets.len();
+    f.tree.widgets.push(knob);
+    f.frame(Input::default());
+    let start = f.at(&input::surface(0, n));
+    let mut edits = f.pointer(start, true, Mods::default());
+    edits.extend(f.pointer(Point::new(start.x, start.y - 30.0), true, Mods::default()));
+    edits.extend(f.pointer(Point::new(start.x, start.y - 30.0), false, Mods::default()));
+    edits.extend(f.frame(Input::default()));
+    let moved = edits
+        .iter()
+        .find_map(|e| match (e.widget == WidgetRef(n), &e.to) {
+            (true, Set::Value(v)) => Some(*v),
+            _ => None,
+        });
+    assert!(
+        moved.is_some_and(|v| v > 0.0 && v < 1.0),
+        "expected fractional value in (0, 1), got {edits:?}"
+    );
+    assert!(
+        matches!(
+            f.tree.widgets.get(n).and_then(|w| w.value.as_ref()),
+            Some(model::Value::Real(v)) if *v > 0.0 && *v < 1.0
+        ),
+        "Binding::Param widget must keep Value::Real without rounding to integer"
     );
 }

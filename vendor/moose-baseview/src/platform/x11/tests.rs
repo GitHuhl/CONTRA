@@ -103,6 +103,66 @@ fn native_idle_has_no_frames_and_explicit_request_wakes() {
 
 #[test]
 #[ignore = "requires a live X11 display"]
+fn idle_dispatches_configure_buffered_during_scheduling() {
+    use std::cell::Cell;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+
+    struct ResizeOnDemand {
+        cx: crate::WindowContext,
+        arm: Arc<AtomicBool>,
+        resize: Cell<bool>,
+        configured: mpsc::Sender<()>,
+    }
+    impl WindowHandler for ResizeOnDemand {
+        fn on_frame(&self) -> std::result::Result<(), HandlerError> {
+            self.resize.set(self.arm.swap(false, Ordering::AcqRel));
+            Ok(())
+        }
+        fn frame_demand(&self) -> FrameDemand {
+            if self.resize.replace(false) {
+                // The checked configure request reads its reply on this window's
+                // connection, buffering the preceding ConfigureNotify in XCB.
+                self.cx.resize(PhysicalSize::new(80u32, 72)).unwrap();
+            }
+            FrameDemand::Idle
+        }
+        fn resized(&self, size: crate::WindowSize) -> std::result::Result<(), HandlerError> {
+            if size.physical == PhysicalSize::new(80, 72) {
+                self.configured.send(()).unwrap();
+            }
+            Ok(())
+        }
+        fn on_event(&self, _: crate::Event) -> crate::EventStatus {
+            crate::EventStatus::Ignored
+        }
+    }
+
+    let (conn, screen) = x11rb::rust_connection::RustConnection::connect(None).unwrap();
+    let host = parent(&conn, conn.setup().roots[screen].root);
+    conn.map_window(host).unwrap().check().unwrap();
+    let mut settings = WindowSettings::new().with_size(PhysicalSize::new(96u32, 64));
+    settings.parent = Some(crate::ParentWindowHandle {
+        inner: ParentWindowHandle { window_id: NonZeroU32::new(host).unwrap() },
+    });
+    let (configured, received) = mpsc::channel();
+    let arm = Arc::new(AtomicBool::new(false));
+    let arm_handler = Arc::clone(&arm);
+    let window = Window::create(settings, move |cx| {
+        Ok(ResizeOnDemand { cx, arm: arm_handler, resize: Cell::new(false), configured })
+    })
+    .unwrap();
+    window.show().unwrap();
+    thread::sleep(Duration::from_millis(100));
+    arm.store(true, Ordering::Release);
+    window.frame_requester().unwrap().request_frame();
+    received.recv_timeout(Duration::from_secs(2)).expect("buffered resize must wake idle window");
+    window.close_bounded(Duration::from_millis(250));
+    conn.destroy_window(host).unwrap().check().unwrap();
+}
+
+#[test]
+#[ignore = "requires a live X11 display"]
 fn native_request_racing_demand_and_timer_rearm_is_not_lost() {
     use std::cell::RefCell;
     use std::sync::atomic::AtomicBool;
@@ -468,41 +528,149 @@ fn native_parent_deletion_quiesces_threaded_window() {
     assert_eq!(frames.load(Ordering::Acquire), after);
 }
 
+/// Longer than any deadline open ever had (250 ms; MUI#193's 5 s stopgap):
+/// a handler build on a loaded machine.
+const SLOW_BUILD: Duration = Duration::from_secs(2);
+
+/// Signals its first frame (readiness) and its drop on the owning worker.
+struct SlowHandler {
+    _context: crate::WindowContext,
+    first_frame: Option<std::sync::mpsc::Sender<()>>,
+    frames: Arc<AtomicUsize>,
+    dropped: std::sync::mpsc::Sender<()>,
+}
+impl WindowHandler for SlowHandler {
+    fn frame_demand(&self) -> FrameDemand {
+        FrameDemand::Idle
+    }
+    fn on_frame(&self) -> std::result::Result<(), HandlerError> {
+        if self.frames.fetch_add(1, Ordering::AcqRel) == 0 {
+            if let Some(first) = &self.first_frame {
+                let _ = first.send(());
+            }
+        }
+        Ok(())
+    }
+    fn resized(&self, _: crate::WindowSize) -> std::result::Result<(), HandlerError> {
+        Ok(())
+    }
+    fn on_event(&self, _: crate::Event) -> crate::EventStatus {
+        crate::EventStatus::Ignored
+    }
+}
+impl Drop for SlowHandler {
+    fn drop(&mut self) {
+        let _ = self.dropped.send(());
+    }
+}
+
+struct SlowOpen {
+    window: crate::ThreadedWindow,
+    first_frame: std::sync::mpsc::Receiver<()>,
+    frames: Arc<AtomicUsize>,
+    building: std::sync::mpsc::Receiver<()>,
+    dropped: std::sync::mpsc::Receiver<()>,
+}
+
+fn slow_editor(settings: WindowSettings) -> SlowOpen {
+    let frames = Arc::new(AtomicUsize::new(0));
+    let (first, first_frame) = std::sync::mpsc::channel();
+    let (gone, dropped) = std::sync::mpsc::channel();
+    let (started, building) = std::sync::mpsc::channel();
+    let counted = Arc::clone(&frames);
+    let window = crate::ThreadedWindow::create(settings, move |context| {
+        started.send(()).unwrap();
+        thread::sleep(SLOW_BUILD);
+        Ok(SlowHandler {
+            _context: context,
+            first_frame: Some(first),
+            frames: counted,
+            dropped: gone,
+        })
+    })
+    .unwrap();
+    SlowOpen { window, first_frame, frames, building, dropped }
+}
+
+/// MUI#193's regression (editor blank when the build outran the open
+/// deadline): open, show and resize return at once, the window becomes
+/// ready, and the show and resize queued during the build apply then.
 #[test]
 #[ignore = "requires a live X11 display"]
-fn native_embedded_startup_timeout_waits_for_builder_teardown() {
+fn native_slow_build_opens_at_once_and_applies_queued_requests() {
     let (conn, screen) = x11rb::rust_connection::RustConnection::connect(None).unwrap();
     let host = parent(&conn, conn.setup().roots[screen].root);
-    let (entered, enter_rx) = std::sync::mpsc::channel();
-    let (release, release_rx) = std::sync::mpsc::channel();
-    let (dropped, drop_rx) = std::sync::mpsc::channel();
-    let (returned, return_rx) = std::sync::mpsc::channel();
-    let opener = thread::spawn(move || {
-        let result = crate::ThreadedWindow::create(embedded_settings(host), move |context| {
-            entered.send(()).unwrap();
-            release_rx.recv_timeout(window_thread::OPEN_TIMEOUT + Duration::from_secs(3)).unwrap();
-            Ok(OwnedHandler {
-                context,
-                frames: Arc::new(AtomicUsize::new(0)),
-                dropped,
-                block: None,
-            })
-        });
-        returned.send(result.is_err()).unwrap();
-    });
-    enter_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    // Past the open deadline, the failure still waits for the builder.
-    assert_eq!(
-        return_rx.recv_timeout(window_thread::OPEN_TIMEOUT + Duration::from_millis(300)),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout),
-        "startup failure released the parent's lifetime before its builder finished"
-    );
-    release.send(()).unwrap();
-    assert!(return_rx.recv_timeout(Duration::from_secs(2)).unwrap());
-    drop_rx.try_recv().unwrap();
+    conn.map_window(host).unwrap().check().unwrap();
+    let started = Instant::now();
+    let open = slow_editor(embedded_settings(host));
+    open.window.show().unwrap();
+    open.window.resize(PhysicalSize::new(80u32, 48)).unwrap();
+    let returned = started.elapsed();
+    assert!(returned < Duration::from_millis(100), "open waited {returned:?} for the build");
+    assert!(open.window.is_open());
+    assert_eq!(open.window.size().physical, PhysicalSize::new(96, 64), "size before ready");
+    // Readiness is an event: the first frame. The bound only fails the test.
+    open.first_frame.recv_timeout(SLOW_BUILD * 5).expect("never became ready");
+    assert!(started.elapsed() >= SLOW_BUILD);
+    let child = conn.query_tree(host).unwrap().reply().unwrap().children[0];
+    let attrs = conn.get_window_attributes(child).unwrap().reply().unwrap();
+    assert_eq!(attrs.map_state, MapState::VIEWABLE, "queued show was lost");
+    let geometry = conn.get_geometry(child).unwrap().reply().unwrap();
+    assert_eq!((geometry.width, geometry.height), (80, 48), "queued resize was lost");
+    assert_eq!(open.window.size().physical, PhysicalSize::new(80, 48));
+    open.window.close();
+    open.dropped.try_recv().unwrap();
     assert!(conn.query_tree(host).unwrap().reply().unwrap().children.is_empty());
     conn.destroy_window(host).unwrap().check().unwrap();
-    opener.join().unwrap();
+}
+
+/// Host teardown during a slow open. Embedded: close waits only for the
+/// build in flight (the parent must outlive it), then everything is freed
+/// on the worker and the parent has no child left. Floating: close returns
+/// at once and the worker frees everything when its build ends.
+#[test]
+#[ignore = "requires a live X11 display"]
+fn native_close_during_slow_build_frees_everything() {
+    let (conn, screen) = x11rb::rust_connection::RustConnection::connect(None).unwrap();
+    let host = parent(&conn, conn.setup().roots[screen].root);
+    conn.map_window(host).unwrap().check().unwrap();
+
+    let open = slow_editor(embedded_settings(host));
+    open.window.show().unwrap();
+    open.building.recv_timeout(SLOW_BUILD).expect("build never started");
+    let started = Instant::now();
+    open.window.close_bounded(Duration::ZERO);
+    assert!(started.elapsed() < SLOW_BUILD * 2, "close hung");
+    open.dropped.try_recv().expect("handler not freed by close");
+    assert_eq!(open.frames.load(Ordering::Acquire), 0, "a closed window drew");
+    assert!(conn.query_tree(host).unwrap().reply().unwrap().children.is_empty());
+    conn.destroy_window(host).unwrap().check().unwrap();
+
+    let open = slow_editor(WindowSettings::new());
+    open.building.recv_timeout(SLOW_BUILD).expect("build never started");
+    let wake = open.window.waker();
+    let started = Instant::now();
+    open.window.close_bounded(Duration::ZERO);
+    assert!(started.elapsed() < Duration::from_millis(100), "floating close waited");
+    wake.request_redraw();
+    open.dropped.recv_timeout(SLOW_BUILD * 5).expect("detached worker leaked its handler");
+    assert_eq!(open.frames.load(Ordering::Acquire), 0);
+
+    // Closed at once, typically before the X window exists: the handler is
+    // never built, and close frees the builder with everything it captured.
+    let host = parent(&conn, conn.setup().roots[screen].root);
+    let open = slow_editor(embedded_settings(host));
+    let started = Instant::now();
+    drop(open.window);
+    assert!(started.elapsed() < SLOW_BUILD * 2, "close hung");
+    if open.building.try_recv().is_ok() {
+        open.dropped.try_recv().expect("handler not freed by close");
+    } else {
+        let freed = open.dropped.try_recv();
+        assert_eq!(freed, Err(std::sync::mpsc::TryRecvError::Disconnected), "builder not freed");
+    }
+    assert!(conn.query_tree(host).unwrap().reply().unwrap().children.is_empty());
+    conn.destroy_window(host).unwrap().check().unwrap();
 }
 
 #[test]
@@ -540,6 +708,8 @@ fn native_floating_bounded_close_revokes_work_and_allows_late_teardown() {
     closer.join().unwrap();
 }
 
+/// A show the worker cannot take fails at once, and run_until_closed then
+/// stops the worker instead of running forever.
 #[test]
 #[ignore = "requires a live X11 display"]
 fn native_failed_show_stops_worker_before_joining() {
@@ -561,9 +731,14 @@ fn native_failed_show_stops_worker_before_joining() {
     block.store(true, Ordering::Release);
     window.request_poll().unwrap();
     enter_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    window.visibility_control().set_visible(false);
+    // The worker is blocked: fill its queue so the show cannot be taken.
+    for _ in 0..64 {
+        let _ = window.hide();
+    }
+    assert!(window.hide().unwrap_err().to_string().contains("queue is full"));
     let (done, receive) = std::sync::mpsc::channel();
     let runner = thread::spawn(move || done.send(window.run_until_closed().is_err()).unwrap());
+    // Release only after run_until_closed has tried its show.
     thread::sleep(Duration::from_millis(75));
     release.send(()).unwrap();
     assert!(receive.recv_timeout(Duration::from_secs(2)).unwrap());
@@ -629,4 +804,142 @@ fn native_a_click_takes_the_keyboard_from_the_host_and_a_wheel_does_not() {
     window.close_bounded(Duration::from_millis(250));
     conn.destroy_window(other).unwrap().check().unwrap();
     conn.destroy_window(host).unwrap().check().unwrap();
+}
+
+/// GNOME keeps the X focus on its managed toplevel: it takes the focus back
+/// from the click that asked for it. The click must still complete, and the
+/// next one, with no motion between, must still land where the pointer is.
+#[test]
+#[ignore = "requires a live X11 display"]
+fn native_a_window_manager_taking_focus_back_does_not_cancel_the_click() {
+    use x11rb::protocol::xproto::{
+        ButtonPressEvent, ChangeWindowAttributesAux, EventMask, InputFocus, KeyButMask,
+    };
+    struct Recorder(Arc<std::sync::Mutex<Vec<&'static str>>>);
+    impl WindowHandler for Recorder {
+        fn on_frame(&self) -> std::result::Result<(), HandlerError> {
+            Ok(())
+        }
+        fn resized(&self, _: crate::WindowSize) -> std::result::Result<(), HandlerError> {
+            Ok(())
+        }
+        fn on_event(&self, event: crate::Event) -> crate::EventStatus {
+            use crate::{Event, MouseEvent, WindowEvent};
+            let tag = match event {
+                Event::Mouse(MouseEvent::ButtonPressed { .. }) => "press",
+                Event::Mouse(MouseEvent::ButtonReleased { .. }) => "release",
+                Event::Mouse(MouseEvent::CursorMoved { .. }) => "moved",
+                Event::Window(WindowEvent::Focused) => "focused",
+                Event::Window(WindowEvent::Unfocused) => "unfocused",
+                _ => return crate::EventStatus::Ignored,
+            };
+            self.0.lock().unwrap().push(tag);
+            crate::EventStatus::Captured
+        }
+    }
+    let (conn, screen) = x11rb::rust_connection::RustConnection::connect(None).unwrap();
+    let root = conn.setup().roots[screen].root;
+    let host = parent(&conn, root);
+    conn.map_window(host).unwrap().check().unwrap();
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut settings = WindowSettings::new().with_size(PhysicalSize::new(96u32, 64));
+    settings.parent = Some(crate::ParentWindowHandle {
+        inner: ParentWindowHandle { window_id: NonZeroU32::new(host).unwrap() },
+    });
+    let recorded = Arc::clone(&log);
+    let window = Window::create(settings, move |_| Ok(Recorder(recorded))).unwrap();
+    conn.set_input_focus(InputFocus::PARENT, host, x11rb::CURRENT_TIME).unwrap().check().unwrap();
+    window.show().unwrap();
+    thread::sleep(Duration::from_millis(200));
+    let child = conn.query_tree(host).unwrap().reply().unwrap().children[0];
+    // The window manager: it hears the child take the focus.
+    conn.change_window_attributes(
+        child,
+        &ChangeWindowAttributesAux::new().event_mask(EventMask::FOCUS_CHANGE),
+    )
+    .unwrap()
+    .check()
+    .unwrap();
+    conn.warp_pointer(x11rb::NONE, child, 0, 0, 0, 0, 10, 10).unwrap().check().unwrap();
+    conn.flush().unwrap();
+    thread::sleep(Duration::from_millis(150));
+    let button = |response_type: u8| {
+        let event = ButtonPressEvent {
+            response_type,
+            detail: 1,
+            sequence: 0,
+            time: x11rb::CURRENT_TIME,
+            root,
+            event: child,
+            child: x11rb::NONE,
+            root_x: 10,
+            root_y: 10,
+            event_x: 10,
+            event_y: 10,
+            state: KeyButMask::default(),
+            same_screen: true,
+        };
+        let mask = if response_type == x11rb::protocol::xproto::BUTTON_PRESS_EVENT {
+            EventMask::BUTTON_PRESS
+        } else {
+            EventMask::BUTTON_RELEASE
+        };
+        conn.send_event(false, child, mask, event).unwrap().check().unwrap();
+    };
+    let click = || {
+        log.lock().unwrap().clear();
+        button(x11rb::protocol::xproto::BUTTON_PRESS_EVENT);
+        // The click takes the keyboard; the window manager takes it back.
+        let end = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < end {
+            match conn.poll_for_event().unwrap() {
+                Some(x11rb::protocol::Event::FocusIn(e)) if e.event == child => break,
+                Some(_) => {}
+                None => thread::sleep(Duration::from_millis(2)),
+            }
+        }
+        conn.set_input_focus(InputFocus::PARENT, host, x11rb::CURRENT_TIME)
+            .unwrap()
+            .check()
+            .unwrap();
+        thread::sleep(Duration::from_millis(150));
+        button(x11rb::protocol::xproto::BUTTON_RELEASE_EVENT);
+        thread::sleep(Duration::from_millis(150));
+        log.lock().unwrap().clone()
+    };
+    for round in 0..2 {
+        let seen = click();
+        let at = |tag| seen.iter().position(|t| *t == tag);
+        let (press, release) = (at("press").unwrap(), at("release").unwrap());
+        assert!(
+            seen[press..release].iter().all(|t| *t != "unfocused"),
+            "round {round}: the focus loss cancelled the click: {seen:?}"
+        );
+        let unfocused = at("unfocused").expect("the focus loss is still delivered");
+        assert!(unfocused > release, "round {round}: {seen:?}");
+        assert_eq!(
+            seen.get(unfocused + 1),
+            Some(&"moved"),
+            "round {round}: the pointer is still known after the keyboard left: {seen:?}"
+        );
+    }
+    window.close_bounded(Duration::from_millis(250));
+    conn.destroy_window(host).unwrap().check().unwrap();
+}
+
+#[test]
+#[ignore = "requires a live X11 display"]
+fn native_held_keys_repeat_without_fake_releases() {
+    use x11rb::protocol::xkb::{ConnectionExt as _, PerClientFlag, ID};
+    let connection = crate::platform::X11Connection::new().unwrap();
+    let conn = connection.conn.xcb_connection();
+    let none = PerClientFlag::from(0u32);
+    let zero = 0u32.into();
+    // Changing nothing reads this client's flags back.
+    let flags = conn
+        .xkb_per_client_flags(ID::USE_CORE_KBD.into(), none, none, zero, zero, zero)
+        .unwrap()
+        .reply()
+        .unwrap();
+    assert!(flags.value.contains(PerClientFlag::DETECTABLE_AUTO_REPEAT));
 }

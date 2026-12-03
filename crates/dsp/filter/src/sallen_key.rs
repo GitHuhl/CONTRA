@@ -1,14 +1,6 @@
 //! A two-pole Sallen-Key filter with its feedback through a saturating
 //! curve: two trapezoidal integrators `y1`, `y2` (outputs `v = S + y/2`)
 //! solved together by Newton each half sample.
-//!
-//! `y1 = T(a1 − nl − v1)`, `y2 = T(nl − a2 − v2 + v1)`, the feedback
-//! `nl = m + a P(b m)` on `m = K(a2 + v2)`, `P(u) = u(u² + 27)/(9u² + 27)`;
-//! `a1 = g·morph·x` and `a2 = g(morph − 1)x` the low and high inputs, the
-//! output `(a2 + v2)/g` (morph 1 a low-pass, 0 a high-pass), `T = πf/rate`
-//! and `K = 0.549 q`. The law is UVIWorkstation's MS20 (process
-//! 0x1412afb10, step 0x1412b0b60, setup 0x1412ae600): two substeps on the
-//! input's midpoint then its end, at most 20 iterations to 1e-6.
 
 use contra_dsp_core::flush;
 
@@ -47,42 +39,24 @@ impl SallenKey {
 
     /// Filters `io` in place, driving the circuit with `gain` (made up after).
     pub fn process(&mut self, io: &mut [[f32; 2]], gain: f64) {
-        let gain = gain.max(1e-6);
-        let (t, k, [a, b]) = (self.t, self.k, self.curve);
-        for frame in io {
-            for (io, s) in frame.iter_mut().zip(&mut self.state) {
-                let [y1, y2, s1, s2, p1, p2] = s;
-                let x = gain * f64::from(*io);
-                let (in1, in2) = (self.morph * x, (self.morph - 1.0) * x);
-                let mut out = 0.0;
-                for _ in 0..2 {
-                    let (u1, u2) = (0.5 * (*p1 + in1), 0.5 * (*p2 + in2));
-                    for _ in 0..20 {
-                        let (v1, v2) = (0.5 * *y1 + *s1, 0.5 * *y2 + *s2);
-                        let m = k * (u2 + v2);
-                        let nl = m + a * shape(b * m);
-                        let dnl = 0.5 * k * (1.0 + a * b * slope(b * m));
-                        let f1 = *y1 - t * (u1 - nl - v1);
-                        let f2 = *y2 - t * (nl - u2 - v2 + v1);
-                        let (j11, j12) = (1.0 + 0.5 * t, t * dnl);
-                        let (j21, j22) = (-0.5 * t, 1.0 + 0.5 * t - t * dnl);
-                        let det = j11 * j22 - j12 * j21;
-                        let d1 = (f1 * j22 - f2 * j12) / det;
-                        let d2 = (f2 * j11 - f1 * j21) / det;
-                        *y1 -= d1;
-                        *y2 -= d2;
-                        if d1.abs().max(d2.abs()) < 1e-6 {
-                            break;
-                        }
-                    }
-                    out += u2 + *s2 + 0.5 * *y2;
-                    *s1 += *y1;
-                    *s2 += *y2;
-                    (*p1, *p2) = (in1, in2);
-                }
-                *io = (out / (2.0 * gain)) as f32;
-            }
+        if io.is_empty() {
+            return;
         }
+        if self.state.iter().flatten().all(|&s| s == 0.0)
+            && io.iter().all(|f| f[0] == 0.0 && f[1] == 0.0)
+        {
+            return;
+        }
+        let gain = gain.max(1e-6);
+        contra_dsp_core::simd::filter::sallen_key_block(
+            io,
+            &mut self.state,
+            self.morph,
+            self.curve,
+            self.t,
+            self.k,
+            gain,
+        );
         flush(self.state.as_flattened_mut());
     }
 
@@ -94,17 +68,6 @@ impl SallenKey {
     pub fn reset(&mut self) {
         self.state = [[0.0; 6]; 2];
     }
-}
-
-fn shape(u: f64) -> f64 {
-    let u2 = u * u;
-    u * (u2 + 27.0) / (9.0 * u2 + 27.0)
-}
-
-/// `shape`'s derivative.
-fn slope(u: f64) -> f64 {
-    let u2 = u * u;
-    ((u2 - 18.0) * u2 + 81.0) / ((9.0 * u2 + 54.0) * u2 + 81.0)
 }
 
 #[cfg(test)]

@@ -9,6 +9,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("usage: inspect <file>")?
         .into();
     let t = std::time::Instant::now();
+    // CONTRA_DUMP=1 prints the whole IR and every law application, the
+    // before/after identity check for translator refactors.
+    if std::env::var_os("CONTRA_DUMP").is_some() {
+        let (i, laws) = contra_law::collect(|| contra_format_kontakt::load(&path));
+        println!("{:#?}\n{laws:#?}", i?);
+        return Ok(());
+    }
     let i = contra_format_kontakt::load(&path)?;
     let zones = |purged: bool| -> usize {
         i.groups
@@ -30,7 +37,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut mods = std::collections::BTreeMap::new();
     for m in i.groups.iter().filter(|g| !g.purged).flat_map(|g| &g.mods) {
         *mods
-            .entry(format!("{} @{} {:?}", m.name, m.slot, m.kind))
+            .entry(format!("{} @{} {:?}", m.name, m.slot, m.route))
             .or_insert(0) += 1;
     }
     for (m, n) in mods {
@@ -49,7 +56,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             for m in &group.mods {
                 println!(
                     "  group {g} {} @{} bypass {} {:?}",
-                    m.name, m.slot, m.bypass, m.kind
+                    m.name, m.slot, m.bypass, m.route
                 );
             }
         }

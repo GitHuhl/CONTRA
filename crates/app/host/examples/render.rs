@@ -4,6 +4,8 @@
 //! `cargo run --release -p contra-host --example render -- <file> <key> <out.wav>`
 //! `<file>` is a Kontakt instrument.
 
+#![allow(clippy::disallowed_types)]
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -105,6 +107,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 saved: Vec::new(),
                 data: Vec::new(),
                 links: Vec::new(),
+                container: None,
+                player: false,
             });
         }
     }
@@ -144,7 +148,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .plan
             .groups
             .get(z.group as usize)
-            .map(|g| g.mods.iter().map(|m| format!("{:?}", m.kind)).collect())
+            .map(|g| g.mods.iter().map(|m| format!("{:?}", m.route)).collect())
             .unwrap_or_default();
         let what = format!(
             "{:?} {:?} gain {:.2} mods {mods:?}",
@@ -191,9 +195,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::var_os("CONTRA_MODS").is_some() {
         let mut seen = Vec::new();
         for m in loaded.plan.groups.iter().flat_map(|g| &g.mods) {
-            if !seen.contains(&m.kind) {
-                seen.push(m.kind);
-                println!("mod {:?}", m.kind);
+            if !seen.contains(&m.route) {
+                seen.push(m.route);
+                println!("mod {:?}", m.route);
             }
         }
         let mut timed = Vec::new();
@@ -203,6 +207,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("timed {line} amp {:?}", g.envelope);
                 timed.push(line);
             }
+        }
+    }
+    // CONTRA_GLIDES=1 prints each group's glide and voice groups.
+    if std::env::var_os("CONTRA_GLIDES").is_some() {
+        for (n, g) in loaded.plan.groups.iter().enumerate() {
+            if let Some(glide) = g.glide {
+                println!("group {n} {:?} glide {glide:?}", g.name);
+            }
+        }
+        for (n, vg) in loaded.plan.voice_groups.iter().enumerate() {
+            println!("voice group {n} {vg:?}");
         }
     }
     if let Ok(zone) = std::env::var("CONTRA_ZONE") {
@@ -257,7 +272,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             r.loops
         );
     }
-    let plan = Arc::new(loaded.plan);
+    // CONTRA_ONLY_GLIDE=1 plays only the groups that glide (a clean pitch track).
+    let mut plan = loaded.plan;
+    if std::env::var_os("CONTRA_ONLY_GLIDE").is_some() {
+        for g in &mut plan.groups {
+            g.purged |= g.glide.is_none();
+        }
+    }
+    let plan = Arc::new(plan);
     let mut engine = Engine::new(Arc::clone(&plan), store.client(), RATE);
     if let Some(p) = contra_prepare::tables(engine.plan(), &stream) {
         engine.swap_plan(&mut Arc::new(p), &[]);
@@ -266,7 +288,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::var_os("CONTRA_MODS").is_some() {
         let mut seen = Vec::new();
         for m in engine.mods().filter(|m| !m.bypass) {
-            let line = format!("{} {:?}", m.name, m.kind);
+            let line = format!("{} {:?}", m.name, m.route);
             if !seen.contains(&line) {
                 println!("live mod {line}");
                 seen.push(line);
@@ -440,6 +462,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         rides.sort_by_key(|r| r.0);
     }
+    // CONTRA_PHRASE=60:0:1.2,67:1:1.2: notes beside the main one, each
+    // key:start:length in seconds; overlapping ones play legato.
+    for note in std::env::var("CONTRA_PHRASE")
+        .unwrap_or_default()
+        .split(',')
+    {
+        let v: Vec<&str> = note.split(':').collect();
+        let (Some(k), Some(at), Some(len)) = (
+            v.first().and_then(|k| k.parse::<u8>().ok()),
+            v.get(1).and_then(|a| a.parse::<f32>().ok()),
+            v.get(2).and_then(|l| l.parse::<f32>().ok()),
+        ) else {
+            continue;
+        };
+        let frame = |s: f32| (s * RATE as f32) as usize;
+        let on = Event::NoteOn {
+            note: HostNote { key: k, ..host },
+            velocity: velocity.into(),
+            tune: 0.0,
+        };
+        let off = Event::NoteOff(HostPattern {
+            key: i32::from(k),
+            ..pattern
+        });
+        rides.extend([(frame(at).max(1), on), (frame(at + len), off)]);
+    }
+    rides.sort_by_key(|r| r.0);
     let mut first: Vec<Timed<Event>> = (rides.iter().filter(|r| r.0 == 0))
         .map(|&(_, body)| Timed {
             at: SampleTime(0),
@@ -518,6 +567,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("  block {n} after a control's edits: {us:.1} µs");
         }
         install_requests(&mut engine, &plan, &stream);
+        // CONTRA_TRACE_VOICES=1: every voice in the first 15 blocks (160 ms):
+        // zone, group, envelope stage and level, gain and last peak.
+        if n < 15 && std::env::var_os("CONTRA_TRACE_VOICES").is_some() {
+            let t = (n + 1) as f64 * 512.0 / f64::from(RATE);
+            for v in engine.inspect_voices() {
+                let group = plan.zones.get(v.zone).map(|z| z.group);
+                println!(
+                    "trace\t{t:.4}\t{}\t{group:?}\t{}\t{:.4}\t{:?}\t{v:?}",
+                    v.zone, v.envelope_stage, v.envelope_level, v.gain
+                );
+            }
+        }
+        // CONTRA_POSITIONS=1: each voice's source position after every block
+        // (`pos  seconds  zone  frames`); the slope is its pitch, for sounds
+        // too noisy to pitch-track.
+        if std::env::var_os("CONTRA_POSITIONS").is_some() {
+            let t = (n + 1) as f64 * 512.0 / f64::from(RATE);
+            for (zone, at, _) in engine.voices() {
+                println!("pos\t{t:.5}\t{zone}\t{at:.3}");
+            }
+        }
         if n == 0 || n == 3 * RATE as usize / 512 {
             let during: Vec<_> = engine
                 .action_calls()
@@ -648,9 +718,10 @@ fn control(
             // As the host compiles it: a performance view's controls take
             // their UI ids in the view's order.
             let view = contra_host::perf_view::find(&ir.data).map(|(_, v)| v);
-            let view: Vec<(&str, &[i32])> = (view.iter().flat_map(|v| &v.controls))
-                .map(|c| (c.name.as_str(), c.params.as_slice()))
-                .collect();
+            let view: Vec<(&str, contra_ksp::ControlKind, &[i32])> =
+                (view.iter().flat_map(|v| &v.controls))
+                    .map(|c| (c.name.as_str(), c.kind, c.params.as_slice()))
+                    .collect();
             let compiled = contra_ksp::compile_with_view(&ir.source, &[], &view).ok()?;
             let bare = |v: &str| v.trim_start_matches(['$', '%', '~', '?', '@', '!']) == name;
             let at = compiled.variables.iter().position(|v| bare(&v.name))?;
@@ -683,9 +754,7 @@ fn install_requests(engine: &mut Engine, plan: &Plan, client: &contra_stream::St
     if !edits.is_empty() {
         let started = std::time::Instant::now();
         let mut plan = Plan::clone(engine.plan());
-        let done: Vec<_> = (edits.iter())
-            .map(|e| (*e, plan.edit_zone(e.zone, e.par, e.value)))
-            .collect();
+        let done: Vec<_> = (edits.iter()).map(|e| (*e, e.apply(&mut plan))).collect();
         let plan = contra_prepare::tables(&plan, client).unwrap_or(plan);
         let built = started.elapsed();
         // The old plan comes back in `plan`; the host frees it off audio.

@@ -43,6 +43,7 @@ pub fn run(path: &Path) -> Result<(Value, String)> {
                 "id": id, "name": g.name, "trigger": format!("{:?}", g.trigger),
                 "start_rules": format!("{:?}", g.start), "purged": g.purged,
                 "stream": format!("{:?}", g.stream), "envelope": format!("{:?}", g.envelope),
+                "wavetable": g.effective_wavetable().map(|w| format!("{w:?}")),
                 "zones": g.zones.iter().map(|z| json!({
                     "sample": z.sample, "keys": [z.keys.start(), z.keys.end()],
                     "velocities": [z.velocities.start(), z.velocities.end()], "root": z.root,
@@ -52,7 +53,7 @@ pub fn run(path: &Path) -> Result<(Value, String)> {
                 })).collect::<Vec<_>>(),
                 "modulators": g.mods.iter().map(|m| json!({
                     "name": m.name, "slot": m.slot, "target": m.target,
-                    "bypass": m.bypass, "route": super::routes::route(m.kind),
+                    "bypass": m.bypass, "route": super::routes::route(m.route),
                 })).collect::<Vec<_>>(),
                 "route_names": g.routes.iter().map(|r| json!({"slot":r.slot, "name":r.name, "names":r.names})).collect::<Vec<_>>(),
                 "shapers": g.shapers.iter().map(|s| json!({"source":super::routes::source(s.source), "table":s.table})).collect::<Vec<_>>(),
@@ -348,6 +349,7 @@ fn absent_reason(sample: usize, sample_count: usize, resident: &HashSet<usize>) 
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use contra_engine::ir::FormulaId;

@@ -15,6 +15,16 @@ pub struct HostNote {
     pub clap: bool,
 }
 
+impl HostNote {
+    /// Kontakt's channel across ports, 0..=63 for ports A to D (KSP
+    /// `$MIDI_CHANNEL`): what a note's controllers, bend and pedal are
+    /// kept by.
+    #[must_use]
+    pub fn port_channel(self) -> u8 {
+        self.port.min(3) * 16 + (self.channel & 15)
+    }
+}
+
 /// Each -1 axis is a host wildcard. Invalid axes never match an owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HostPattern {
@@ -41,10 +51,14 @@ impl HostPattern {
 pub enum NoteExpression {
     /// Semitones from the note's key.
     Tune(f64),
-    /// Linear, 0..=1.
+    /// Linear, 0..=1 (CLAP 0..=4).
     Gain(f64),
     /// −1..=1.
     Pan(f64),
+    /// 0..=1.
+    Vibrato(f64),
+    /// 0..=1.
+    Expression(f64),
     /// 0..=1.
     Pressure(f64),
     /// 0..=1.
@@ -65,8 +79,17 @@ pub enum Event {
     NoteOffVelocity(HostPattern, f64),
     Choke(HostPattern),
     Expression(HostPattern, NoteExpression),
-    /// Original one-word System/MIDI1 or two-word MIDI2 packet.
-    /// The UMP group is independent of the physical host input port.
+    /// A MIDI 2.0 per-note controller: registered (RPNC) or assignable,
+    /// its 32-bit value as 0..=1. Per-note controllers have no bank.
+    PerNoteCc {
+        pattern: HostPattern,
+        registered: bool,
+        index: u8,
+        value: f32,
+    },
+    /// Original one-word System/MIDI1 or two-word MIDI2 packet. Its group
+    /// is the host input port it came in on (UMP groups are MIDI 2.0's
+    /// cables, as Kontakt's ports A to D are MIDI 1.0 cables).
     Ump([u32; 2]),
 }
 
@@ -82,6 +105,27 @@ impl Event {
         ])
     }
 
+    /// The MIDI port (input cable) this event came in on: a note's, a
+    /// packet's group; None for a pattern on every port.
+    pub fn port(&self) -> Option<u8> {
+        match self {
+            Self::NoteOn { note, .. } => Some(note.port),
+            Self::NoteOff(p)
+            | Self::NoteOffVelocity(p, _)
+            | Self::Choke(p)
+            | Self::Expression(p, _)
+            | Self::PerNoteCc { pattern: p, .. } => u8::try_from(p.port).ok(),
+            Self::Ump([word, _]) => Some((word >> 24) as u8 & 15),
+        }
+    }
+
+    /// Kontakt's channel across ports, 0..=63 for ports A to D: 16 per
+    /// port (KSP `$MIDI_CHANNEL`). None as [`Self::channel`] is.
+    pub fn port_channel(&self) -> Option<u8> {
+        let channel = self.channel()?;
+        Some(self.port().unwrap_or(0).min(3) * 16 + channel)
+    }
+
     /// The MIDI channel this event is addressed to; None for host-wide patterns.
     pub fn channel(&self) -> Option<u8> {
         match self {
@@ -89,7 +133,8 @@ impl Event {
             Self::NoteOff(p)
             | Self::NoteOffVelocity(p, _)
             | Self::Choke(p)
-            | Self::Expression(p, _) => u8::try_from(p.channel).ok(),
+            | Self::Expression(p, _)
+            | Self::PerNoteCc { pattern: p, .. } => u8::try_from(p.channel).ok(),
             Self::Ump([word, _]) => matches!(word >> 28, 2 | 4).then_some((word >> 16) as u8 & 15),
         }
     }
@@ -119,7 +164,7 @@ impl Event {
             Self::NoteOffVelocity(pattern, velocity) => (pattern, HostAction::Off(Some(velocity))),
             Self::Choke(pattern) => (pattern, HostAction::Choke),
             Self::Expression(pattern, value) => (pattern, HostAction::Expression(value)),
-            Self::NoteOn { .. } | Self::Ump(_) => return None,
+            Self::NoteOn { .. } | Self::PerNoteCc { .. } | Self::Ump(_) => return None,
         })
     }
 }

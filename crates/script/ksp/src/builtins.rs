@@ -26,6 +26,8 @@ pub enum Arg {
     A,
     /// A bare word or string naming a key, passed as text.
     K,
+    /// A number variable the command sets, passed as its cell.
+    W,
 }
 
 /// What a builtin returns.
@@ -108,6 +110,7 @@ builtins! {
         Inc "inc" [I] 0 Void;
         Dec "dec" [I] 0 Void;
         Wait "wait" [I] 0 Void;
+        WaitTicks "wait_ticks" [I] 0 Void;
         IntToReal "int_to_real" [I] 0 Real;
         Real "real" [I] 0 Real;
         RealToInt "real_to_int" [R] 0 Int;
@@ -124,8 +127,6 @@ builtins! {
     actions {
         // Arithmetic ([`crate::pure`]).
         Abs "abs" [N] 0 Num;
-        Min "min" [N N] 0 Num;
-        Max "max" [N N] 0 Num;
         InRange "in_range" [N N N] 0 Bool;
         Sgn "sgn" [N] 0 Int;
         Signbit "signbit" [N] 0 Int;
@@ -185,6 +186,8 @@ builtins! {
         EventStatus "event_status" [I] 0 Int;
         GetEventIds "get_event_ids" [A] 0 Void;
         IgnoreController "ignore_controller" [] 0 Void;
+        IgnoreMidi "ignore_midi" [] 0 Void;
+        SetMidi "set_midi" [I I I I] 0 Void;
         SetController "set_controller" [I I] 0 Void;
         SetNoteController "set_note_controller" [I I I] 0 Void;
         SetRpn "set_rpn" [I I] 0 Void;
@@ -198,7 +201,6 @@ builtins! {
         // routes to output 0.
         RedirectOutput "redirect_output" [I I I] 1 Void;
         // Time.
-        WaitTicks "wait_ticks" [I] 0 Void;
         WaitAsync "wait_async" [I] 0 Void;
         StopWait "stop_wait" [I I] 0 Void;
         ResetKspTimer "reset_ksp_timer" [] 0 Void;
@@ -251,6 +253,12 @@ builtins! {
         GetNumZones "get_num_zones" [] 0 Int;
         GetZoneId "get_zone_id" [I] 0 Int;
         GetSampleLength "get_sample_length" [I] 0 Int;
+        NumSlicesZone "num_slices_zone" [I] 0 Int;
+        ZoneSliceStart "zone_slice_start" [I I] 0 Int;
+        ZoneSliceLength "zone_slice_length" [I I] 0 Int;
+        ZoneSliceIdxLoopStart "zone_slice_idx_loop_start" [I I] 0 Int;
+        ZoneSliceIdxLoopEnd "zone_slice_idx_loop_end" [I I] 0 Int;
+        ZoneSliceLoopCount "zone_slice_loop_count" [I I] 0 Int;
         GetZonePar "get_zone_par" [I I] 0 Int;
         SetZonePar "set_zone_par" [I I I] 0 Int;
         PurgeGroup "purge_group" [I I] 0 Int;
@@ -308,7 +316,6 @@ builtins! {
         GetMenuItemStr "get_menu_item_str" [I I] 0 Text;
         GetMenuItemValue "get_menu_item_value" [I I] 0 Int;
         GetMenuItemVisibility "get_menu_item_visibility" [I I] 0 Int;
-        GetNumMenuItems "get_num_menu_items" [I] 0 Int;
         SetTableStepsShown "set_table_steps_shown" [V I] 0 Void;
         AttachZone "attach_zone" [V I I] 0 Void;
         SetSkinOffset "set_skin_offset" [I] 0 Void;
@@ -367,6 +374,24 @@ builtins! {
         GetKeyrangeName "get_keyrange_name" [I] 0 Text;
         SetMapEditorEventColor "set_map_editor_event_color" [I] 0 Void;
         LoadKompleteUi "load_komplete_ui" [] 0 Void;
+        // Zone, sample and music-information commands (KSP manual: Zone Commands,
+        // Music Information Retrieval). A `W` argument is a variable the command sets.
+        GetSample "get_sample" [I I] 0 Text;
+        SetSample "set_sample" [I S] 0 Int;
+        SetNumUserZones "set_num_user_zones" [I] 0 Void;
+        GetZoneStatus "get_zone_status" [I] 0 Int;
+        GetSelZonesIdx "get_sel_zones_idx" [A] 0 Void;
+        GetLoopPar "get_loop_par" [I I I] 0 Int;
+        SetLoopPar "set_loop_par" [I I I I] 0 Int;
+        DetectKey "detect_key" [I W] 0 Int;
+        DetectPitch "detect_pitch" [I W] 0 Int;
+        DetectLoudness "detect_loudness" [I W] 0 Int;
+        DetectPeak "detect_peak" [I W] 0 Int;
+        DetectRms "detect_rms" [I W] 0 Int;
+        DetectTempo "detect_tempo" [I W] 0 Int;
+        DetectSampleType "detect_sample_type" [I W] 0 Int;
+        DetectDrumType "detect_drum_type" [I W] 0 Int;
+        DetectInstrumentType "detect_instrument_type" [I W] 0 Int;
         // Diagnostics.
         Message "message" [S] 0 Void;
         DisableLogging "disable_logging" [I] 0 Void;
@@ -387,6 +412,12 @@ builtins! {
         CcNum "$CC_NUM" [] 0 Int;
         PitchBend "$PITCH_BEND" [] 0 Int;
         PolyAtNum "$POLY_AT_NUM" [] 0 Int;
+        NcNum "$NC_NUM" [] 0 Int;
+        NcNote "$NC_NOTE" [] 0 Int;
+        NcValue "$NC_VALUE" [] 0 Int;
+        MidiCommand "$MIDI_COMMAND" [] 0 Int;
+        MidiByte1 "$MIDI_BYTE_1" [] 0 Int;
+        MidiByte2 "$MIDI_BYTE_2" [] 0 Int;
         RpnAddress "$RPN_ADDRESS" [] 0 Int;
         RpnValue "$RPN_VALUE" [] 0 Int;
         MidiChannel "$MIDI_CHANNEL" [] 0 Int;
@@ -434,9 +465,14 @@ builtins! {
         PolyAt "%POLY_AT" [I] 0 Int;
         GroupsSelected "%GROUPS_SELECTED" [I] 0 Int;
         GroupsAffected "%GROUPS_AFFECTED" [I] 0 Int;
+        UserZoneIds "%NI_USER_ZONE_IDS" [I] 0 Int;
         KeyDownOct "%KEY_DOWN_OCT" [I] 0 Int;
         EventParAt "%EVENT_PAR" [I] 0 Int;
         NoteDuration "%NOTE_DURATION" [I] 0 Int;
+        // The files of a drop on a mouse area (KSP manual, `ui_mouse_area`).
+        DndItemsAudio "!NI_DND_ITEMS_AUDIO" [I] 0 Text;
+        DndItemsMidi "!NI_DND_ITEMS_MIDI" [I] 0 Text;
+        DndItemsArray "!NI_DND_ITEMS_ARRAY" [I] 0 Text;
     }
 }
 
@@ -449,8 +485,12 @@ impl Builtin {
             Self::Cc | Self::CcTouched => 130,
             Self::KeyDownOct => 12,
             Self::GroupsSelected | Self::GroupsAffected => 4096,
-            Self::EventParAt => 4,
+            // Most user zones an instrument may have (the manual).
+            Self::UserZoneIds => 1024,
+            Self::EventParAt => 16,
             Self::NoteDuration => 128,
+            // As many as one drop hands over (the engine's list).
+            Self::DndItemsAudio | Self::DndItemsMidi | Self::DndItemsArray => 32,
             _ => return None,
         })
     }

@@ -4,19 +4,50 @@
 //! many frames its motion runs before the editor is idle again (and stops
 //! drawing). `cargo run --release -p contra-ui --example app_shot -- <out>`
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use contra_ui::Pictures;
 use contra_ui::app::{
-    self, Action, App, Envelope, Filter, Library, Part, PartTab, Pass, Sound, Stats, Zone,
+    self, Action, App, Envelope, Face, Filter, Format, Library, Part, PartTab, Pass, Sound, Stats,
+    Zone,
 };
-use mui::prelude::{Buttons, Input, Point, PointerInput, Size, Ui};
+use morf::prelude::{Buttons, Input, Point, PointerInput, Size, Ui};
+
+/// This thread's CPU time where Linux reports it, else the wall clock: a
+/// frame's cost on a busy machine is what it ran, not what it waited.
+enum Cpu {
+    Thread(u64),
+    Wall(Instant),
+}
+
+impl Cpu {
+    fn thread_ns() -> Option<u64> {
+        let s = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
+        s.split_whitespace().next()?.parse().ok()
+    }
+    fn now() -> Self {
+        Self::thread_ns().map_or_else(|| Self::Wall(Instant::now()), Self::Thread)
+    }
+    fn elapsed_us(&self) -> u128 {
+        match self {
+            Self::Thread(t) => {
+                u128::from(Self::thread_ns().unwrap_or(*t).saturating_sub(*t) / 1000)
+            }
+            Self::Wall(t) => t.elapsed().as_micros(),
+        }
+    }
+}
 
 struct Shot {
     ui: Ui,
     app: App,
     size: (u16, u16),
+    /// Window points per layout point: 1 lays out at the window's size;
+    /// `CONTRA_SHOT_FIT` draws the old model, a 1180×780 tree zoomed to fit.
+    zoom: f64,
     out: PathBuf,
     actions: Vec<Action>,
 }
@@ -24,15 +55,49 @@ struct Shot {
 impl Shot {
     /// One frame; its cost in µs and whether motion is still running.
     fn frame(&mut self, input: Input) -> Result<(u128, bool), Box<dyn Error>> {
-        let t = Instant::now();
+        let t = Cpu::now();
+        // As the editor does each frame: take in the covers and face pictures decoded since.
+        let mut decoding = self.app.covers.as_mut().is_some_and(|c| {
+            c.poll();
+            c.pending() > 0
+        });
+        for part in &mut self.app.parts {
+            if let Some(face) = part.face.as_mut() {
+                face.pictures.poll();
+                decoding |= face.pictures.pending() > 0;
+            }
+        }
         let r = app::view(&mut self.ui, &mut self.app);
         self.actions.extend(r.changed);
-        let size = Size::new(f64::from(self.size.0), f64::from(self.size.1));
+        let size = Size::new(
+            f64::from(self.size.0) / self.zoom,
+            f64::from(self.size.1) / self.zoom,
+        );
         let f = self
             .ui
             .frame(r.el, Some(size), input, 1. / 60.)
             .map_err(|e| format!("{e:?}"))?;
-        Ok((t.elapsed().as_micros(), f.animating))
+        Ok((t.elapsed_us(), f.animating || decoding))
+    }
+
+    fn wait_pictures(&mut self) -> Result<(), Box<dyn Error>> {
+        let deadline = Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            let (_, animating) = self.frame(Input::default())?;
+            let pending = self
+                .app
+                .parts
+                .iter()
+                .filter_map(|p| p.face.as_ref())
+                .any(|f| f.pictures.pending() > 0);
+            if !pending && !animating {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Ok(());
+            }
+            std::thread::yield_now();
+        }
     }
 
     /// Frames until nothing moves: the ones an action costs after it.
@@ -72,6 +137,39 @@ impl Shot {
         Ok(())
     }
 
+    /// Median cost of a frame that scrolls `id` by a wheel notch, as the
+    /// user does scrolling it: `{"state":"<id>-scroll","frame_us":..}`.
+    fn scroll(&mut self, id: &str) -> Result<(), Box<dyn Error>> {
+        let s = self
+            .ui
+            .scene()
+            .and_then(|s| s.surface(id))
+            .ok_or("no scroller")?;
+        let at = Point::new(s.frame.x + s.frame.size.width / 2., s.frame.y + 40.);
+        let mut costs = Vec::new();
+        for i in 0..60 {
+            let pointer = PointerInput {
+                pos: Some(at),
+                ..Default::default()
+            };
+            let dy = if i < 30 { 40. } else { -40. };
+            let input = Input {
+                pointer,
+                wheel: morf::prelude::Vec2::new(0., dy),
+                ..Default::default()
+            };
+            costs.push(self.frame(input)?.0);
+        }
+        costs.sort_unstable();
+        let frame_us = costs.get(costs.len() / 2).copied().unwrap_or(0);
+        let min_us = costs.first().copied().unwrap_or(0);
+        println!(
+            "{{\"state\":\"{id}-scroll\",\"width\":{},\"frame_us\":{frame_us},\"min_us\":{min_us}}}",
+            self.size.0
+        );
+        Ok(())
+    }
+
     fn save(&mut self, state: &str) -> Result<(), Box<dyn Error>> {
         let settle = self.settle()?;
         let mut costs: Vec<u128> = (0..20)
@@ -80,7 +178,7 @@ impl Shot {
         costs.sort_unstable();
         let (w, h) = self.size;
         let file = self.out.join(format!("{state}-{w}.png"));
-        save(&file, w, h, &paint(&self.ui, w, h)?)?;
+        save(&file, w, h, &paint(&self.ui, w, h, self.zoom)?)?;
         let frame_us = costs.get(costs.len() / 2).copied().unwrap_or(0);
         println!(
             "{{\"state\":{state:?},\"width\":{w},\"frame_us\":{frame_us},\"settle_frames\":{settle},\"shot\":{file:?}}}"
@@ -90,20 +188,33 @@ impl Shot {
 }
 
 fn specimen() -> App {
-    let library = |name: &str, presets: &[&str], starred| Library {
+    let art: Vec<String> = std::env::var("CONTRA_SHOT_ART")
+        .map(|v| {
+            v.split(':')
+                .filter(|p| !p.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let library = |name: &str, format, presets: &[&str], starred| Library {
         name: name.into(),
+        format,
+        protection: Default::default(),
         presets: presets.iter().map(|p| (*p).to_owned()).collect(),
         recalls: Vec::new(),
         starred,
+        favorites: Vec::new(),
         art: Vec::new(),
+        offline: None,
     };
-    App {
+    let mut app = App {
         libraries: vec![
-            library("Afflatus Chapter II Brass", &["Instruments/2 Horns KS", "Instruments/4 Horns KS", "Instruments/Solo Trumpet KS", "Presets/Warm/Tubas Slides"], true),
-            library("ANALOG STRINGS", &["ANALOG STRINGS"], false),
-            library("Areia", &["01 Areia - 16 Violins - Core Techniques", "02 Areia - 12 Violas"], false),
-            library("Conflux", &["Conflux"], true),
-            library("Una Corda", &["Una Corda Cotton", "Una Corda Felt"], false),
+            library("Afflatus Chapter II Brass", Format::Kontakt, &["Instruments/2 Horns KS", "Instruments/4 Horns KS", "Instruments/Solo Trumpet KS", "Presets/Warm/Tubas Slides"], true),
+            library("ANALOG STRINGS", Format::Kontakt, &["ANALOG STRINGS"], false),
+            library("Areia", Format::Kontakt, &["01 Areia - 16 Violins - Core Techniques", "02 Areia - 12 Violas"], false),
+            library("Conflux", Format::Kontakt, &["Conflux"], true),
+            library("Una Corda", Format::Kontakt, &["Una Corda Cotton", "Una Corda Felt"], false),
+            library("Falcon Factory", Format::Uvi, &["Analog Pad", "Glass Keys"], false),
         ],
         recent: vec![(0, 0), (2, 0), (4, 0)],
         stats: Stats { cpu: 3., peak: 9., voices: 12, ram_mb: 412, samples_mb: 180, disk_mbs: 1.4, cache_mb: 128 },
@@ -112,9 +223,70 @@ fn specimen() -> App {
             "Areia 16 Violins: the convolution reverb's impulse is not in the library\nThe library names Hall.wav in its reverb, and no file of that name ships with it; the dry signal plays.".into(),
             "2 Horns KS: script line 912 asks for an unknown effect's display\nget_engine_par_disp on slot 3 names no effect; Kontakt answers an empty text and so does CONTRA.".into(),
         ],
-        folders: vec!["/data/main/Libraries/Kontakt".into()],
+        // As a tester's Settings showed them: long summaries, warnings.
+        folders: vec![
+            app::LibraryFolder {
+                path: "/mnt/vst/NI".into(),
+                status: "108 libraries found \u{b7} presets 23489 (Kontakt 23487, SoundFont 2) \u{b7} files listed 39048 \u{b7} skipped: other file types 7".into(),
+                ..Default::default()
+            },
+            app::LibraryFolder {
+                path: "/home/user/.wine/drive_c/users/user/Documents/Native Instruments".into(),
+                auto: true,
+                status: "0 libraries \u{2014} nothing matched \u{b7} files listed 7 \u{b7} skipped: other file types 7".into(),
+                problem: true,
+                ..Default::default()
+            },
+            app::LibraryFolder {
+                path: "/mnt/vst/UVI".into(),
+                status: "15 libraries found \u{b7} presets 5988 (UVI 5988) \u{b7} files listed 40 \u{b7} skipped: other file types 1".into(),
+                ..Default::default()
+            },
+            app::LibraryFolder {
+                path: "/mnt/archive/music/misc VST/FM banks/fmB patches/RO M/Factory Presets From Yamaha Synths".into(),
+                auto: true,
+                status: "2 libraries found \u{b7} presets 8 (Kontakt 6, SoundFont 2) \u{b7} files listed 11420 \u{b7} skipped: other file types 11412".into(),
+                ..Default::default()
+            },
+            app::LibraryFolder {
+                path: "/mnt/external/cloud/music/projects/other/2026/paracetamol_new".into(),
+                auto: true,
+                status: "not found".into(),
+                hint: Some("Check the folder's permissions; an NTFS/exFAT drive needs mounting with uid=<you> (or the permissions option).".into()),
+                problem: true,
+            },
+            app::LibraryFolder {
+                path: "/mnt/external/cloud/uni work/Berklee College Of Music/5th Semester/EP-322 - Advanced Sound Design Techniques/Final Project Sound".into(),
+                auto: true,
+                status: "10 libraries found \u{b7} presets 16 (Kontakt 16) \u{b7} files listed 86 \u{b7} skipped: other file types 70".into(),
+                ..Default::default()
+            },
+            app::LibraryFolder {
+                path: "/mnt/external/cloud/uni work/Berklee College Of Music/6th Semester/EP-353 - Programming Audio Applications".into(),
+                auto: true,
+                status: "3 libraries found \u{b7} presets 1560 (SoundFont 1560) \u{b7} files listed 168 \u{b7} skipped: other file types 160".into(),
+                ..Default::default()
+            },
+        ],
+        build: app::Build {
+            version: "0.6.24",
+            revision: "e4e1173bf",
+            built: "2026-11-24 15:30 UTC",
+            target: "x86_64-unknown-linux-gnu",
+            formats: "CLAP · VST3 · Standalone",
+            changelog: include_str!("../../../../CHANGELOG.md"),
+        },
+        // Real cover pictures to judge the tiles by: `CONTRA_SHOT_ART` lists
+        // PNG paths (`:`-separated), handed out one per library in turn.
+        covers: (!art.is_empty()).then(|| {
+            Pictures::new(Box::new(|p: &str| std::fs::read(p).ok()))
+        }),
         ..App::default()
+    };
+    for (l, a) in app.libraries.iter_mut().zip(art.iter().cycle()) {
+        l.art = vec![a.clone()];
     }
+    app
 }
 
 fn parts() -> Vec<Part> {
@@ -140,7 +312,7 @@ fn parts() -> Vec<Part> {
                 .zip(24..)
                 .map(|(a, k)| ((*a).to_owned(), Some(k)))
                 .collect(),
-            keys: (36, 84),
+            keys: vec![(36, 84)],
             needs: vec!["A convolution impulse, Hall.wav, the library does not ship.".into()],
             info: vec![
                 ("File".into(), "/data/main/Libraries/Kontakt/Afflatus Chapter II Brass/Instruments/2 Horns KS.nki".into()),
@@ -188,7 +360,104 @@ fn parts() -> Vec<Part> {
                 .collect(),
             open: true,
             tab: PartTab::Articulations,
-            level: vec![[0.3; 2]],
+            level: vec![[0.74, 0.60], [0.70, 0.56], [0.58, 0.52], [0.32, 0.36]],
+            mixer: contra_protocol::mixer::MixerModel {
+                strips: vec![
+                    contra_protocol::mixer::MixerStrip {
+                        name: "Main".into(),
+                        kind: contra_protocol::mixer::StripKind::Main,
+                        bus: Some(0),
+                        rack: Some(contra_protocol::mixer::MixerRack::Bus(0)),
+                        meter_bus: Some(0),
+                        volume_db: 0.0,
+                        // The host offers one slot past every bus rack's end.
+                        inserts: vec![contra_protocol::mixer::InsertSlot {
+                            slot: 0,
+                            empty: true,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    contra_protocol::mixer::MixerStrip {
+                        name: "Close".into(),
+                        kind: contra_protocol::mixer::StripKind::Bus,
+                        bus: Some(1),
+                        rack: Some(contra_protocol::mixer::MixerRack::Bus(1)),
+                        meter_bus: Some(1),
+                        volume_db: -2.0,
+                        pan: -0.25,
+                        inserts: vec![
+                            contra_protocol::mixer::InsertSlot {
+                                slot: 0,
+                                name: "Channel Strip".into(),
+                                ..Default::default()
+                            },
+                            contra_protocol::mixer::InsertSlot {
+                                slot: 1,
+                                name: "Compressor".into(),
+                                bypassed: true,
+                                ..Default::default()
+                            },
+                            contra_protocol::mixer::InsertSlot {
+                                slot: 2,
+                                empty: true,
+                                ..Default::default()
+                            },
+                            // A group chain feeding the bus is listed with it.
+                            contra_protocol::mixer::InsertSlot {
+                                slot: 0,
+                                name: "Filter".into(),
+                                rack: Some(contra_protocol::mixer::MixerRack::Group(0)),
+                                from: "Close Mics".into(),
+                                ..Default::default()
+                            },
+                        ],
+                        sends: vec![contra_protocol::mixer::MixerSend {
+                            target: contra_protocol::mixer::SendTarget::BusSend {
+                                send: 0,
+                                dest_bus: 2,
+                            },
+                            name: "Hall".into(),
+                            level_db: -12.0,
+                            post_fader: true,
+                        }],
+                        ..Default::default()
+                    },
+                    contra_protocol::mixer::MixerStrip {
+                        name: "Hall".into(),
+                        kind: contra_protocol::mixer::StripKind::Aux,
+                        bus: Some(2),
+                        rack: Some(contra_protocol::mixer::MixerRack::Bus(2)),
+                        meter_bus: Some(2),
+                        volume_db: -6.0,
+                        output: 2,
+                        // A rack sized to its effects, with the slot past its end.
+                        inserts: vec![
+                            contra_protocol::mixer::InsertSlot {
+                                slot: 0,
+                                name: "Reverb".into(),
+                                ..Default::default()
+                            },
+                            contra_protocol::mixer::InsertSlot {
+                                slot: 1,
+                                empty: true,
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                ],
+                kinds: ["Empty", "Reverb", "Delay", "Compressor"]
+                    .iter()
+                    .zip(0..)
+                    .map(|(name, ty)| contra_protocol::mixer::SlotChoice {
+                        ty,
+                        name: (*name).into(),
+                        empty: *name == "Empty",
+                    })
+                    .collect(),
+                stems: 16,
+            },
             ..Part::default()
         },
         Part {
@@ -198,18 +467,119 @@ fn parts() -> Vec<Part> {
             output: 2,
             volume: -3.5,
             pan: -0.3,
-            keys: (55, 100),
+            keys: vec![(55, 100)],
+            level: vec![[0.28, 0.34]],
             ..Part::default()
         },
         Part {
             name: "Una Corda Cotton".into(),
             library: "Una Corda".into(),
             output: 3,
-            keys: (21, 108),
+            keys: vec![(21, 108)],
             solo: true,
+            level: vec![[0.98, 0.86]],
             ..Part::default()
         },
     ]
+}
+
+fn toontrack_kit_part(preset: &Path) -> Result<Part, Box<dyn Error>> {
+    let tree = contra_face::toontrack::interface(preset, &BTreeMap::new())
+        .ok_or_else(|| format!("no Toontrack kit interface for {}", preset.display()))?;
+    let lib = std::sync::Mutex::new(contra_face::Library::open(preset));
+    let pictures = Pictures::new(Box::new(move |name: &str| lib.lock().ok()?.read(name)));
+    let mut keys: Vec<(u8, u8)> = Vec::new();
+    for &(n, _) in &tree.keybed {
+        if let Some((_, hi)) = keys.last_mut().filter(|(_, hi)| *hi + 1 == n) {
+            *hi = n;
+        } else {
+            keys.push((n, n));
+        }
+    }
+    let name = preset.file_stem().map_or_else(
+        || "Toontrack Kit".into(),
+        |s| s.to_string_lossy().into_owned(),
+    );
+    let library = preset
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.file_name())
+        .map_or_else(|| "Toontrack".into(), |s| s.to_string_lossy().into_owned());
+    Ok(Part {
+        name,
+        library,
+        channel: 1,
+        output: 1,
+        keys,
+        open: true,
+        tab: PartTab::Interface,
+        face: Some(Face {
+            tree,
+            pictures,
+            gesture: Default::default(),
+            meters: Default::default(),
+        }),
+        ..Part::default()
+    })
+}
+
+fn shoot_kit(s: &mut Shot, preset: &Path) -> Result<(), Box<dyn Error>> {
+    let part = toontrack_kit_part(preset)?;
+    let snare_rect = part.face.as_ref().and_then(|f| {
+        let page = f.tree.pages.first()?;
+        let w = f.tree.widgets.iter().find(|w| w.name == "drum_Snare")?;
+        Some((w.rect, page.size))
+    });
+    let swap_snare_idx = part
+        .face
+        .as_ref()
+        .and_then(|f| f.tree.widgets.iter().position(|w| w.name == "swap_Snare"));
+    s.app.parts = vec![part];
+    s.app.view.browser_hidden = true;
+    s.wait_pictures()?;
+    s.save("kit")?;
+
+    // Hover over the snare center to verify highlight overlay renders cleanly.
+    if let Some((rect, page_size)) = snare_rect
+        && let Some(surf) =
+            s.ui.scene()
+                .and_then(|sc| sc.surface(&contra_ui::view::page_surface(0)))
+    {
+        let scale = if page_size.width > 0.0 {
+            surf.frame.size.width / page_size.width
+        } else {
+            1.0
+        };
+        let pt = Point::new(
+            surf.frame.x + (rect.x + rect.width * 0.5) * scale,
+            surf.frame.y + (rect.y + rect.height * 0.5) * scale,
+        );
+        let input = Input {
+            pointer: PointerInput {
+                pos: Some(pt),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        s.frame(input.clone())?;
+        s.frame(input)?;
+        let (w, h) = s.size;
+        let file = s.out.join(format!("kit-hover-{w}.png"));
+        save(&file, w, h, &paint(&s.ui, w, h, s.zoom)?)?;
+        println!("{{\"state\":\"kit-hover\",\"width\":{w},\"shot\":{file:?}}}");
+    }
+
+    // Open the snare swap menu to verify alternatives popup renders cleanly.
+    if let Some(idx) = swap_snare_idx {
+        let menu_id = contra_ui::view::surface(0, idx);
+        if s.click(&menu_id).is_ok() {
+            let (w, h) = s.size;
+            let file = s.out.join(format!("kit-swap-{w}.png"));
+            save(&file, w, h, &paint(&s.ui, w, h, s.zoom)?)?;
+            println!("{{\"state\":\"kit-swap\",\"width\":{w},\"shot\":{file:?}}}");
+        }
+    }
+    Ok(())
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -219,14 +589,31 @@ fn main() -> Result<(), Box<dyn Error>> {
             .ok_or("usage: app_shot <out dir>")?,
     );
     std::fs::create_dir_all(&out)?;
-    for size in [(900, 600), (1180, 900)] {
+    let fit = std::env::var_os("CONTRA_SHOT_FIT").is_some();
+    let kit_preset = std::env::var_os("CONTRA_SHOT_KIT").map(PathBuf::from);
+    let kit_only = std::env::var_os("CONTRA_SHOT_KIT_ONLY").is_some();
+    // The smallest window, the default and about 1.8× it.
+    let smallest = if fit { (590, 390) } else { (940, 600) };
+    for size in [smallest, (1180, 780), (2124, 1404)] {
+        let zoom = if fit {
+            (f64::from(size.0) / 1180.).min(f64::from(size.1) / 780.)
+        } else {
+            1.
+        };
         let mut s = Shot {
             ui: contra_ui::ui(),
             app: specimen(),
             size,
+            zoom,
             out: out.clone(),
             actions: Vec::new(),
         };
+        if kit_only {
+            if let Some(preset) = kit_preset.as_deref() {
+                shoot_kit(&mut s, preset)?;
+            }
+            continue;
+        }
         let t = Instant::now();
         s.frame(Input::default())?;
         println!(
@@ -237,6 +624,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         s.save("empty")?;
         s.click("library-0")?;
         s.save("presets")?;
+        s.app.scan = Some(app::ScanProgress {
+            folder: "Native Instruments Komplete 15 Collector's Edition Libraries".into(),
+            files: 1204,
+            found: 6,
+            machine: false,
+        });
+        s.save("scanning")?;
+        s.app.scan = None;
+        s.scroll("library-list")?;
+        s.click("folder-Instruments")?;
+        s.save("folder")?;
         s.click("preset-0")?;
         s.app.loading = Some(app::Loading::New);
         s.app.load_progress = contra_protocol::LoadSnapshot {
@@ -271,29 +669,85 @@ fn main() -> Result<(), Box<dyn Error>> {
         s.click("part-0-sound-Modulation")?;
         s.save("sound-modulation")?;
         s.click("part-0-tab-Articulations")?;
-        s.click("tab-Mixer")?;
+        s.click("mixer")?;
+        if let Some(scene) = s.ui.scene() {
+            let rect = |id: &str| {
+                scene.surface(id).map(|f| {
+                    (
+                        f.frame.x,
+                        f.frame.y,
+                        f.frame.size.width,
+                        f.frame.size.height,
+                    )
+                })
+            };
+            println!(
+                "{{\"state\":\"mixer-metrics\",\"width\":{},\"height\":{},\"rack\":{:?},\"mixer_dock\":{:?},\"keyboard\":{:?}}}",
+                size.0,
+                size.1,
+                rect("rack"),
+                rect("mixer-dock"),
+                rect("keyboard-bar"),
+            );
+        }
         s.save("mixer")?;
+        s.click("mix-0-expand")?;
+        s.save("mixer-patch")?;
+        s.click("mix-0-expand")?;
+        s.click("mixer")?;
         s.click("tab-Report")?;
         s.click("report-0")?;
         s.save("report")?;
         s.click("tab-Rack")?;
         s.click("app-menu")?;
         s.save("app-menu")?;
-        s.click("app-menu-0")?;
+        s.click("app-menu-popup/0")?;
         s.save("settings")?;
+        s.click("theme-accent")?;
+        s.save("settings-accent-picker")?;
+        s.click("theme-accent")?;
+        s.click("theme-preset")?;
+        s.save("settings-presets")?;
+        s.click("theme-preset/list/1")?;
+        s.save("settings-midnight")?;
+        s.click("theme-reset")?;
+        // Below the fold of a long folder list: open it as its button does.
+        s.app.view.sheet = Some(app::Sheet::About);
+        s.settle()?;
+        s.save("about")?;
+        s.scroll("about-changelog")?;
         s.click("sheet-close")?;
         s.click("browser")?;
         s.save("browser-hidden")?;
+        s.click("browser")?;
+        // A tester's counts: the format pills wrap to a second line.
+        let one = s.app.libraries.first().cloned().unwrap_or_default();
+        s.app.libraries = (0..176)
+            .map(|n| Library {
+                format: if n < 161 {
+                    Format::Kontakt
+                } else {
+                    Format::Uvi
+                },
+                ..one.clone()
+            })
+            .collect();
+        s.app.view.library = None;
+        s.settle()?;
+        s.save("format-chips")?;
+        if let Some(preset) = kit_preset.as_deref() {
+            shoot_kit(&mut s, preset)?;
+        }
         eprintln!("actions: {:?}", s.actions);
     }
     Ok(())
 }
 
-fn paint(ui: &Ui, w: u16, h: u16) -> Result<Vec<u8>, Box<dyn Error>> {
+fn paint(ui: &Ui, w: u16, h: u16, zoom: f64) -> Result<Vec<u8>, Box<dyn Error>> {
     let scene = ui.scene().ok_or("no scene")?;
-    Ok(mui_headless::Raster::new(w, h).draw(scene, 1.0)?)
+    Ok(morf_headless::Raster::new(w, h).draw(scene, zoom)?)
 }
 
 fn save(file: &Path, w: u16, h: u16, rgba: &[u8]) -> Result<(), Box<dyn Error>> {
-    Ok(mui_headless::write_png(file, w.into(), h.into(), rgba)?)
+    Ok(morf_headless::write_png(file, w.into(), h.into(), rgba)?)
 }

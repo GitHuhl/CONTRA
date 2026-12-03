@@ -1,22 +1,9 @@
 //! A four-pole ladder in Huovilainen's explicit form: one saturator on the
 //! input, four one-poles `y = (1 − g)·y₋₁ + g·(x + 0.3·x₋₁)/1.3` in series,
 //! the last fed back a sample late, the output a weighted mix of the taps.
-//!
-//! The law is UVIWorkstation's XpanderFilter (core 0x1412c7f40, coefficients
-//! 0x1412cbc30, tap table filled by 0x140842a10):
-//! - `g = 0.9892ω − 0.4242ω² + 0.1381ω³ − 0.0202ω⁴` and the feedback gain
-//!   `G = R·(1.0029 + 0.0526ω − 0.0926ω² + 0.0218ω³)`, `ω` the cutoff in
-//!   radians per internal sample (at most π), `R` the resonance 0..=1;
-//! - the input `u = x·(1 + 4G·fat) − 4G·y₄₋₁` through
-//!   `T(u) = u(u² + 27)/(9u² + 27)`;
-//! - the input gain `d` ahead of it and `1/T(d)` after it;
-//! - twice the rate inside at 48 kHz and below, through a halfband pair
-//!   (the native's is 0x14163cdc0 up, 0x14163cec0 down).
 
 use contra_dsp_core::{Halfband, flush};
 
-/// Per mode (low 1..4 poles, high 1..4, band 2 and 4, notch 2 and 4): the
-/// weights of the saturated input and the four poles.
 #[rustfmt::skip]
 const WEIGHTS: [[f64; 5]; 12] = [
     [0., 1., 0., 0., 0.], [0., 0., 1., 0., 0.], [0., 0., 0., 1., 0.], [0., 0., 0., 0., 1.],
@@ -24,27 +11,17 @@ const WEIGHTS: [[f64; 5]; 12] = [
     [0., 2., -2., 0., 0.], [0., 0., 4., -8., 4.], [1., -2., 2., 0., 0.], [1., -4., 8., -8., 4.],
 ];
 
-/// The input saturator, a Padé approximant of tanh.
-fn saturate(u: f64) -> f64 {
-    let u2 = u * u;
-    u * (u2 + 27.0) / (9.0 * u2 + 27.0)
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct Huovilainen {
     weights: [f64; 5],
     fat: f64,
     g: f64,
     feedback: f64,
-    /// Twice the rate inside, at 48 kHz and below.
     halfband: Option<Halfband>,
-    /// Per channel: the four one-poles' states, then the last output.
     state: [[f64; 5]; 2],
 }
 
 impl Huovilainen {
-    /// Mode `taps` 1..=12, held in range; `fat` scales the input by the
-    /// feedback so the passband holds as resonance rises (1 holds it).
     #[must_use]
     pub fn new(taps: u8, fat: f32) -> Self {
         Self {
@@ -60,7 +37,6 @@ impl Huovilainen {
         }
     }
 
-    /// Moves the cutoff to `hz` at `rate` and the resonance to `r` (0..=1).
     pub fn tune(&mut self, hz: f64, rate: f64, r: f64) {
         let rate = rate.max(1.0);
         if rate > 48_000.0 {
@@ -79,41 +55,26 @@ impl Huovilainen {
         self.feedback = r.clamp(0.0, 1.0) * (1.0029 + 0.0526 * w - 0.0926 * w2 + 0.0218 * w3);
     }
 
-    /// Filters `io` in place after the input `gain`.
     pub fn process(&mut self, io: &mut [[f32; 2]], gain: f64) {
-        let (g1, g2, h) = (self.g / 1.3, 0.3 * self.g / 1.3, 1.0 - self.g);
-        let k = 4.0 * self.feedback;
-        let lift = 1.0 + k * self.fat;
-        let w = self.weights;
-        let state = &mut self.state;
-        let mut run = |frame: [f32; 2]| {
-            let mut out = [0.0; 2];
-            for ((o, x), s) in out.iter_mut().zip(frame).zip(state.iter_mut()) {
-                let t = saturate(f64::from(x) * lift - k * s[4]);
-                let (mut mix, mut v) = (w[0] * t, t);
-                for (si, wi) in s[..4].iter_mut().zip(&w[1..]) {
-                    let y = v * g1 + *si;
-                    *si = h * y + v * g2;
-                    v = y;
-                    mix += wi * y;
-                }
-                s[4] = v;
-                *o = mix as f32;
-            }
-            out
-        };
-        let input = gain as f32;
-        for frame in io.iter_mut() {
-            *frame = frame.map(|x| x * input);
+        if io.is_empty() {
+            return;
         }
-        match &mut self.halfband {
-            Some(halfband) => halfband.process(io, run),
-            None => io.iter_mut().for_each(|frame| *frame = run(*frame)),
+        if self.state.iter().flatten().all(|&s| s == 0.0)
+            && self.halfband.as_ref().is_none_or(Halfband::is_silent)
+            && io.iter().all(|f| f[0] == 0.0 && f[1] == 0.0)
+        {
+            return;
         }
-        let makeup = (1.0 / saturate(gain).max(1e-9)) as f32;
-        for frame in io.iter_mut() {
-            *frame = frame.map(|x| x * makeup);
-        }
+        contra_dsp_core::simd::filter::huovilainen_block(
+            io,
+            &mut self.state,
+            self.halfband.as_mut(),
+            self.g,
+            self.feedback,
+            self.fat,
+            self.weights,
+            gain,
+        );
         flush(self.state.as_flattened_mut());
     }
 

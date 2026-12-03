@@ -9,12 +9,13 @@ use contra_plan::{Atom, Control, Plan, RoundRobin, RrCounter, Zone};
 pub enum Step {
     /// An attack: the counter steps once after the note-on.
     Advance,
-    /// A release trigger: it re-reads the attack's draw. A per-group counter
+    /// A release trigger: re-reads the attack's draw, or uses `release_random`
+    /// when a random round-robin rule sets `release_redraws`. A per-group counter
     /// reads its current count less one, so a note on the same group between
     /// the attack and the release moves it.
     // ponytail: the group count is not kept per note; store it in `RrDraw`
     // if a library's release samples must follow interleaved notes.
-    Reuse,
+    Reuse { release_random: u32 },
 }
 
 /// Slots that may hold a loaded effect type at once.
@@ -41,6 +42,12 @@ pub struct RrDraw {
 }
 
 impl RrDraw {
+    /// Per-note deterministic seed derived from this draw.
+    #[must_use]
+    pub fn seed(self) -> u32 {
+        self.random
+    }
+
     /// The note's random modulation value, 0..=1: the draw through the
     /// splitmix64 finalizer, so it does not follow the round-robin choice
     /// and the generator's sequence stays as it was.
@@ -53,19 +60,30 @@ impl RrDraw {
     }
 }
 
+/// Held module controls an instrument's scripts may set beyond the saved
+/// ones (Conflux sets ~120 across its eight FX slots), reserved on top of
+/// the saved seeds.
+const HELD: usize = 512;
+
+/// Channels controller state is kept by: Kontakt's 16 on each of ports A
+/// to D (`HostNote::port_channel`). An Omni instrument keeps them apart:
+/// a sustain pedal on B1, or on A2, holds no A1 note (oracle, Kontakt 8,
+/// 2026-11-14).
+pub const CHANNELS: usize = 64;
+
 pub struct Behaviour {
     /// The last key pressed inside a switch range.
     pub keyswitch: Option<u8>,
     /// One latch per [`Plan::switches`] range.
     switches: Vec<bool>,
-    cc: [[u8; 128]; 16],
+    cc: [[u8; 128]; CHANNELS],
     /// Per channel, the controllers a message has set (bit `cc`).
-    cc_set: [u128; 16],
+    cc_set: [u128; CHANNELS],
     /// Pitch bend per channel, −1..=1.
-    bend: [f32; 16],
+    bend: [f32; CHANNELS],
     /// Channel pressure per channel, 0..=127: an MPE member channel's is
     /// its one note's.
-    pressure: [u8; 16],
+    pressure: [u8; CHANNELS],
     /// The channel the latest note, controller or bend came on: what routes
     /// no note owns read (the engine plays every channel).
     pub channel: u8,
@@ -73,6 +91,9 @@ pub struct Behaviour {
     keys: [Counter; 128],
     /// (group, counter) for every group a round-robin zone names; built at prepare.
     groups: Vec<(u32, Counter)>,
+    /// Per group, the microseconds its last two distinct starts came at
+    /// (latest first; `u64::MAX`: none), for [`Atom::Recent`].
+    started: Vec<[u64; 2]>,
     rng: u64,
     /// Per key, the sample its release-trigger counter last restarted: every
     /// attack, and `reset_rls_trig_counter` (Kontakt's system script runs it
@@ -86,6 +107,11 @@ pub struct Behaviour {
     /// Each slot with a [`contra_ir::KnobModel`] and its knobs' positions
     /// as last set: the saved slots', then those of types a script loaded.
     pub knobs: Vec<(contra_ir::RackAt, u8, Positions)>,
+    /// The values of controls of modules CONTRA has no processor for
+    /// ([`contra_ir::EnginePar::Held`]): slot, [`contra_ir::held_key`], raw
+    /// value; the saved ones, then as scripts set them. Fixed capacity: a
+    /// set beyond it is dropped.
+    pub held: Vec<(contra_ir::RackAt, u8, u32, i32)>,
 }
 
 /// A [`contra_ir::KnobModel`]'s live positions.
@@ -109,24 +135,28 @@ impl Behaviour {
         // Every controller reads 0 until a message sets it, as in a fresh
         // Kontakt 8 (measured: %CC 1, 2, 7, 10, 11, 21, 64, 100 all 0); a
         // source that starts elsewhere says so (`Source::ControllerFrom`).
-        let cc = [[0u8; 128]; 16];
+        let cc = [[0u8; 128]; CHANNELS];
+        let started = vec![[u64::MAX; 2]; groups.len()];
         let mut behaviour = Self {
             keyswitch: None,
             switches: vec![false; plan.switches.len()],
             cc,
-            cc_set: [0; 16],
-            bend: [0.0; 16],
-            pressure: [0; 16],
+            cc_set: [0; CHANNELS],
+            bend: [0.0; CHANNELS],
+            pressure: [0; CHANNELS],
             channel: 0,
             global: Counter::default(),
             keys: [Counter::default(); 128],
             groups,
+            started,
             rng: 0x9E37_79B9_7F4A_7C15,
             rls_reset: [0; 128],
             shapes: vec![None; plan.slot_shapes.slots.len()],
             loaded: Vec::with_capacity(LOADED.max(plan.loaded.len())),
             knobs: Vec::with_capacity(LOADED + plan.slot_models.len() + plan.loaded.len()),
+            held: Vec::with_capacity(HELD + plan.slot_shapes.held.len()),
         };
+        behaviour.held.extend_from_slice(&plan.slot_shapes.held);
         // Every modelled slot starts at its model's saved positions: the
         // type a recalled project loaded there, else the slot's own.
         let slots = (plan.slot_models.iter().map(|m| (m.0, m.1)))
@@ -173,27 +203,65 @@ impl Behaviour {
         }
     }
 
-    /// Whether `zone`'s start conditions hold for this note.
-    pub fn starts(&mut self, zone: &Zone, channel: u8, key: u8, draw: RrDraw, step: Step) -> bool {
-        let mut result = true;
+    /// Whether `zone`'s start conditions hold for this note. They form one
+    /// unparenthesized condition, so `and`/`and not` bind tighter than `or`: `a or b and c` is `a or (b and c)`.
+    /// Every atom is read, so each round robin steps. `now` is the note's
+    /// time in microseconds.
+    pub fn starts(
+        &mut self,
+        zone: &Zone,
+        (channel, key, now): (u8, u8, u64),
+        draw: RrDraw,
+        step: Step,
+    ) -> bool {
+        let (mut any, mut term) = (false, true);
         for (join, atom) in &zone.start {
             let value = match atom {
                 Atom::Switch(i) => self.switches.get(usize::from(*i)).copied() == Some(true),
                 Atom::Cc(cc, range) => range.contains(&self.cc(channel, *cc)),
                 Atom::RoundRobin(rr) => self.round_robin_plays(rr, zone.group, key, draw, step),
+                Atom::Random { lo, hi } => {
+                    let p = (draw.unit() * 10_000.0).min(9_999.0) as u16;
+                    p >= *lo && p < *hi
+                }
+                Atom::Recent { group, ms } => self.recent(*group, now, *ms),
             };
-            result = match join {
-                Join::And => result && value,
-                Join::AndNot => result && !value,
-                Join::Or => result || value,
-            };
+            match join {
+                Join::And => term &= value,
+                Join::AndNot => term &= !value,
+                Join::Or => {
+                    any |= term;
+                    term = value;
+                }
+            }
         }
-        result
+        any || term
+    }
+
+    /// Group `group` started a voice at `now` (microseconds).
+    pub fn started(&mut self, group: u32, now: u64) {
+        if let Some(s) = self.started.get_mut(group as usize)
+            && s[0] != now
+        {
+            *s = [now, s[0]];
+        }
+    }
+
+    /// Whether group `group` started a voice less than `ms` before `now`,
+    /// not counting starts at `now` itself (the note being started).
+    #[must_use]
+    pub fn recent(&self, group: u32, now: u64, ms: u32) -> bool {
+        self.started
+            .get(group as usize)
+            .is_some_and(|&[last, before]| {
+                let at = if last < now { last } else { before };
+                at < now && now - at < u64::from(ms) * 1000
+            })
     }
 
     pub fn cc(&self, channel: u8, controller: u8) -> u8 {
         self.cc
-            .get(usize::from(channel & 15))
+            .get(usize::from(channel & 63))
             .and_then(|c| c.get(usize::from(controller & 127)))
             .copied()
             .unwrap_or(0)
@@ -202,13 +270,13 @@ impl Behaviour {
     /// Whether a message has set `controller` on `channel`.
     pub fn cc_arrived(&self, channel: u8, controller: u8) -> bool {
         self.cc_set
-            .get(usize::from(channel & 15))
+            .get(usize::from(channel & 63))
             .is_some_and(|bits| bits >> (controller & 127) & 1 == 1)
     }
 
     pub fn bend(&self, channel: u8) -> f32 {
         self.bend
-            .get(usize::from(channel & 15))
+            .get(usize::from(channel & 63))
             .copied()
             .unwrap_or(0.0)
     }
@@ -216,18 +284,18 @@ impl Behaviour {
     /// Channel pressure on `channel`, 0..=1.
     #[must_use]
     pub fn pressure(&self, channel: u8) -> f32 {
-        let v = self.pressure.get(usize::from(channel & 15)).copied();
+        let v = self.pressure.get(usize::from(channel & 63)).copied();
         f32::from(v.unwrap_or(0)) / 127.0
     }
 
     pub fn set_pressure(&mut self, channel: u8, value: u8) {
-        if let Some(v) = self.pressure.get_mut(usize::from(channel & 15)) {
+        if let Some(v) = self.pressure.get_mut(usize::from(channel & 63)) {
             *v = value;
         }
     }
 
     pub fn set_bend(&mut self, channel: u8, value: f32) {
-        if let Some(v) = self.bend.get_mut(usize::from(channel & 15)) {
+        if let Some(v) = self.bend.get_mut(usize::from(channel & 63)) {
             *v = value;
         }
     }
@@ -235,13 +303,42 @@ impl Behaviour {
     pub fn set_cc(&mut self, channel: u8, controller: u8, value: u8) {
         if let Some(v) = self
             .cc
-            .get_mut(usize::from(channel & 15))
+            .get_mut(usize::from(channel & 63))
             .and_then(|c| c.get_mut(usize::from(controller & 127)))
         {
             *v = value;
         }
-        if let Some(bits) = self.cc_set.get_mut(usize::from(channel & 15)) {
+        if let Some(bits) = self.cc_set.get_mut(usize::from(channel & 63)) {
             *bits |= 1 << (controller & 127);
+        }
+    }
+
+    /// Resets controllers on `channel` per MIDI RP-015 (CC 121): resets pitch
+    /// bend, channel pressure, and channel CCs except bank (0/32), volume
+    /// (7/39) and pan (10/42).
+    pub fn reset_controllers(&mut self, channel: u8) {
+        let ch = usize::from(channel & 63);
+        const KEEP_MASK: u128 = (1u128 << 0)
+            | (1u128 << 7)
+            | (1u128 << 10)
+            | (1u128 << 32)
+            | (1u128 << 39)
+            | (1u128 << 42);
+        if let Some(ccs) = self.cc.get_mut(ch) {
+            for (cc, value) in ccs.iter_mut().enumerate() {
+                if (KEEP_MASK >> cc) & 1 == 0 {
+                    *value = if cc == 11 { 127 } else { 0 };
+                }
+            }
+        }
+        if let Some(bits) = self.cc_set.get_mut(ch) {
+            *bits = (*bits & KEEP_MASK) | (1 << 11);
+        }
+        if let Some(bend) = self.bend.get_mut(ch) {
+            *bend = 0.0;
+        }
+        if let Some(pressure) = self.pressure.get_mut(ch) {
+            *pressure = 0;
         }
     }
 
@@ -289,14 +386,18 @@ impl Behaviour {
         let Some(counter) = self.counter(rr, group, key) else {
             return true;
         };
-        let advance = step == Step::Advance;
+        let advance = matches!(step, Step::Advance);
         counter.used |= advance;
-        let step = if rr.random {
-            let mut step = (draw.random % u32::from(length)) as u8;
-            if length > 1 && counter.last_random == Some(step) {
-                step = (step + 1 + ((draw.random >> 16) % u32::from(length - 1)) as u8) % length;
+        let chosen = if rr.random {
+            let raw = match step {
+                Step::Reuse { release_random } if rr.release_redraws => release_random,
+                _ => draw.random,
+            };
+            let mut s = (raw % u32::from(length)) as u8;
+            if rr.no_repeat && length > 1 && counter.last_random == Some(s) {
+                s = (s + 1 + ((raw >> 16) % u32::from(length - 1)) as u8) % length;
             }
-            step
+            s
         } else {
             let count = match rr.counter {
                 RrCounter::Global => draw.global,
@@ -306,10 +407,10 @@ impl Behaviour {
             };
             (count % u32::from(length)) as u8
         };
-        if rr.random && advance {
-            counter.pending = Some(step);
+        if rr.random && rr.no_repeat && advance {
+            counter.pending = Some(chosen);
         }
-        step == rr.position
+        chosen == rr.position
     }
 
     /// Steps every counter a note-on read, once. The global counter is

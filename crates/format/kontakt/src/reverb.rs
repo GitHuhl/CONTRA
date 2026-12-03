@@ -194,14 +194,18 @@ pub fn reverb(kind: i32, v: [f32; 9]) -> ir::Reverb {
     ir::Reverb {
         seconds: laws.seconds.eval(time),
         size: laws.size.eval(size),
-        network: Some(ir::Network::Lines(if kind == 1 { &HALL } else { &ROOM })),
+        network: Some(ir::Network::Lines(ir::Shared::Borrowed(if kind == 1 {
+            &HALL
+        } else {
+            &ROOM
+        }))),
         damping: laws.damping.eval(damping),
         diffusion: laws.diffusion.eval(diffusion),
         predelay_ms: laws.predelay.eval(predelay),
         high_cut_hz: laws.high_cut.eval(high_cut),
         low_shelf_db: laws.low_shelf.eval(low_shelf),
         stereo: laws.stereo.eval(stereo),
-        modulation_ms: modulation * 10.0 / 44.1,
+        modulation_ms: laws.modulation.eval(modulation),
         modulation_hz: 2.0,
     }
 }
@@ -210,7 +214,10 @@ pub fn reverb(kind: i32, v: [f32; 9]) -> ir::Reverb {
 /// 0) and Hall (1), as the saved room type numbers them (both values measured
 /// in Kontakt 8.13.1, ksp_constants.py).
 pub fn reverb_networks() -> [ir::Network; 2] {
-    [ir::Network::Lines(&ROOM), ir::Network::Lines(&HALL)]
+    [
+        ir::Network::Lines(ir::Shared::Borrowed(&ROOM)),
+        ir::Network::Lines(ir::Shared::Borrowed(&HALL)),
+    ]
 }
 
 /// The reverb's controls as KSP's `$ENGINE_PAR_RV2_*` set them (value ÷ 1e6 is
@@ -239,6 +246,11 @@ pub fn reverb_laws() -> ir::ReverbControls<ir::Law> {
         },
         low_shelf: ir::Law::Linear { lo: 0.0, hi: -12.0 },
         stereo: ir::Law::Linear { lo: 0.0, hi: 1.0 },
+        // 10x frames at 44.1 kHz
+        modulation: ir::Law::Linear {
+            lo: 0.0,
+            hi: 10.0 / 44.1,
+        },
     }
 }
 
@@ -249,7 +261,7 @@ mod tests {
     #[test]
     fn mapped_controls_keep_measured_laws_and_vendor_names() {
         use ir::{Drives, EnginePar, ReverbPar as P};
-        let cases: [(P, &str, f32, f32, f32); 8] = [
+        let cases: [(P, &str, f32, f32, f32); 9] = [
             (
                 P::Seconds,
                 "$ENGINE_PAR_RV2_TIME",
@@ -276,6 +288,13 @@ mod tests {
             ),
             (P::LowShelf, "$ENGINE_PAR_RV2_LOWSHELF", 0.0, -6.0, -12.0),
             (P::Stereo, "$ENGINE_PAR_RV2_STEREO", 0.0, 0.5, 1.0),
+            (
+                P::Modulation,
+                "$ENGINE_PAR_RV2_MOD",
+                0.0,
+                5.0 / 44.1,
+                10.0 / 44.1,
+            ),
         ];
         let mappings = crate::engine_pars();
         for (par, name, lo, mid, hi) in cases {
@@ -291,7 +310,6 @@ mod tests {
                 assert!((got - want).abs() < 0.005, "{name} {raw}: {got} != {want}");
             }
         }
-        assert!(!mappings.iter().any(|row| row.name == "$ENGINE_PAR_RV2_MOD"));
     }
 
     #[test]

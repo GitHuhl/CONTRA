@@ -8,6 +8,14 @@
 //! see `set_target` at the right sample instead of at sample 0 of
 //! the whole audio block.
 //!
+//! Mono CLAP modulation (`ParamMod` with `note_id == -1`) is applied the
+//! same way through [`Params::set_modulation`]: a non-destructive offset
+//! that moves `FloatParam::modulated_value` at the event's boundary and
+//! never the stored base. Polyphonic modulation is left to the plugin.
+//! Every event, applied or not, still reaches the plugin in the rebased
+//! sub-block list, so `PerSample` plugins and plugins that read
+//! `ParamMod` themselves see exactly what the host sent.
+//!
 //! Every format wrapper routes its `process()` call through
 //! [`process_chunked_with_bus_routing`]. On formats whose host events all carry
 //! `sample_offset = 0` (VST2, AAX, LV2 in v1, AU until ramp decoding
@@ -20,8 +28,10 @@ use crate::buffer::AudioBuffer;
 use crate::bus_routing::BusRouting;
 use crate::config::ProcessMode;
 use crate::events::{
-    Event, EventBody, EventList, ExactEvent, ExactEventBody, LosslessEventRef, TransportInfo,
+    Event, EventBody, EventList, ExactEvent, ExactEventBody, LosslessEventCursor, LosslessEventRef,
+    TransportInfo,
 };
+use crate::info::Automation;
 use crate::plugin::PluginRuntime;
 use crate::process::{ProcessContext, ProcessStatus};
 use crate::sample::Sample;
@@ -76,13 +86,10 @@ pub struct ChunkedProcess<'a> {
     /// [`Params::param_infos_static`]) and pass the same slice on
     /// every block.
     pub param_infos: &'a [ParamInfo],
-    /// Minimum sub-block size in samples. From
-    /// [`crate::info::AutomationConfig::min_subblock_samples`].
-    /// Events whose `sample_offset` falls within
-    /// `min_subblock_samples` of the current sub-block start are
-    /// coalesced into that sub-block's leading `apply_pending_events`
-    /// batch instead of triggering a split.
-    pub min_subblock_samples: u32,
+    /// The plugin's automation mode, from [`crate::info::PluginInfo`].
+    /// `BlockSplit { min }` coalesces points within `min` samples of the
+    /// sub-block start; `PerSample` never splits.
+    pub automation: Automation,
 }
 
 /// Walk the audio block in sub-block chunks, calling
@@ -124,7 +131,7 @@ where
     P: PluginRuntime<Sample = S>,
 {
     let infos = args.param_infos;
-    process_chunked_with_lookup(plugin, params, buffer, args, bus_routing, |id| {
+    process_chunked_with_lookup(plugin, params, buffer, args, bus_routing, None, |id| {
         is_chunked(id, infos)
     })
 }
@@ -143,11 +150,45 @@ where
     S: Sample,
     P: PluginRuntime<Sample = S>,
 {
-    process_chunked_with_lookup(plugin, params, buffer, args, bus_routing, |id| {
-        catalog
-            .by_id(id)
-            .is_some_and(|info| info.flags.contains(ParamFlags::CHUNKED))
-    })
+    process_chunked_with_bus_routing_catalog_and_pool(
+        plugin,
+        params,
+        buffer,
+        args,
+        bus_routing,
+        catalog,
+        None,
+    )
+}
+
+/// Indexed routed chunker with an optional host RT thread pool
+/// (`ProcessContext::with_thread_pool`).
+pub fn process_chunked_with_bus_routing_catalog_and_pool<S, P>(
+    plugin: &mut P,
+    params: &dyn Params,
+    buffer: &mut AudioBuffer<S>,
+    args: ChunkedProcess<'_>,
+    bus_routing: BusRouting,
+    catalog: &moose_params::ParamCatalog,
+    thread_pool: Option<crate::process::ThreadPoolExec<'_>>,
+) -> ProcessStatus
+where
+    S: Sample,
+    P: PluginRuntime<Sample = S>,
+{
+    process_chunked_with_lookup(
+        plugin,
+        params,
+        buffer,
+        args,
+        bus_routing,
+        thread_pool,
+        |id| {
+            catalog
+                .by_id(id)
+                .is_some_and(|info| info.flags.contains(ParamFlags::CHUNKED))
+        },
+    )
 }
 
 fn process_chunked_with_lookup<S, P>(
@@ -156,6 +197,7 @@ fn process_chunked_with_lookup<S, P>(
     buffer: &mut AudioBuffer<S>,
     args: ChunkedProcess<'_>,
     bus_routing: BusRouting,
+    thread_pool: Option<crate::process::ThreadPoolExec<'_>>,
     chunked: impl Fn(u32) -> bool,
 ) -> ProcessStatus
 where
@@ -173,12 +215,15 @@ where
         meters_fn,
         latency_change_request,
         param_infos: _,
-        min_subblock_samples,
+        automation,
     } = args;
 
     let total = buffer.num_samples();
     let mut block_start = 0usize;
     let mut event_idx = 0usize;
+    // Where the previous sub-block's rebase stopped, so each event is
+    // visited once per host block rather than once per sub-block.
+    let mut lossless_cursor = LosslessEventCursor::default();
     let mut last_status = ProcessStatus::Normal;
     // Sample offset the current `transport` snapshot's position is anchored
     // to. Starts at the block top; a `Transport` event re-anchors it to
@@ -191,7 +236,11 @@ where
     // offset 0, which every wrapper pushes) yields `block_end ==
     // block_start`, a zero-length sub-block, and a `while block_start
     // < total` loop that never advances - hanging the audio thread.
-    let min_sub = (min_subblock_samples as usize).max(1);
+    // `None` for PerSample: the whole block is one sub-block.
+    let min_sub = match automation {
+        Automation::BlockSplit { min } => Some((min as usize).max(1)),
+        Automation::PerSample => None,
+    };
 
     // Paranoid allocation check (the `rt-paranoid` feature): one section
     // spanning the whole per-host-block run, so it covers not just the
@@ -206,8 +255,10 @@ where
         // Find the next split-eligible event at or past
         // `block_start + min_sub`. Anything before that coalesces
         // into this sub-block's leading apply batch.
-        let coalesce_until = block_start.saturating_add(min_sub).min(total);
-        let next_split = find_next_split(events, &chunked, event_idx, coalesce_until);
+        let next_split = min_sub.and_then(|min_sub| {
+            let coalesce_until = block_start.saturating_add(min_sub).min(total);
+            find_next_split(events, &chunked, event_idx, coalesce_until)
+        });
         let block_end = next_split.map_or(total, |(s, _)| s.min(total));
 
         // Apply every event with sample_offset < block_end that's
@@ -215,10 +266,40 @@ where
         // wrappers used to make eagerly at block start, plus
         // transport-snapshot updates for `EventBody::Transport`.
         // Advances `event_idx` past everything consumed.
-        if apply_pending_events(events, params, transport, &mut event_idx, block_end) {
+        // Unsplit (PerSample), the context keeps the transport at the
+        // block start and only offset-0 modulation is applied before
+        // `plugin.process`; later mono modulation events in the block are
+        // delivered in `sub_event_scratch` and reconciled into `params`
+        // after `plugin.process` returns.
+        let mut deferred_mod_range = None;
+        let start_transport = min_sub.is_none().then(|| {
+            if apply_pending_events(
+                events,
+                params,
+                transport,
+                &mut event_idx,
+                block_start + 1,
+                true,
+            ) {
+                transport_anchor = block_start;
+            }
+            advance_transport(transport, block_start - transport_anchor, sample_rate)
+        });
+        let deferred_mod_start = event_idx;
+        if apply_pending_events(
+            events,
+            params,
+            transport,
+            &mut event_idx,
+            block_end,
+            min_sub.is_some(),
+        ) {
             // A transport event refreshed the snapshot at this boundary,
             // so its position already reflects `block_start`.
             transport_anchor = block_start;
+        }
+        if min_sub.is_none() && deferred_mod_start < event_idx {
+            deferred_mod_range = Some(deferred_mod_start..event_idx);
         }
 
         // Rebase the in-window events into the scratch list with
@@ -227,7 +308,13 @@ where
         // ParamMod, plugins logging) see them at the right time
         // even though the wrapper has already applied them. Note
         // events / SysEx get included with rebased offsets.
-        rebase_events_into(events, sub_event_scratch, block_start, block_end);
+        rebase_events_into(
+            events,
+            &mut lossless_cursor,
+            sub_event_scratch,
+            block_start,
+            block_end,
+        );
 
         let mut sub_buffer = buffer.slice(block_start, block_end - block_start);
         let sub_output_start = output_events.len();
@@ -235,8 +322,9 @@ where
 
         // Advance the playhead to this sub-block's start so a plugin that
         // re-derives phase from the transport sees the right position.
-        let sub_transport =
-            advance_transport(transport, block_start - transport_anchor, sample_rate);
+        let sub_transport = start_transport.unwrap_or_else(|| {
+            advance_transport(transport, block_start - transport_anchor, sample_rate)
+        });
         let mut ctx = ProcessContext::new(
             &sub_transport,
             sample_rate,
@@ -255,8 +343,26 @@ where
         if let Some(request) = latency_change_request {
             ctx = ctx.with_deferred_latency_changes(request);
         }
+        if let Some(pool) = thread_pool {
+            ctx = ctx.with_thread_pool(pool);
+        }
 
         last_status = plugin.process(&mut sub_buffer, sub_event_scratch, &mut ctx);
+
+        // Under `Automation::PerSample`, reconcile mono modulation events that
+        // sat past offset 0 now that the plugin has rendered the block.
+        if let Some(range) = deferred_mod_range {
+            for ev in events.iter_from(range.start).take(range.len()) {
+                if let EventBody::ParamMod {
+                    id,
+                    note_id: -1,
+                    value,
+                } = ev.body
+                {
+                    params.set_modulation(id, value);
+                }
+            }
+        }
 
         // Re-base any events the plugin pushed during this sub-block
         // back into block-relative coordinates so the wrapper's
@@ -289,7 +395,7 @@ fn find_next_split(
     from: usize,
     min_offset: usize,
 ) -> Option<(usize, usize)> {
-    for (i, ev) in events.iter().enumerate().skip(from) {
+    for (i, ev) in (from..).zip(events.iter_from(from)) {
         let offset = ev.sample_offset as usize;
         if offset < min_offset {
             continue;
@@ -352,10 +458,12 @@ fn advance_transport(t: &TransportInfo, delta_samples: usize, sample_rate: f64) 
 /// `sample_offset < block_end` to the param store / transport
 /// snapshot and advancing `*event_idx` past the consumed range.
 ///
-/// `ParamChange` writes through to `params.set_plain`; `Transport`
-/// overwrites the per-block snapshot. Note events / `ParamMod` / `SysEx`
-/// are not "applied" - they ride in the rebased sub-event list for
-/// the plugin to process itself; this function just advances past
+/// `ParamChange` writes through to `params.set_plain`; mono `ParamMod`
+/// (`note_id == -1`) sets the non-destructive offset through
+/// `params.set_modulation`; `Transport` overwrites the per-block snapshot.
+/// Note events / polyphonic `ParamMod` / `SysEx` are not "applied" - they
+/// ride in the rebased sub-event list for the plugin to process itself
+/// (mono `ParamMod` rides there too); this function just advances past
 /// them so the next split scan starts in the right place.
 ///
 /// Returns `true` when a `Transport` event was applied, so the caller can
@@ -367,22 +475,31 @@ fn apply_pending_events(
     transport: &mut TransportInfo,
     event_idx: &mut usize,
     block_end: usize,
+    apply_mod: bool,
 ) -> bool {
     let mut i = *event_idx;
     let mut transport_applied = false;
-    for ev in events.iter().skip(i) {
+    for ev in events.iter_from(i) {
         if (ev.sample_offset as usize) >= block_end {
             break;
         }
         match ev.body {
-            EventBody::ParamChange { id, value } => {
+            EventBody::ParamChange { id, value } | EventBody::ParamRamp { id, end: value, .. } => {
                 params.set_plain(id, value);
             }
+            // Mono modulation: an offset beside the base, never the base
+            // itself, so `value()` and saved state don't move. A per-voice
+            // offset (`note_id >= 0`) must not clobber the mono slot.
+            EventBody::ParamMod {
+                id,
+                note_id: -1,
+                value,
+            } if apply_mod => params.set_modulation(id, value),
             EventBody::Transport(t) => {
                 *transport = t;
                 transport_applied = true;
             }
-            // Note events, ParamMod, SysEx: the plugin handles these
+            // Note events, polyphonic ParamMod, SysEx: the plugin handles these
             // via the rebased sub-event list. The apply pass only
             // advances past them.
             _ => {}
@@ -410,6 +527,7 @@ fn apply_pending_events(
 /// `EventList::with_capacity`), so the copy stays allocation-free.
 fn rebase_events_into(
     events: &EventList,
+    cursor: &mut LosslessEventCursor,
     scratch: &mut EventList,
     block_start: usize,
     block_end: usize,
@@ -418,16 +536,22 @@ fn rebase_events_into(
     if let Some(error) = events.overflow() {
         scratch.record_overflow(error);
     }
-    for event in events.lossless_iter() {
+    loop {
+        // Probe a copy so the event that ends this window stays unread.
+        let mut probe = *cursor;
+        let Some(event) = events.lossless_next(&mut probe) else {
+            break;
+        };
         let off = match event {
             LosslessEventRef::Typed(event) => event.sample_offset,
             LosslessEventRef::Exact(event) => event.sample_offset(),
         } as usize;
-        if off < block_start {
-            continue;
-        }
         if off >= block_end {
             break;
+        }
+        *cursor = probe;
+        if off < block_start {
+            continue;
         }
         // Rebase the sample offset. The cast is bounded: `off -
         // block_start < block_end - block_start <= u32::MAX in
@@ -632,10 +756,39 @@ mod tests {
         events.push(Event::new(50, EventBody::ParamChange { id: 0, value: 0.2 }));
         events.push(Event::new(90, EventBody::ParamChange { id: 0, value: 0.3 }));
         let mut scratch = EventList::with_capacity(EVENT_LIST_PREALLOC);
-        rebase_events_into(&events, &mut scratch, 40, 80);
+        rebase_events_into(
+            &events,
+            &mut LosslessEventCursor::default(),
+            &mut scratch,
+            40,
+            80,
+        );
         let collected: Vec<u32> = scratch.iter().map(|e| e.sample_offset).collect();
         // Only the offset-50 event is in [40, 80); rebased to 10.
         assert_eq!(collected, vec![10]);
+    }
+
+    #[test]
+    fn rebase_cursor_resumes_across_sub_blocks() {
+        let mut events = EventList::with_capacity(EVENT_LIST_PREALLOC);
+        for offset in [0, 10, 50, 79, 80, 90] {
+            events.push(Event::new(
+                offset,
+                EventBody::ParamChange { id: 0, value: 0.0 },
+            ));
+        }
+        let mut scratch = EventList::with_capacity(EVENT_LIST_PREALLOC);
+        let mut cursor = LosslessEventCursor::default();
+        let mut seen = Vec::new();
+        for (start, end) in [(0, 40), (40, 80), (80, 128)] {
+            rebase_events_into(&events, &mut cursor, &mut scratch, start, end);
+            seen.extend(scratch.iter().map(|e| (start, e.sample_offset)));
+        }
+        // Every event lands in exactly one window, rebased to its start.
+        assert_eq!(
+            seen,
+            vec![(0, 0), (0, 10), (40, 10), (40, 39), (80, 0), (80, 10)]
+        );
     }
 
     #[test]
@@ -654,7 +807,13 @@ mod tests {
             },
         ));
         let mut scratch = EventList::with_capacity(EVENT_LIST_PREALLOC);
-        rebase_events_into(&events, &mut scratch, 0, 64);
+        rebase_events_into(
+            &events,
+            &mut LosslessEventCursor::default(),
+            &mut scratch,
+            0,
+            64,
+        );
         assert_eq!(scratch.iter().map(|e| e.port).collect::<Vec<_>>(), vec![3]);
     }
 
@@ -672,7 +831,7 @@ mod tests {
 
     #[test]
     fn offset_zero_split_needs_min_offset_at_least_one() {
-        // The `min_subblock_samples.max(1)` clamp in `process_chunked`
+        // The `BlockSplit { min }.max(1)` clamp in `process_chunked`
         // rests on this: with `min_offset == 0`, an event sitting
         // exactly on `block_start` (offset 0 - a Transport every
         // wrapper pushes) is returned as a split point, so `block_end
@@ -749,7 +908,13 @@ mod tests {
         let mut events = EventList::with_capacity(EVENT_LIST_PREALLOC);
         events.push_sysex(50, &[0x11, 0x22, 0x33, 0x44]).unwrap();
         let mut scratch = EventList::with_capacity(EVENT_LIST_PREALLOC);
-        rebase_events_into(&events, &mut scratch, 40, 80);
+        rebase_events_into(
+            &events,
+            &mut LosslessEventCursor::default(),
+            &mut scratch,
+            40,
+            80,
+        );
 
         let ev = scratch.iter().next().expect("sysex rebased into scratch");
         assert_eq!(ev.sample_offset, 10); // 50 - 40

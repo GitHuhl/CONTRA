@@ -1,3 +1,80 @@
+use std::sync::Arc;
+
+/// The format wrapper (or runner) that instantiated a plugin. Distinct from
+/// [`crate::state::PluginFormat`], which names where foreign state came
+/// from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum HostFormat {
+    Clap,
+    Vst3,
+    Au,
+    Aax,
+    Lv2,
+    /// The `moose-standalone` runner.
+    Standalone,
+}
+
+/// Which wrapper loaded this instance and, when the format reports it, the
+/// host application's product name and version. Filled by every format
+/// wrapper; read through [`crate::tasks::InitContext::host`] and
+/// [`crate::plugin::PreparationConfig::host`]. Diagnostic and labelling
+/// data only: never branch DSP on a host name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostIdentity {
+    pub format: HostFormat,
+    /// Host product name (CLAP `clap_host.name`, VST3
+    /// `IHostApplication::getName`, the host process name for AU / AAX).
+    pub name: Option<Arc<str>>,
+    /// Host product version, when the format reports one (CLAP only).
+    pub version: Option<Arc<str>>,
+}
+
+impl HostIdentity {
+    /// An identity with only the wrapper format known.
+    #[must_use]
+    pub fn new(format: HostFormat) -> Self {
+        Self {
+            format,
+            name: None,
+            version: None,
+        }
+    }
+
+    /// Set the host name. Empty strings are treated as unknown.
+    #[must_use]
+    pub fn with_name(mut self, name: &str) -> Self {
+        self.name = non_empty(name);
+        self
+    }
+
+    /// Set the host version. Empty strings are treated as unknown.
+    #[must_use]
+    pub fn with_version(mut self, version: &str) -> Self {
+        self.version = non_empty(version);
+        self
+    }
+
+    /// `format` with the host named after the current process executable,
+    /// for formats with no host-name query (AU, AAX). Inside an
+    /// out-of-process AU host service this names the service, not the DAW.
+    #[must_use]
+    pub fn from_process(format: HostFormat) -> Self {
+        let name = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.file_stem()?.to_str().and_then(non_empty));
+        Self {
+            name,
+            ..Self::new(format)
+        }
+    }
+}
+
+fn non_empty(s: &str) -> Option<Arc<str>> {
+    let s = s.trim();
+    (!s.is_empty()).then(|| Arc::from(s))
+}
+
 /// Wire dialect a MIDI port speaks. `Midi1` is the default and covers
 /// every format today; `Midi2` opts a port into MIDI 2.0 / UMP so the
 /// plugin receives the native 16/32-bit + per-note + group-addressed
@@ -140,13 +217,11 @@ pub struct PluginInfo {
     #[doc(hidden)]
     pub mute_preview_output: bool,
 
-    /// Sample-accurate automation chunking tunables. Read by the
+    /// How parameter automation reaches `process`. Read by the
     /// `chunked_process::process_chunked` helper that every format
-    /// wrapper routes `process()` through. Populated by
-    /// `moose::plugin_info!()` from `moose.toml`'s `[automation]`
-    /// table; defaults to [`AutomationConfig::DEFAULT`] when the
-    /// table is absent.
-    pub automation: AutomationConfig,
+    /// wrapper routes `process()` through. Populated from `moose.toml`'s
+    /// `[automation]` table; [`Automation::DEFAULT`] when it is absent.
+    pub automation: Automation,
 
     /// AU `ClassInfo` dictionary keys a pre-moose build stored its
     /// state under. Probed by `moose-au` when moose's own data key is
@@ -154,30 +229,40 @@ pub struct PluginInfo {
     /// `moose.toml`'s `[plugin.legacy_state]` `au_keys`; empty when
     /// undeclared (no probing).
     pub legacy_au_keys: &'static [&'static str],
+
+    /// Legacy AAX 4-byte `FourCC` chunk IDs a pre-moose build stored its
+    /// state under. Exposed by `moose-aax` in `MooseAaxDescriptor::legacy_chunk_ids`
+    /// so Pro Tools passes legacy chunks into `state_load_foreign` /
+    /// `migrate_state`. From `moose.toml`'s `[plugin.legacy_state]`
+    /// `aax_chunks`; empty when undeclared.
+    pub legacy_aax_chunks: &'static [[u8; 4]],
 }
 
-/// Sample-accurate chunking tunables baked into [`PluginInfo`] at
-/// compile time. Mirrors `moose_build::AutomationConfig` (the
-/// derive-time view of the same TOML key) but lives in `moose-core`
-/// so wrappers can read it without a `moose-build` dep.
+/// How a plugin receives parameter automation, baked into [`PluginInfo`]
+/// from `moose.toml`'s `[automation]` table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AutomationConfig {
-    /// Smallest sub-block size in samples. The chunker only splits
-    /// the audio block at split-eligible events whose `sample_offset`
-    /// is at least `block_start + min_subblock_samples` past the
-    /// current sub-block start; closer events are coalesced. Default
-    /// 32 (set via [`AutomationConfig::DEFAULT`]).
-    pub min_subblock_samples: u32,
+pub enum Automation {
+    /// Split the audio block at automation points on `CHUNKED` params, so
+    /// each sub-block runs with the parameter store already at the point's
+    /// value. Points closer than `min` samples to the sub-block start are
+    /// coalesced into it.
+    BlockSplit {
+        /// Smallest sub-block in samples; 0 and 1 both split at every point.
+        min: u32,
+    },
+    /// Never split: `process` gets the whole block plus the points
+    /// (`ParamChange`, and `ParamRamp` for VST3 queue segments) and ramps
+    /// itself. The parameter store holds each param's last value in the
+    /// block.
+    PerSample,
 }
 
-impl AutomationConfig {
-    /// Default used when `moose.toml` omits the `[automation]` table.
-    pub const DEFAULT: Self = Self {
-        min_subblock_samples: 32,
-    };
+impl Automation {
+    /// Used when `moose.toml` omits the `[automation]` table.
+    pub const DEFAULT: Self = Self::BlockSplit { min: 32 };
 }
 
-impl Default for AutomationConfig {
+impl Default for Automation {
     fn default() -> Self {
         Self::DEFAULT
     }
@@ -233,4 +318,35 @@ pub const fn category_from_str(s: &str) -> PluginCategory {
 pub const fn fourcc(s: &[u8]) -> [u8; 4] {
     assert!(s.len() == 4, "FourCC must be exactly 4 bytes");
     [s[0], s[1], s[2], s[3]]
+}
+
+#[cfg(test)]
+mod host_identity_tests {
+    use super::*;
+
+    #[test]
+    fn empty_strings_are_unknown() {
+        let host = HostIdentity::new(HostFormat::Clap)
+            .with_name("  ")
+            .with_version("");
+        assert_eq!(host, HostIdentity::new(HostFormat::Clap));
+        let host = HostIdentity::new(HostFormat::Vst3)
+            .with_name(" Host ")
+            .with_version("1.2");
+        assert_eq!(host.name.as_deref(), Some("Host"));
+        assert_eq!(host.version.as_deref(), Some("1.2"));
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "current_exe reads /proc/self/exe, which miri isolation forbids"
+    )]
+    fn from_process_names_the_running_executable() {
+        let host = HostIdentity::from_process(HostFormat::Au);
+        assert_eq!(host.format, HostFormat::Au);
+        let exe = std::env::current_exe().expect("test exe path");
+        let stem = exe.file_stem().and_then(|s| s.to_str()).expect("utf8 stem");
+        assert_eq!(host.name.as_deref(), Some(stem));
+    }
 }

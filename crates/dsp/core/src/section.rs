@@ -3,6 +3,7 @@
 //! stages well above the bass, where f32 state is clean.
 
 use contra_law::Section;
+use moose_dsp::biquad::Coeffs;
 
 use crate::Biquad;
 
@@ -36,8 +37,7 @@ impl Biquad {
 /// well above the bass at an oversampled rate, one frame at a time.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Biquad32 {
-    /// b0, b1, b2, a1, a2 with a0 = 1.
-    c: [f32; 5],
+    c: Coeffs<f32>,
     state: [[f32; 2]; 2],
 }
 
@@ -45,26 +45,26 @@ impl Biquad32 {
     /// `s` at `rate`.
     #[must_use]
     pub fn analog(s: Section, rate: u32) -> Self {
-        let [b0, b1, b2, a0, a1, a2] = bilinear(s, rate);
         Self {
-            c: [b0, b1, b2, a1, a2].map(|v| (v / a0) as f32),
+            c: Coeffs::normalize(bilinear(s, rate)).to_f32(),
             state: [[0.0; 2]; 2],
         }
     }
 
     /// One stereo frame.
+    #[inline(always)]
     #[must_use]
     pub fn tick(&mut self, frame: [f32; 2]) -> [f32; 2] {
-        let [b0, b1, b2, a1, a2] = self.c;
-        let mut out = frame;
-        for (x, s) in out.iter_mut().zip(&mut self.state) {
-            let input = *x;
-            let y = b0 * input + s[0];
-            s[0] = b1 * input - a1 * y + s[1];
-            s[1] = b2 * input - a2 * y;
-            *x = y;
-        }
-        out
+        let Coeffs { b0, b1, b2, a1, a2 } = self.c;
+        let xl = frame[0];
+        let xr = frame[1];
+        let yl = b0 * xl + self.state[0][0];
+        let yr = b0 * xr + self.state[1][0];
+        self.state[0][0] = b1 * xl - a1 * yl + self.state[0][1];
+        self.state[1][0] = b1 * xr - a1 * yr + self.state[1][1];
+        self.state[0][1] = b2 * xl - a2 * yl;
+        self.state[1][1] = b2 * xr - a2 * yr;
+        [yl, yr]
     }
 
     /// Takes `from`'s coefficients and keeps this section's state.
@@ -72,12 +72,17 @@ impl Biquad32 {
         self.c = from.c;
     }
 
+    /// Whether both channels' state has decayed below `-200 dB`.
+    #[inline]
+    #[must_use]
+    pub fn is_silent(&self) -> bool {
+        self.state.iter().flatten().all(|&s| s.abs() < 1e-10)
+    }
+
     /// Zeroes state that has decayed into the denormal range.
     pub fn settle(&mut self) {
         for v in self.state.as_flattened_mut() {
-            if v.abs() < 1e-20 {
-                *v = 0.0;
-            }
+            moose_dsp::flush(v, 1e-20);
         }
     }
 

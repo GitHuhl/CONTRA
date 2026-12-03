@@ -111,11 +111,6 @@ impl Run {
             .as_str()
             .to_owned()
     }
-
-    /// The catalog name a script's opaque symbol value stands for.
-    fn symbol(&self, value: i64) -> Option<&str> {
-        self.script.symbol(i32::try_from(value).ok()?)
-    }
 }
 
 #[test]
@@ -157,6 +152,31 @@ fn arithmetic_loops_select_and_text() {
     assert_eq!(r.host.messages, ["sum 25 r 3.000000"]);
 }
 
+/// Division and `mod` by zero, as Kontakt 8.13 does (oracle probes,
+/// 2026-11-12/14): an int `/` or `mod` gives 0, a real `/` gives inf, the
+/// fault is only counted and the callback runs on.
+#[test]
+fn division_by_zero_answers_zero_and_runs_on() {
+    let r = Run::new(
+        "on init
+            declare $z := 0
+            declare $q := 5
+            declare $m := 5
+            declare $inf
+            declare $after
+            $q := 7 / $z
+            $m := 7 mod $z
+            $inf := real_to_int(1.0 / int_to_real($z))
+            $after := 22
+        end on",
+    );
+    assert_eq!(
+        (r.int("$q"), r.int("$m"), r.int("$inf"), r.int("$after")),
+        (0, 0, i32::MAX, 22)
+    );
+    assert_eq!(r.vm.faults().divide_by_zero, 2);
+}
+
 #[test]
 fn a_runaway_loop_stops_even_around_an_inner_loop() {
     // Each outer turn exits an inner loop and moves $k, so only the turn
@@ -181,27 +201,37 @@ fn a_runaway_loop_stops_even_around_an_inner_loop() {
 
 #[test]
 fn functions_called_before_definition_and_by_name() {
-    let r = Run::new(
-        "function double
-            $x := $x * 2
-            call bump
-        end function
-        on init
+    // Kontakt compiles in one pass: `call` is rejected in on init, a function
+    // must be defined before it is called and is called with `call` only
+    // (conformance `call_init_*`, `order_fn_calls_later_fn`, `order_bare_name_call`).
+    let mut r = Run::new(
+        "on init
             declare $x := 3
-            double
-            call double
         end on
         function bump
             inc($x)
-        end function",
+        end function
+        function double
+            $x := $x * 2
+            call bump
+        end function
+        on note
+            call double
+            call double
+        end on",
     );
+    assert_eq!(r.callback(CallbackKind::Note, None), Step::Done);
     assert_eq!(r.int("$x"), 15);
+    for rejected in [
+        "function f\n message(\"\")\nend function\non init\n call f\nend on",
+        "on init\n declare $x\nend on\nfunction a\n call b\nend function\nfunction b\n inc($x)\nend function",
+        "on init\n declare $x\nend on\nfunction b\n inc($x)\nend function\non note\n b\nend on",
+        "function f\n inc($x)\nend function\non init\n declare $x\nend on",
+    ] {
+        assert!(compile(rejected, &[]).is_err(), "{rejected}");
+    }
     assert_eq!(r.script.program.max_depth, 3);
-    let err = compile(
-        "function a\n call b\nend function\nfunction b\n call a\nend function",
-        &[],
-    )
-    .unwrap_err();
+    let err = compile("function a\n call a\nend function", &[]).unwrap_err();
     assert_eq!(err.message, "recursive function call");
 }
 
@@ -399,8 +429,11 @@ fn areia_init_runs() {
 fn escaped_quotes_compile_and_reach_the_shared_vm() {
     let r = Run::new(
         r#"on init
-            declare @help := "talk about \"manuals\" here"
-            declare @path := "C:\new\thing\q.wav"
+            { Kontakt rejects a string declared with a value (conformance str_decl_init). }
+            declare @help
+            declare @path
+            @help := "talk about \"manuals\" here"
+            @path := "C:\new\thing\q.wav"
             message(@help)
             message(@path)
             message("π \"音\" " & "end")
@@ -604,11 +637,11 @@ fn redirect_output_takes_two_or_three_arguments() {
     assert_eq!(r.host.calls.len(), 2);
     assert_eq!(r.host.calls[0].0, Action::RedirectOutput);
     assert_eq!(r.host.calls[0].1[0], 1000);
-    assert_eq!(r.symbol(r.host.calls[0].1[1]), Some("$OUTPUT_TYPE_DEFAULT"));
+    assert_eq!(r.host.calls[0].1[1], 0, "$OUTPUT_TYPE_DEFAULT");
     assert_eq!(r.host.calls[0].1[2], 0, "the left-out index routes to 0");
     assert_eq!(r.host.calls[1].0, Action::RedirectOutput);
     assert_eq!(r.host.calls[1].1[0], 1000);
-    assert_eq!(r.symbol(r.host.calls[1].1[1]), Some("$OUTPUT_TYPE_BUS_OUT"));
+    assert_eq!(r.host.calls[1].1[1], 3, "$OUTPUT_TYPE_BUS_OUT");
     assert_eq!(r.host.calls[1].1[2], 3);
 }
 
@@ -720,7 +753,15 @@ fn view_controls_follow_one_another_in_the_views_order() {
         $b_id := get_ui_id($m2)
         $b_id := get_ui_id($m1)
     end on";
-    let script = contra_ksp::compile_with_view(source, &[], &[("$m1", &[]), ("$m2", &[])]).unwrap();
+    let script = contra_ksp::compile_with_view(
+        source,
+        &[],
+        &[
+            ("$m1", contra_ksp::ControlKind::Knob, &[]),
+            ("$m2", contra_ksp::ControlKind::Knob, &[]),
+        ],
+    )
+    .unwrap();
     let index = |name: &str| {
         script
             .variables
@@ -758,4 +799,49 @@ fn an_array_loaded_in_init_is_persistent() {
     };
     assert_eq!(persistence("!names"), Persistence::Snapshot);
     assert_eq!(persistence("%later"), Persistence::None);
+}
+
+/// Every oracle probe (`tools/kontakt-oracle/probes/ksp/*.kspp`) compiles with
+/// our compiler first, so a typo costs no oracle run (`ksp_probe.py` runs them in Kontakt);
+/// one Kontakt rejected fails.
+#[test]
+fn every_oracle_probe_compiles() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../tools/kontakt-oracle/probes/ksp");
+    let mut seen = 0;
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|e| e != "kspp") {
+            continue;
+        }
+        let mut src = String::from("on init\n declare $v\n declare @t\n");
+        let mut extra = String::new();
+        for line in std::fs::read_to_string(&path).unwrap().lines() {
+            let line = line.trim();
+            match line.split_once(' ') {
+                Some(("S", rest)) => src += &format!(" {rest}\n"),
+                Some(("R", rest)) => {
+                    src += &format!(" $v := ({})\n", rest.split_once(' ').unwrap().1)
+                }
+                Some(("T", rest)) => {
+                    src += &format!(" @t := {}\n", rest.split_once(' ').unwrap().1)
+                }
+                Some(("X", rest)) => extra += &format!("{rest}\n"),
+                _ => {}
+            }
+        }
+        src += "end on\n";
+        src += &extra;
+        // A probe Kontakt rejected (every value measured reads -1000000) must
+        // fail here too.
+        let measured = std::fs::read_to_string(path.with_extension("measured")).unwrap_or_default();
+        let rejected = !measured.is_empty() && measured.lines().all(|l| l.ends_with("\t-1000000"));
+        match contra_ksp::compile(&src, &[]) {
+            Err(e) if !rejected => panic!("{}: {e:?}", path.display()),
+            Ok(_) if rejected => panic!("{}: Kontakt rejects it", path.display()),
+            _ => {}
+        }
+        seen += 1;
+    }
+    assert!(seen >= 2);
 }

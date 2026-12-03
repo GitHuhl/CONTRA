@@ -1,6 +1,7 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod catalog;
+mod dynamic;
 mod info;
 mod param_text;
 mod persist_write;
@@ -10,18 +11,69 @@ pub mod sample;
 mod smooth;
 mod types;
 
-pub use catalog::ParamCatalog;
-pub use info::{MidiSource, ParamFlags, ParamInfo, ParamUnit, ParamValueKind, map_source_to_param};
+pub use catalog::{
+    CatalogChange, CatalogChanges, CatalogError, CatalogSignal, ParamCatalog, RenderCatalog,
+    StaticCatalogCache,
+};
+pub use dynamic::{
+    DynamicParams, ResizeKindMismatch, ResizeValuePolicy, Slot, SlotDef, SlotEdit, SlotRange,
+};
+pub use info::{
+    MidiSource, ParamFlags, ParamFunction, ParamInfo, ParamUnit, ParamValueKind,
+    map_source_to_param,
+};
 pub use param_text::parse_formatted_value;
 pub use persist_write::{KeyedPersistWrite, PreparedPersistWrite, write_prepared_persist};
 pub use projection::{ParamProjection, ProjectedValue, append_projected_infos};
 pub use range::ParamRange;
 pub use sample::{Float, Sample};
-pub use smooth::{Smoother, SmoothingStyle};
+pub use smooth::{SmoothState, Smoother, SmoothingStyle};
 pub use types::{
-    BoolParam, EnumParam, FloatParam, FloatParamReadF32, FloatParamReadF64, IntParam, MeterSlot,
-    ParamEnum, bump_edit_epoch, custom_edit_epoch, edit_epoch,
+    AudioEditLaneGuard, BoolParam, EditEpoch, EditLane, EnumParam, FloatParam, FloatParamReadF32,
+    FloatParamReadF64, IntParam, MeterSlot, ParamEnum, ParamIndex, ParamSmoother, ValueListParam,
+    current_edit_lane, enter_audio_edit_lane, with_audio_edit_lane,
 };
+#[expect(deprecated, reason = "re-exported until the 8.0 removal")]
+pub use types::{bump_edit_epoch, custom_edit_epoch, edit_epoch};
+
+/// Deterministically hash a stable parameter string ID (e.g. `"osc1.cutoff"`)
+/// into the host-safe 31-bit parameter ID domain (`0..=PARAM_ID_MAX`).
+///
+/// Uses FNV-1a-32 masked to 31 bits so every plugin format (CLAP, VST3, AU)
+/// accepts the resulting ID.
+///
+/// Moose never uses this to assign host IDs: numeric IDs stay as declared
+/// and string IDs ride beside them in [`ParamCatalog`] and the OAST v2 state
+/// envelope (D9). Re-deriving a shipped plugin's host IDs from string IDs
+/// would orphan every saved host automation lane. Use it only for a new
+/// parameter set that has never shipped, and build its catalog with
+/// [`ParamCatalog::try_new`] so a collision is an error, not a panic.
+#[must_use]
+pub const fn hash_param_id(string_id: &str) -> u32 {
+    const FNV_OFFSET: u32 = 0x811c_9dc5;
+    const FNV_PRIME: u32 = 0x0100_0193;
+    let bytes = string_id.as_bytes();
+    let mut h = FNV_OFFSET;
+    let mut i = 0;
+    while i < bytes.len() {
+        h ^= bytes[i] as u32;
+        h = h.wrapping_mul(FNV_PRIME);
+        i += 1;
+    }
+    h & PARAM_ID_MAX
+}
+
+/// Deterministically hash a group/module path (e.g. `"Filter/EQ"`) into a
+/// positive, non-zero 31-bit group/clump/unit ID (`1..=PARAM_ID_MAX`).
+///
+/// Uses FNV-1a-32 masked to 31 bits and clamped to `>= 1` (`(h & 0x7fff_ffff).max(1)`)
+/// so VST3 (`UnitID`, where `0` is root) and AU (`clumpID`, where `0` is reserved)
+/// share one deterministic hashing primitive.
+#[must_use]
+pub const fn stable_group_id(group: &str) -> u32 {
+    let h = hash_param_id(group);
+    if h == 0 { 1 } else { h }
+}
 
 /// Largest host-visible parameter ID. The signed-positive 31-bit
 /// domain is accepted by every supported format, including VST3.
@@ -251,6 +303,20 @@ pub trait PersistFingerprintVisitor {
 /// `impl Default` alongside the trait impl, so that bound is free for
 /// derive users.
 pub trait Params: __private::Sealed + Send + Sync + 'static {
+    /// Construct a fresh parameter store directly inside an `Arc`.
+    ///
+    /// Defaults to `Arc::new(Self::default())`. Large parameter stores
+    /// (>64 KiB) can annotate `#[params(heap_init)]` on `#[derive(Params)]` to
+    /// initialize every field directly in place inside `Arc::new_uninit()`
+    /// without materializing `Self` on the host thread's stack.
+    #[must_use]
+    fn new_arc() -> std::sync::Arc<Self>
+    where
+        Self: Sized + Default,
+    {
+        std::sync::Arc::new(Self::default())
+    }
+
     /// Optional incremental persistence preparation. Return `None` without
     /// reading to keep the ordinary buffered path. `Some(Err)` rejects before
     /// any parameter changes; `Some(Ok)` must consume exactly `len` bytes and
@@ -273,12 +339,36 @@ pub trait Params: __private::Sealed + Send + Sync + 'static {
         None
     }
 
+    /// Optional display/enumeration order hint for `id`, read on the host main
+    /// thread (`None` preserves declaration order). Dynamic parameter sets
+    /// override this when slots are reordered via [`SlotEdit::reorder`].
+    fn parameter_order(&self, _id: u32) -> Option<u32> {
+        None
+    }
+
     /// Bump whenever any [`Self::parameter_presentation`] result changes;
     /// wrappers read it on the host main thread and ask the host to rescan.
     /// It may refresh derived metadata; it is never an audio-thread poll.
     /// Derive: `#[params(presentation_revision = "method")]`.
     fn parameter_presentation_revision(&self) -> u64 {
         0
+    }
+
+    /// The host-known role of `id`, if any (VST3 `IParameterFunctionName`).
+    /// Main thread. Derive: `#[params(function = "method")]`, else the first
+    /// `#[nested]` group that answers.
+    fn parameter_function(&self, _id: u32) -> Option<ParamFunction> {
+        None
+    }
+
+    /// Bound once by the format wrapper. A runtime parameter set (such as
+    /// [`DynamicParams`]) wakes it after every committed change.
+    fn set_catalog_signal(&self, _signal: std::sync::Weak<CatalogSignal>) {}
+
+    /// Main thread, after a catalog wake: what changed since the last call.
+    /// Taking clears it.
+    fn take_catalog_changes(&self) -> CatalogChanges {
+        CatalogChanges::default()
     }
 
     /// Whether a write to this ID can change another parameter's name, group
@@ -292,24 +382,61 @@ pub trait Params: __private::Sealed + Send + Sync + 'static {
     }
 
     /// Stored parameter changes in this instance, including nested groups.
-    /// Custom-state publishers remain separate; use their own generations or
-    /// `custom_edit_epoch`. Changed setters perform only bounded atomic work.
+    /// Equal reads mean no setter changed a value. The counter is per
+    /// instance; custom state keeps its own generation. The default (a
+    /// hand-written impl with no counter) never changes.
     fn parameter_edit_epoch(&self) -> u64 {
-        edit_epoch()
+        0
     }
 
     /// Attach the counter of a containing parameter tree during construction.
     #[doc(hidden)]
     fn set_edit_epoch(&mut self, _epoch: std::sync::Arc<std::sync::atomic::AtomicU64>) {}
 
+    /// Attach a contention-free split audio/UI [`EditEpoch`] during construction.
+    #[doc(hidden)]
+    fn set_split_edit_epoch(&mut self, _epoch: std::sync::Arc<EditEpoch>) {}
+
     /// All parameter infos, in declaration order.
     fn param_infos(&self) -> Vec<ParamInfo>;
 
+    /// Stable string IDs for parameters in this store (`(numeric_id, "path")`),
+    /// used by OAST v2 state serialization and [`ParamCatalog::by_string_id`].
+    /// `#[derive(Params)]` populates this automatically from field names and
+    /// nested paths (e.g. `"osc1.cutoff"`).
+    fn param_string_ids(&self) -> Vec<(u32, String)> {
+        Vec::new()
+    }
+
+    /// Labelled choices for discrete list parameters (`ValueListParam`,
+    /// `EnumParam`, `DynamicParams` `SlotRange::Choice`), used by host value
+    /// string queries and UI dropdowns.
+    fn value_list_labels(&self, _id: u32) -> Option<Vec<String>> {
+        None
+    }
+
+    /// Live [`ParamRange`] for `id` when its bounds can change at runtime
+    /// (such as [`ValueListParam`] after [`ValueListParam::set_labels`] or
+    /// [`DynamicParams`] slots). Must be lock-free so format wrappers can call
+    /// it from audio-thread automation normalization/denormalization.
+    /// Returns `None` for parameters whose range is fixed at registration.
+    fn live_param_range(&self, _id: u32) -> Option<ParamRange> {
+        None
+    }
+
     /// Cached immutable metadata for format adapters. The default builds the
-    /// instance's current table. Root projection stores use one process-shared
-    /// catalog because their complete ID list and ranges are immutable.
+    /// instance's current table with its stable string IDs attached. Root
+    /// projection stores use one process-shared catalog because their complete
+    /// ID list and ranges are immutable.
     fn param_catalog(&self) -> std::sync::Arc<ParamCatalog> {
-        std::sync::Arc::new(ParamCatalog::new(self.param_infos()))
+        // Runtime tables (dynamic slots, runtime string IDs) can be wrong
+        // in ways the derive's compile-time checks cannot see; degrade the
+        // string-ID side map rather than panic inside a host callback.
+        // On a valid table this is identical to `try_with_string_ids`.
+        std::sync::Arc::new(ParamCatalog::with_string_ids_lossy(
+            self.param_infos(),
+            self.param_string_ids(),
+        ))
     }
 
     /// Append parameter infos onto an existing buffer. Default impl
@@ -399,11 +526,62 @@ pub trait Params: __private::Sealed + Send + Sync + 'static {
     /// Get plain value by ID.
     fn get_plain(&self, id: u32) -> Option<f64>;
 
+    /// Visual/bipolar origin value of `id` in plain units (for example `0.0`
+    /// for a `-24..+24 dB` gain or `-1..+1` pan), used by hosts that support
+    /// CLAP `clap.params-origin/1`. Defaults to `None` (no distinct origin).
+    fn param_origin(&self, _id: u32) -> Option<f64> {
+        None
+    }
+
+    /// Get plain value by dense declaration-order index, validated against `id`.
+    ///
+    /// Format wrappers that already resolved `id` to its dense catalog index
+    /// (via a validated CLAP cookie or VST3 sorted index) call this to avoid
+    /// a second `O(n)` ID-to-field scan.
+    fn get_plain_by_index(&self, index: usize, id: u32) -> Option<f64> {
+        let _ = index;
+        self.get_plain(id)
+    }
+
     /// Set plain value by ID.
     ///
     /// Same `&self` interior-mutability contract as
     /// [`Self::set_normalized`].
     fn set_plain(&self, id: u32, value: f64);
+
+    /// Set plain value by dense declaration-order index, validated against `id`.
+    ///
+    /// Same `&self` interior-mutability contract as [`Self::set_plain`].
+    fn set_plain_by_index(&self, index: usize, id: u32, value: f64) {
+        let _ = index;
+        self.set_plain(id, value);
+    }
+
+    /// Set the mono modulation offset of `id` in plain units (CLAP
+    /// `CLAP_EVENT_PARAM_MOD` with no note). Non-destructive: the stored
+    /// value, the edit counter and saved state never move; only
+    /// `FloatParam::modulated_value` (and `DynamicParams::modulated_plain`)
+    /// read it. Non-finite amounts are dropped. The chunker calls this at
+    /// the event's sub-block boundary on the audio thread, so it must not
+    /// allocate, lock or block. Unknown ids and parameters that can't be
+    /// modulated (bool, int, enum, list, projected views) ignore it.
+    /// Default: no-op (`#[derive(Params)]` implements it).
+    fn set_modulation(&self, _id: u32, _amount: f64) {}
+
+    /// Read the current mono modulation offset of `id` in plain units (`0.0`
+    /// when unmodulated, unknown, or non-modulatable). Lock-free atomic read;
+    /// safe from audio and editor threads. Default: `0.0` (`#[derive(Params)]`
+    /// and [`DynamicParams`] override it).
+    #[must_use]
+    fn get_modulation(&self, _id: u32) -> f64 {
+        0.0
+    }
+
+    /// Zero every modulation offset in this store, including nested
+    /// groups. Same real-time contract as [`Self::set_modulation`];
+    /// wrappers call it on reset / deactivate, where the host's modulation
+    /// stream restarts. Default: no-op.
+    fn clear_modulations(&self) {}
 
     /// Format a value in the parameter's declared plain/storage range.
     /// `#[params(value_format = "method")]` first calls an instance method
@@ -413,6 +591,12 @@ pub trait Params: __private::Sealed + Send + Sync + 'static {
     /// its range, stored values or automation transport.
     fn format_value(&self, id: u32, value: f64) -> Option<String>;
 
+    /// Format a value by dense declaration-order index, validated against `id`.
+    fn format_value_by_index(&self, index: usize, id: u32, value: f64) -> Option<String> {
+        let _ = index;
+        self.format_value(id, value)
+    }
+
     /// Parse display text into the parameter's declared plain/storage range.
     /// `#[params(value_parse = "method")]` first calls an instance method
     /// `fn(&self, id: u32, text: &str) -> Result<Option<f64>, ()>`.
@@ -420,6 +604,12 @@ pub trait Params: __private::Sealed + Send + Sync + 'static {
     /// `Ok(None)` uses generated field/nested parsing, and `Err(())` rejects
     /// input without falling back to a potentially different numeric meaning.
     fn parse_value(&self, id: u32, text: &str) -> Option<f64>;
+
+    /// Parse display text by dense declaration-order index, validated against `id`.
+    fn parse_value_by_index(&self, index: usize, id: u32, text: &str) -> Option<f64> {
+        let _ = index;
+        self.parse_value(id, text)
+    }
 
     /// Reset all smoothers to current values.
     fn snap_smoothers(&self);
@@ -529,7 +719,13 @@ pub trait Params: __private::Sealed + Send + Sync + 'static {
     /// Called automatically by the derive-generated `Self::new()`.
     /// Plugin code shouldn't need to invoke it directly.
     fn assert_no_id_collisions(&self) {
-        let catalog = self.param_catalog();
+        // Construction-time check of the declared tree, so it is strict;
+        // runtime catalogs go through the non-panicking `param_catalog`.
+        let catalog =
+            match ParamCatalog::try_with_string_ids(self.param_infos(), self.param_string_ids()) {
+                Ok(catalog) => catalog,
+                Err(err) => panic!("{err}"),
+            };
         let mut seen_meters = std::collections::HashSet::new();
         for meter_id in self.meter_ids() {
             if let Some(previous) = catalog.by_id(meter_id) {
@@ -629,5 +825,26 @@ mod tests {
             format_param_value(&int_info(ParamUnit::Milliseconds), 50.0),
             "50 ms"
         );
+    }
+
+    #[test]
+    fn stable_group_id_is_deterministic_nonzero_and_positive_31_bit() {
+        const ROOT_CONST: u32 = stable_group_id("Filter/EQ");
+        assert_eq!(ROOT_CONST, stable_group_id("Filter/EQ"));
+        assert_ne!(stable_group_id("Filter/EQ"), stable_group_id("Osc/1"));
+
+        for group in [
+            "",
+            "Filter",
+            "Filter/EQ",
+            "Oscillators/Osc 1",
+            "Modulators/LFO 1",
+            "Master",
+        ] {
+            let id = stable_group_id(group);
+            assert!(id >= 1, "group '{group}' hashed to zero");
+            assert!(id <= PARAM_ID_MAX, "group '{group}' exceeded 31-bit domain");
+            assert_eq!(id, stable_group_id(group));
+        }
     }
 }

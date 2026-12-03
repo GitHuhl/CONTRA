@@ -2,8 +2,6 @@
 //! controls ([`contra_lua::nui`]), laid out ([`layout`]) in place of their
 //! own widgets, and kept current: a control's change renders again only
 //! the component instances that read it, each back in its own room.
-//!
-//! Not copied: `TextInput`, popovers. They lay out but draw nothing.
 
 use contra_ksp::ControlKind;
 use contra_lua::nui::{self, Control};
@@ -46,16 +44,18 @@ pub(super) const TAP: &str = "native_ui tap";
 /// The name a canvas's widget carries, then its `paint` callback's number.
 pub(super) const CANVAS: &str = "native_ui canvas";
 
-/// Paints the page's canvases from widget `first` on, each in its size.
-fn paint(page: &mut nui::Page, bld: &mut Builder<'_>, first: usize) {
+/// Paints the page's canvases inside `range`, each in its size.
+fn paint_range(page: &mut nui::Page, bld: &mut Builder<'_>, range: std::ops::Range<usize>) {
     let mut failed = None;
-    for w in bld.ui.widgets.iter_mut().skip(first) {
-        let Some(n) = (w.name.strip_prefix(CANVAS)).and_then(|n| n.trim().parse().ok()) else {
-            continue;
-        };
-        match page.paint(n, [w.rect.width, w.rect.height]) {
-            Ok(p) => w.kind = ui::Kind::Canvas(p),
-            Err(e) => failed = Some(e),
+    if let Some(slice) = bld.ui.widgets.get_mut(range) {
+        for w in slice {
+            let Some(n) = (w.name.strip_prefix(CANVAS)).and_then(|n| n.trim().parse().ok()) else {
+                continue;
+            };
+            match page.paint(n, [w.rect.width, w.rect.height]) {
+                Ok(p) => w.kind = ui::Kind::Canvas(p),
+                Err(e) => failed = Some(e),
+            }
         }
     }
     if let Some(e) = failed {
@@ -177,8 +177,9 @@ pub(super) fn face(
     let first = bld.ui.widgets.len();
     bld.nui.clear();
     layout::lower(&root, size, bld);
-    paint(&mut page, bld, first);
-    bld.ui.paint_order = Some((first..bld.ui.widgets.len()).map(ui::WidgetRef).collect());
+    let end = bld.ui.widgets.len();
+    paint_range(&mut page, bld, first..end);
+    bld.ui.paint_order = Some(order(bld, first));
     Some(Shown {
         page,
         controls,
@@ -242,17 +243,59 @@ impl Shown {
             }
         };
         bld.nui = std::mem::take(&mut self.slots);
+        let mut dirty_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut structural = false;
         for (path, node) in &out {
-            layout::splice(bld, self.first, self.size, path, node.as_ref());
+            let Some(spliced) = layout::splice(bld, self.first, self.size, path, node.as_ref())
+            else {
+                continue;
+            };
+            if spliced.shift != 0 || spliced.z_changed || path.is_empty() {
+                structural = true;
+            }
+            paint_range(&mut self.page, bld, spliced.start..spliced.end);
+            if path.is_empty() {
+                dirty_ranges.clear();
+                dirty_ranges.push((spliced.start, spliced.end));
+                continue;
+            }
+            if spliced.shift != 0 {
+                let mut adjusted = Vec::with_capacity(dirty_ranges.len() + 1);
+                for (a, b) in dirty_ranges {
+                    if b <= spliced.start {
+                        adjusted.push((a, b));
+                    } else if a >= spliced.old_end {
+                        let na = (a as isize + spliced.shift).max(0) as usize;
+                        let nb = (b as isize + spliced.shift).max(na as isize) as usize;
+                        adjusted.push((na, nb));
+                    }
+                }
+                dirty_ranges = adjusted;
+            }
+            if spliced.start < spliced.end {
+                dirty_ranges.push((spliced.start, spliced.end));
+            }
         }
         self.slots = std::mem::take(&mut bld.nui);
-        paint(&mut self.page, bld, self.first);
-        let all: Vec<_> = (self.first..bld.ui.widgets.len())
-            .map(ui::WidgetRef)
+        if structural || bld.ui.paint_order.is_none() {
+            bld.ui.paint_order = Some(order(bld, self.first));
+        }
+        let mut dirty: Vec<ui::WidgetRef> = dirty_ranges
+            .into_iter()
+            .flat_map(|(a, b)| (a..b).map(ui::WidgetRef))
             .collect();
-        bld.ui.paint_order = Some(all.clone());
-        all
+        dirty.sort_unstable();
+        dirty.dedup();
+        dirty
     }
+}
+
+/// The page's widgets from `first` on, back to front: in place order, an
+/// open popover's (`z` 1) over the rest.
+fn order(bld: &Builder<'_>, first: usize) -> Vec<ui::WidgetRef> {
+    let mut all: Vec<_> = (first..bld.ui.widgets.len()).map(ui::WidgetRef).collect();
+    all.sort_by_key(|w| bld.ui.widgets.get(w.0).map_or(0, |w| w.z));
+    all
 }
 
 /// Kontakt 8's instrument page when the script sets none.

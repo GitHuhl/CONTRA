@@ -77,50 +77,33 @@ impl Transient {
 
     /// Shapes `io` in place.
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
-        let [k1u, k1d, k2u, k2d, k3d, k4d, k5u, k6u, k6d] = self.k;
-        let step = |env: f32, target: f32, up: f32, down: f32| {
-            let d = target - env;
-            (if d > 0.0 { up } else { down }) * d + env
-        };
-        let (c, s) = (self.dc, self.s);
-        for frame in io {
-            let mut det = 0.0f32;
-            for (x, f) in frame.iter().zip(&mut self.detect) {
-                let y = (x * c[0] + c[1] * f[0]) - c[2] * f[1];
-                *f = [*x, y];
-                det = det.max(y.abs());
-            }
-            let l = det.powf(0.1) * 0.7;
-            let e = &mut self.e;
-            e[0] = step(e[0], l, k1u, k1d);
-            e[1] = step(e[1], l, k2u, k2d);
-            let mut v = e[0] - e[1];
-            if v > 0.0744 {
-                v *= 1.1417;
-            }
-            let w = (v - 0.0504).clamp(0.0, 0.12);
-            let h = self.sub;
-            let y = (h[1] * self.attack_hp[0] + w * h[0]) - h[2] * self.attack_hp[1];
-            self.attack_hp = [w, y];
-            let d = y.abs() - e[2];
-            e[2] = if d <= 0.0 { d * k3d + e[2] } else { y.abs() };
-            let d = l - e[3];
-            e[3] = if d <= 0.0 { d * k4d + e[3] } else { l };
-            e[4] = step(e[4], l, k5u, k4d);
-            let held = (e[3] - e[4] - 0.04).clamp(0.0, 10_000.0);
-            e[5] = step(e[5], l, k6u, k6d);
-            let sustain = (e[5] - e[4] - held).clamp(0.0, 10_000.0);
-            let attack = e[2];
-            let db =
-                sustain * s.sustain - s.sustain * 0.33 * attack + attack * s.attack + s.gain_db;
-            let g = 10f32.powf(db / 20.0);
-            for (x, f) in frame.iter_mut().zip(&mut self.out) {
-                let u = g * *x;
-                let y = (u * c[0] + c[1] * f[0]) - f[1] * c[2];
-                *f = [u, y];
-                *x = if s.clip { y.clamp(-0.9999, 0.9999) } else { y };
-            }
+        if io.is_empty() {
+            return;
         }
+        if self.detect == [[0.0; 2]; 2]
+            && self.out == [[0.0; 2]; 2]
+            && self.attack_hp == [0.0; 2]
+            && self.e == [0.0; 6]
+            && io.iter().all(|f| f[0] == 0.0 && f[1] == 0.0)
+        {
+            return;
+        }
+        let s = self.s;
+        let attack_coef = s.attack - s.sustain * 0.33;
+        contra_dsp_core::simd::transient_process_block(
+            io,
+            self.k,
+            self.dc,
+            self.sub,
+            &mut self.e,
+            &mut self.attack_hp,
+            &mut self.detect,
+            &mut self.out,
+            attack_coef,
+            s.sustain,
+            s.gain_db,
+            s.clip,
+        );
         // The followers decay toward zero in silence; flush them too.
         for v in self
             .attack_hp

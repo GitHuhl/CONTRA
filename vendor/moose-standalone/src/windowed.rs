@@ -17,10 +17,13 @@ use crossbeam_queue::ArrayQueue;
 
 use baseview::{Event, EventStatus, WindowContext, WindowSize};
 use keyboard_types::{Code, KeyState, Modifiers};
-use moose_gui::window::EditorWindowHandler;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle as RwhHandle};
 
-use moose_core::editor::{ClosureBridge, Editor, PluginContext, RawWindowHandle};
+use crate::window::EditorWindowHandler;
+
+use moose_core::editor::{
+    Editor, EditorBridge, EditorNotificationDelivery, HostContext, PluginContext, RawWindowHandle,
+};
 use moose_core::events::EventBody;
 use moose_core::export::{PluginExport, read_custom_state_offthread};
 use moose_core::info::PluginCategory;
@@ -98,8 +101,9 @@ where
         };
         build(params)
     };
-    let Some(mut editor) = editor else {
+    let Some(mut editor) = editor.filter(|editor| editor.has_ui()) else {
         eprintln!("Plugin returned no editor - falling back to headless mode.");
+        drop((midi_thread, midi_ctrl));
         drop(audio_handles);
         crate::headless::run::<P>(opts);
         return;
@@ -187,6 +191,73 @@ where
         }
     }
 
+    // No X server (a Wayland-only session): the outer X11 window cannot
+    // exist, so the editor opens as a native Wayland toplevel on its own,
+    // and offers the keys it doesn't use to the same shortcuts. The native
+    // menus don't exist on Linux either way.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("DISPLAY").is_none()
+        && std::env::var_os("WAYLAND_DISPLAY").is_some()
+        && editor.supports_floating_wayland()
+    {
+        // The presets are main-thread only, and the main thread just waits
+        // for the window here, so it runs the shortcuts: the window thread
+        // asks it about each unused key and waits for the answer.
+        let mut keys = Shortcuts {
+            pending: Arc::clone(&pending),
+            transport: transport.clone(),
+            input_ctrl: input_ctrl.clone(),
+            output_ctrl: output_ctrl.clone(),
+            is_effect,
+            qwerty_enabled: Arc::clone(&qwerty_enabled),
+            octave_offset: 0,
+            presets: crate::presets::PresetController::new::<P>(
+                Arc::clone(&plugin),
+                opts.presets_dir.clone(),
+            ),
+        };
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel::<WaylandWake>();
+        let key_tx = wake_tx.clone();
+        let ctx = synthesize_editor_context::<P>(
+            &plugin,
+            &transport,
+            Arc::clone(&pending_state),
+            Arc::clone(&pending_resize),
+            Some(Box::new(move |kb| {
+                let (reply, answer) = std::sync::mpsc::sync_channel(1);
+                key_tx.send(WaylandWake::Key(kb.clone(), reply)).is_ok()
+                    && answer.recv().unwrap_or(false)
+            })),
+        );
+        let closed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = wake_tx.send(WaylandWake::Closed);
+        });
+        if editor.open_floating_wayland(ctx, P::info().name, closed) {
+            for wake in &wake_rx {
+                match wake {
+                    WaylandWake::Key(kb, reply) => {
+                        let _ = reply.send(keys.key(&kb) == EventStatus::Captured);
+                    }
+                    WaylandWake::Closed => break,
+                }
+            }
+        } else {
+            eprintln!("Error: could not open a Wayland window");
+        }
+        // Drops any key still queued, so its window thread stops waiting
+        // before `close` joins it.
+        drop(wake_rx);
+        editor.close();
+        #[cfg(feature = "playback")]
+        if let Some(capture) = capture {
+            capture.finalize();
+        }
+        drop((midi_thread, midi_ctrl, input_ctrl, output_ctrl));
+        drop(audio_handles);
+        vlog!("Goodbye!");
+        return;
+    }
+
     // Owned copy for the `move` editor closure - `opts` is a borrow
     // that can't escape into it.
     let presets_dir = opts.presets_dir.clone();
@@ -194,7 +265,7 @@ where
     // host, so the process-wide window setup baseview skips for plugins
     // (e.g. DPI awareness on Windows) is ours to do.
     unsafe { baseview::assume_standalone_in_process() };
-    let window = moose_gui::window::open_window(window_settings, move |window| {
+    let window = crate::window::open_window(window_settings, move |window| {
         let moose_parent = match raw_window(window) {
             Some(RwhHandle::AppKit(h)) => RawWindowHandle::AppKit(h.ns_view.as_ptr()),
             Some(RwhHandle::Win32(h)) => {
@@ -397,6 +468,7 @@ where
             &transport,
             Arc::clone(&pending_state),
             Arc::clone(&pending_resize),
+            None,
         );
         // No `set_scale_factor`: without a host scale the editor's child
         // window follows the desktop scale on its own (see
@@ -427,14 +499,16 @@ where
             #[cfg(target_os = "linux")]
             size_hints_scale: 0.0,
             _plugin: plugin,
-            pending,
-            transport,
-            input_ctrl,
-            output_ctrl,
-            is_effect,
-            qwerty_enabled: qwerty_enabled.clone(),
-            octave_offset: 0,
-            presets: preset_ctrl,
+            keys: Shortcuts {
+                pending,
+                transport,
+                input_ctrl,
+                output_ctrl,
+                is_effect,
+                qwerty_enabled: qwerty_enabled.clone(),
+                octave_offset: 0,
+                presets: preset_ctrl,
+            },
             _midi_thread: midi_thread,
             _midi_ctrl: midi_ctrl,
             #[cfg(feature = "playback")]
@@ -550,24 +624,8 @@ where
     /// audio stream and the preset controller's clones; not read
     /// directly (preset actions go through `presets`).
     _plugin: Arc<Mutex<P>>,
-    pending: Arc<ArrayQueue<MidiEvent>>,
-    transport: Transport,
-    /// Toggle handle for mic input (sends to the worker thread
-    /// owning the cpal input stream).
-    input_ctrl: InputController,
-    /// Toggle / device-switch handle for the output. Cmd+O / Ctrl+O
-    /// dispatches mute through this; the menu owns device switching.
-    output_ctrl: OutputController,
-    /// True only for effect plugins; gates the `I` keyboard
-    /// shortcut.
-    is_effect: bool,
-    /// QWERTY-keyboard-to-MIDI, off by default. Shared with the
-    /// Settings menu item and flipped by Cmd/Ctrl+K; the note handler
-    /// only plays keys when this is set.
-    qwerty_enabled: Arc<AtomicBool>,
-    octave_offset: i8,
-    /// Preset library handle - Save / Save As keyboard shortcuts.
-    presets: crate::presets::PresetController,
+    /// Shortcuts and the computer-keyboard MIDI keys.
+    keys: Shortcuts,
     /// Keeps the MIDI hot-plug thread alive for the lifetime of the
     /// window; dropped when the window closes.
     _midi_thread: MidiInputThread,
@@ -632,6 +690,8 @@ where
         #[cfg(target_os = "macos")]
         if let Some(h) = appkit(window)
             && let Some(os_size) =
+                // SAFETY: `h.ns_window` is the live `NSWindow` baseview owns for this window, and
+                // `on_frame` runs on the main (event-loop) thread.
                 unsafe { crate::windowed_macos::content_logical_size(h.ns_window) }
             && os_size.0 > 0
             && os_size.1 > 0
@@ -741,6 +801,7 @@ where
             clippy::float_cmp
         )]
         if self.editor.can_resize()
+            && scale.is_finite()
             && scale > 0.0
             && scale != self.size_hints_scale
             && let Some((d, h)) = xlib(window)
@@ -775,7 +836,7 @@ where
             self.size_hints_scale = scale;
         }
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let (lw, lh) = if scale > 0.0 {
+        let (lw, lh) = if scale.is_finite() && scale > 0.0 {
             (
                 (f64::from(phys.width) / scale).round() as u32,
                 (f64::from(phys.height) / scale).round() as u32,
@@ -875,28 +936,63 @@ where
             unsafe extern "C" {
                 fn _exit(status: i32) -> !;
             }
+            // SAFETY: `_exit` takes an int and never returns. Skipping atexit handlers and
+            // destructors is the intent here (see above).
             unsafe { _exit(0) };
         }
 
         match event {
-            Event::Keyboard(kb) => self.handle_keyboard(&kb),
+            Event::Keyboard(kb) => self.keys.key(&kb),
             _ => EventStatus::Ignored,
         }
     }
 }
 
-impl<P: PluginExport + 'static> StandaloneHandler<P>
-where
-    P::Params: 'static,
-{
-    fn handle_keyboard(&mut self, kb: &keyboard_types::KeyboardEvent) -> EventStatus {
+/// What the native Wayland window's thread tells the main thread.
+#[cfg(target_os = "linux")]
+enum WaylandWake {
+    /// A key the editor didn't use; answer whether a shortcut took it.
+    Key(
+        keyboard_types::KeyboardEvent,
+        std::sync::mpsc::SyncSender<bool>,
+    ),
+    Closed,
+}
+
+/// The standalone's keyboard: shortcuts (save, transport, mic, output,
+/// QWERTY toggle) and, when on, the QWERTY note keys. The outer window
+/// feeds it on X11, macOS and Windows; on native Wayland the editor's own
+/// window offers it the keys it didn't use.
+struct Shortcuts {
+    pending: Arc<ArrayQueue<MidiEvent>>,
+    transport: Transport,
+    /// Toggle handle for mic input (sends to the worker thread
+    /// owning the cpal input stream).
+    input_ctrl: InputController,
+    /// Toggle / device-switch handle for the output. Cmd+O / Ctrl+O
+    /// dispatches mute through this; the menu owns device switching.
+    output_ctrl: OutputController,
+    /// True only for effect plugins; gates the `I` keyboard
+    /// shortcut.
+    is_effect: bool,
+    /// QWERTY-keyboard-to-MIDI, off by default. Shared with the
+    /// Settings menu item and flipped by Cmd/Ctrl+K; the note handler
+    /// only plays keys when this is set.
+    qwerty_enabled: Arc<AtomicBool>,
+    octave_offset: i8,
+    /// Preset library handle - Save / Save As keyboard shortcuts.
+    presets: crate::presets::PresetController,
+}
+
+impl Shortcuts {
+    fn key(&mut self, kb: &keyboard_types::KeyboardEvent) -> EventStatus {
         // Swallow OS key auto-repeat: none of the actions below want to
         // fire per repeat tick. A held SPACE would machine-gun the
         // transport, a held note key would retrigger NoteOn without an
         // intervening NoteOff, and Z/X would race to the octave clamp.
         // (X11 always reports `repeat: false`, so this only fires on
-        // macOS / Windows, where a held key repeats KeyDown without a
-        // KeyUp - the worst case.)
+        // macOS, Windows and Wayland, where a held key repeats KeyDown
+        // without a KeyUp - the worst case.)
         if kb.state == KeyState::Down && kb.repeat {
             return EventStatus::Captured;
         }
@@ -940,7 +1036,9 @@ where
         if kb.code == Code::KeyI && self.is_effect && is_mod_pressed(kb.modifiers) {
             if kb.state == KeyState::Down {
                 let want = !self.input_ctrl.is_enabled();
-                self.input_ctrl.set_enabled(want);
+                if let Err(e) = self.input_ctrl.set_enabled(want) {
+                    eprintln!("audio: {e}");
+                }
                 vlog!("mic: {} (request)", if want { "ON" } else { "OFF" });
             }
             return EventStatus::Captured;
@@ -1054,85 +1152,119 @@ fn is_mod_pressed(mods: Modifiers) -> bool {
     }
 }
 
-/// Build a minimal `PluginContext` that routes parameter reads /
-/// writes / meter reads through the live plugin instance. Transport
-/// closure reads from the shared `Transport` the audio thread writes.
+/// A key listener for keys the editor's own window didn't use.
+type UnhandledKey = Box<dyn Fn(&keyboard_types::KeyboardEvent) -> bool + Send + Sync>;
+
+/// The standalone app as the editor's host: parameter reads and writes go
+/// straight to the shared param store, meters and custom state through the
+/// live plugin, resizes to the window loop. It has no DAW to notify, so the
+/// optional host notifications keep their no-op defaults.
+struct StandaloneHost<P: PluginExport> {
+    plugin: Arc<Mutex<P>>,
+    params: Arc<P::Params>,
+    transport: Transport,
+    pending_state: Arc<ArrayQueue<Vec<u8>>>,
+    pending_resize: Arc<AtomicU64>,
+    unhandled_key: Option<UnhandledKey>,
+}
+
+impl<P: PluginExport> EditorBridge for StandaloneHost<P> {
+    fn begin_edit(&self, _id: u32) {}
+
+    fn set_param(&self, id: u32, normalized: f64) {
+        self.params.set_normalized(id, normalized);
+    }
+
+    fn end_edit(&self, _id: u32) {}
+
+    fn request_resize(&self, w: u32, h: u32) -> bool {
+        if w == 0 || h == 0 {
+            return false;
+        }
+        self.pending_resize
+            .store(pack_size((w, h)), Ordering::Release);
+        true
+    }
+
+    fn get_param(&self, id: u32) -> f64 {
+        self.params.get_normalized(id).unwrap_or(0.0)
+    }
+
+    fn get_param_plain(&self, id: u32) -> f64 {
+        self.params.get_plain(id).unwrap_or(0.0)
+    }
+
+    fn format_param(&self, id: u32) -> String {
+        let value = self.params.get_plain(id).unwrap_or(0.0);
+        self.params.format_value(id, value).unwrap_or_default()
+    }
+
+    fn get_meter(&self, id: u32) -> f32 {
+        self.plugin.try_lock().map_or(0.0, |p| p.get_meter(id))
+    }
+
+    fn get_state(&self) -> Vec<u8> {
+        // Blocking is bounded by the audio callback's lock hold (a block's
+        // worth); a `try_lock` fallback would hand the editor stale state on
+        // a lost race. Poisoned (audio thread panicked) degrades to empty.
+        self.plugin
+            .lock()
+            .map(|p| read_custom_state_offthread(&*p))
+            .unwrap_or_default()
+    }
+
+    fn set_state(&self, data: Vec<u8>) {
+        // The audio thread drains `pending_state` and applies `load_state`
+        // at the next block top under the lock it already takes, so this
+        // never blocks the UI thread. Newest wins if several arrive before
+        // a block drains one; the audio thread logs any `load_state` error.
+        let _ = self.pending_state.force_push(data);
+    }
+
+    fn transport(&self) -> Option<moose_core::events::TransportInfo> {
+        Some(self.transport.snapshot())
+    }
+}
+
+impl<P: PluginExport> HostContext for StandaloneHost<P> {
+    fn delivery(&self) -> EditorNotificationDelivery {
+        EditorNotificationDelivery::QueuedAll
+    }
+
+    fn unhandled_key(&self, key: &keyboard_types::KeyboardEvent) -> bool {
+        self.unhandled_key.as_ref().is_some_and(|f| f(key))
+    }
+}
+
+/// The editor's context: a [`StandaloneHost`] over the live plugin.
+/// `unhandled_key` takes keys an editor with its own window (native
+/// Wayland) didn't use.
 fn synthesize_editor_context<P: PluginExport>(
     plugin: &Arc<Mutex<P>>,
     transport: &Transport,
     pending_state: Arc<ArrayQueue<Vec<u8>>>,
     pending_resize: Arc<AtomicU64>,
+    unhandled_key: Option<UnhandledKey>,
 ) -> PluginContext
 where
     P::Params: 'static,
 {
-    // Poison-tolerant: if the audio thread panicked, the editor
-    // context still needs the params Arc to function. Recovering
-    // the inner guard is safe because params_arc only clones an
-    // Arc<P::Params> - it doesn't read mutable state.
-    let params: Arc<P::Params> = plugin
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .params_arc();
-    let transport_read = transport.clone();
-
-    let params_read = Arc::clone(&params);
-    let params_write = Arc::clone(&params);
-    let params_plain = Arc::clone(&params);
-    let params_format = Arc::clone(&params);
-    let params_for_ctx = Arc::clone(&params);
-    let task_spawner: Option<AnyTaskSpawner> = plugin
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .task_spawner();
-    let plugin_meter = Arc::clone(plugin);
-    let plugin_save = Arc::clone(plugin);
-
-    PluginContext::from_closures(
-        ClosureBridge {
-            begin_edit: Box::new(|_id| {}),
-            set_param: Box::new(move |id, norm| {
-                params_write.set_normalized(id, norm);
-            }),
-            end_edit: Box::new(|_id| {}),
-            request_resize: Box::new(move |w, h| {
-                if w == 0 || h == 0 {
-                    return false;
-                }
-                pending_resize.store(pack_size((w, h)), Ordering::Release);
-                true
-            }),
-            get_param: Box::new(move |id| params_read.get_normalized(id).unwrap_or(0.0)),
-            get_param_plain: Box::new(move |id| params_plain.get_plain(id).unwrap_or(0.0)),
-            format_param: Box::new(move |id| {
-                let value = params_format.get_plain(id).unwrap_or(0.0);
-                params_format.format_value(id, value).unwrap_or_default()
-            }),
-            get_meter: Box::new(move |id| plugin_meter.try_lock().map_or(0.0, |p| p.get_meter(id))),
-            get_state: Box::new(move || {
-                // Blocking is bounded by the audio callback's lock
-                // hold (a block's worth); a try_lock's empty fallback
-                // silently kept stale editor state on a lost race.
-                // Poisoned (audio thread panicked) degrades to empty.
-                plugin_save
-                    .lock()
-                    .map(|p| read_custom_state_offthread(&*p))
-                    .unwrap_or_default()
-            }),
-            set_state: Box::new(move |bytes| {
-                // Hand the blob to the audio thread instead of locking the
-                // plugin here. It drains `pending_state` and applies
-                // `load_state` at the next block top under the lock it
-                // already takes - so this never blocks the UI thread and a
-                // slow load never stalls the callback's `try_lock`. Newest
-                // wins if several arrive before a block drains one; the audio
-                // thread logs any `load_state` error.
-                let _ = pending_state.force_push(bytes);
-            }),
-            transport: Box::new(move || Some(transport_read.snapshot())),
-        },
-        params_for_ctx,
-    )
-    .with_tasks(task_spawner)
-    .with_notification_delivery(moose_core::editor::EditorNotificationDelivery::QueuedAll)
+    // Poison-tolerant: if the audio thread panicked, the editor context
+    // still needs the params and task lanes, and taking them reads no
+    // mutable plugin state.
+    let (params, tasks): (Arc<P::Params>, Option<AnyTaskSpawner>) = {
+        let guard = plugin
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (guard.params_arc(), guard.task_spawner())
+    };
+    let host = StandaloneHost {
+        plugin: Arc::clone(plugin),
+        params: Arc::clone(&params),
+        transport: transport.clone(),
+        pending_state,
+        pending_resize,
+        unhandled_key,
+    };
+    PluginContext::from_host(Arc::new(host), params as Arc<dyn Params>).with_tasks(tasks)
 }

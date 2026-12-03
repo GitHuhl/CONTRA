@@ -3,15 +3,17 @@
 
 use std::sync::Arc;
 
-use mui::prelude::*;
+use morf::prelude::*;
 
 use super::browser::Carried;
-use super::{Action, App, FaceLook, Part, PartTab, db, part};
+use super::{Action, App, Part, PartTab, Presentation, db, part};
 use crate::kit::{self, Icon, icon_button, knob, latch, nudge, rule, tab};
-use crate::theme::{CONTROL, SIDEBAR, SMALL, SPACE, TEXT, TIGHT, lift, part_color, secondary};
+use crate::theme::{CONTROL, HAIR, MARK, SMALL, SPACE, TEXT, TIGHT, lift, part_color, secondary};
 
-pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
-    // A preset dropped on free rack space, or on its foot, adds a part.
+/// A preset dropped on free rack space, or on its foot, adds a part. The
+/// rack holds the part headers, so it asks after them: a drop on a header
+/// is theirs.
+fn dropped_on_rack(ui: &mut Ui, out: &mut Vec<Action>) {
     for at in ["rack", "rack-drop"] {
         if let Some(Carried { library, preset }) = ui.dropped_on::<Carried>(at) {
             out.push(Action::Load {
@@ -21,7 +23,11 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             });
         }
     }
+}
+
+pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     if app.parts.is_empty() && app.loading != Some(super::Loading::New) {
+        dropped_on_rack(ui, out);
         return col![
             spacer(),
             title("Pick an instrument"),
@@ -35,12 +41,10 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         .id("rack");
     }
     // What the rack has of the editor's width for a library's view.
-    let browser = if app.view.browser_hidden {
-        0.
-    } else {
-        SIDEBAR + 1.
-    };
-    let room = (app.width - browser - 2. * SPACE).max(0.);
+    let room = ui
+        .scene()
+        .and_then(|s| s.surface("rack"))
+        .map_or(0., |s| (s.frame.size.width - 2. * SPACE).max(0.));
     // Fit one open face inside the rack viewport with its two header rows,
     // its rule and the foot below it, so the rack itself never scrolls.
     let height = ui.scene().and_then(|s| s.surface("rack")).map_or(0., |s| {
@@ -59,23 +63,34 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             });
         }
         let over = ui.get(id.as_str()).drop_target && ui.dragging::<Carried>().is_some();
-        let head = band(header(ui, app, n, out), art.clone(), 0);
+        let open = app.parts.get(n).is_some_and(|p| p.open);
+        // One header, one or two rows: a single colour edge and artwork
+        // behind both, the tabs under the name, no seam between them.
+        let head = header(ui, app, n, out).h(ROW).shrink(1).min_w(0);
+        let head = if open {
+            col![head, tabs(ui, app, n, out).h(ROW).shrink(1).min_w(0)]
+        } else {
+            head
+        };
+        let edge = block(MARK, Len::Pct(100.))
+            .fill(Fill::from(part_color(n)))
+            .shrink(0);
+        let rows = if open { 2 } else { 1 };
         strips.push(
-            head.when(over, |e| e.stroke(Role::Ink).stroke_width(1))
+            band(row![edge, head.grow(1).min_w(0)].gap(TIGHT), art, rows)
+                .when(over, |e| e.stroke(Role::Ink).stroke_width(HAIR))
                 .id(id),
         );
-        if app.parts.get(n).is_some_and(|p| p.open) {
-            strips.push(band(tabs(ui, app, n, out), art, 1));
-            if let Some(p) = app.parts.get_mut(n) {
-                strips.push(part::view(ui, p, n, (room, height), &mut app.view, out));
-            }
+        if open && let Some(p) = app.parts.get_mut(n) {
+            strips.push(part::view(ui, p, n, (room, height), &mut app.view, out));
         }
         strips.push(rule());
     }
+    dropped_on_rack(ui, out);
     if app.loading == Some(super::Loading::New) {
-        let stripe = block(3, Len::Pct(100.)).fill(lift(3)).shrink(0);
+        let stripe = block(MARK, Len::Pct(100.)).fill(lift(3)).shrink(0);
         let row = row![stripe, chip(app.load_progress)].gap(SPACE);
-        strips.push(band(row, None, 0));
+        strips.push(band(row, None, 1));
         strips.push(rule());
     }
     strips.push(foot(ui, app));
@@ -84,13 +99,16 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
 
 /// What the load is doing, in words, over a bar that fills with it.
 fn chip(progress: contra_protocol::LoadSnapshot) -> El {
-    let done = block(Len::Pct(f64::from(progress.percent)), 6).fill(Role::Ink.alpha(0.85));
-    let bar = row![done].w(Len::Pct(100.)).h(6).fill(Role::Ink.alpha(0.1));
+    let done = block(Len::Pct(f64::from(progress.percent)), MARK * 2.).fill(Role::Ink.alpha(0.85));
+    let bar = row![done]
+        .w(Len::Pct(100.))
+        .h(MARK * 2.)
+        .fill(Role::Ink.alpha(0.1));
     let said = progress.to_string();
     let text = caption(said.clone()).text_size(SMALL).lines(1);
     // Wide enough for its stage beside a part's name; the rest on hover.
     col![text, bar]
-        .gap(4)
+        .gap(TIGHT)
         .grow(1)
         .min_w(TEXT * 11.)
         .named("Loading")
@@ -119,11 +137,10 @@ fn art(app: &mut App, n: usize) -> Option<Arc<Image>> {
     super::browser::cover(app.banners.as_mut()?, lib, art)
 }
 
-/// Header row `row` (0 or 1) of a part on its library's artwork, as v2
-/// drew it: both rows show one two-row image, offset, so the header reads
-/// as one surface; the names sit on a wash that fades out quickly.
-fn band(content: El, art: Option<Arc<Image>>, row: u8) -> El {
-    let y = -f64::from(row) * ROW;
+/// A part's header, `rows` rows tall, on its library's artwork, as v2 drew
+/// it: one image behind both rows, so the header reads as one surface; the
+/// names sit on a wash that fades out quickly.
+fn band(content: El, art: Option<Arc<Image>>, rows: u8) -> El {
     let mut layers = Vec::new();
     if let Some(img) = art {
         // v2's light wash over the dimmed banner, fading out quickly.
@@ -138,14 +155,14 @@ fn band(content: El, art: Option<Arc<Image>>, row: u8) -> El {
         layers.push(
             block(BANNER, ROW * 2.)
                 .fill(Fill::Image(img, Fit::Cover))
-                .at(0., y),
+                .at(0., 0.),
         );
-        layers.push(block(BANNER * 0.75, ROW * 2.).fill(wash).at(0., y));
+        layers.push(block(BANNER * 0.75, ROW * 2.).fill(wash).at(0., 0.));
     }
     layers.push(content.w(Len::Pct(100.)).h(Len::Pct(100.)));
     stack(layers)
         .w(Len::Pct(100.))
-        .h(ROW)
+        .h(ROW * f64::from(rows))
         .fill(Role::Surface)
         .clip()
         .shrink(0)
@@ -161,25 +178,13 @@ pub(super) fn pan_text(pan: f64) -> String {
     }
 }
 
-/// A part's pan: its readout over a short slider.
+/// A part's pan: its readout over the classic two-triangle panner.
 pub(super) fn pan(ui: &mut Ui, id: String, value: &mut f64) -> Response {
-    let s = kit::slider(
-        ui,
-        id,
-        "Pan",
-        value,
-        -1.0..=1.0,
-        0.,
-        (TEXT * 3., TEXT * 0.9),
-    );
-    let el = col![
-        caption(pan_text(*value))
-            .text_size(TEXT * 0.75)
-            .fill(secondary()),
-        s.el
-    ]
-    .align(Align::Center)
-    .shrink(0);
+    let text = pan_text(*value);
+    let s = kit::pan_wedges(ui, id, "Pan", &text, value, (TEXT * 3.25, TEXT * 0.85));
+    let el = col![caption(text).text_size(TEXT * 0.72).fill(secondary()), s.el]
+        .align(Align::Center)
+        .shrink(0);
     Response {
         el,
         changed: s.changed,
@@ -204,7 +209,7 @@ pub(super) fn solo_mute(
         p.mute = !p.mute;
         out.push(Action::Mute(n, p.mute));
     }
-    row![solo.el, mute.el].gap(1).shrink(0)
+    row![solo.el, mute.el].gap(HAIR).shrink(0)
 }
 
 /// The output choices: the host's pick, then the stereo pairs with the
@@ -263,11 +268,11 @@ pub(super) fn output(
 
 fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
     let id = |what: &str| format!("part-{n}-{what}");
-    let presets: Vec<String> = app
+    let (presets, recalls): (Vec<String>, Vec<usize>) = app
         .parts
         .get(n)
         .and_then(|p| app.libraries.iter().find(|l| l.name == p.library))
-        .map(|l| l.presets.clone())
+        .map(|l| (l.presets.clone(), l.recalls.clone()))
         .unwrap_or_default();
     let output = output(ui, app, n, id("output"), out);
     let loading = app.loading == Some(super::Loading::Part(n));
@@ -309,11 +314,20 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
             .min_w(0),
         false => name,
     };
-    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    // Kontakt's instrument header: the instrument and its snapshots.
+    let family = contra_ui_model::displayed_preset_family(
+        std::path::Path::new(""),
+        &presets,
+        &recalls,
+        p.preset,
+    );
+    let listed: Vec<&str> = (family.iter())
+        .filter_map(|&n| names.get(n).map(String::as_str))
+        .collect();
     let current = p.preset.filter(|&n| n < names.len());
     // v2's preset field beside the name: what plays, or what to pick; a
     // star once the player changed it, as UVI marks an edited preset.
-    let named = current.and_then(|c| names.get(c).copied());
+    let named = current.and_then(|c| names.get(c)).map(String::as_str);
     let starred;
     let shown = match (named, p.modified) {
         (Some(name), true) => {
@@ -323,15 +337,16 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
         (Some(name), false) => name,
         (None, _) => "Select preset…",
     };
+    let picked = current.and_then(|c| family.iter().position(|&n| n == c));
     let preset = kit::dropdown(
         ui,
         menu,
         &id("preset"),
         (None, shown, &format!("Preset: {shown}")),
-        &names,
-        current,
+        &listed,
+        picked,
     );
-    if let Some(preset) = preset.changed {
+    if let Some(preset) = preset.changed.and_then(|k| family.get(k).copied()) {
         out.push(Action::Switch { part: n, preset });
     }
     // The player's own presets: save, rename, delete, in the More menu.
@@ -345,8 +360,9 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
             out.push(Action::Step { part: n, by });
         }
     }
+    // Kontakt's channels across its ports: Omni, then A1..A16 to D16.
     let channels: Vec<String> = std::iter::once("Omni".to_owned())
-        .chain((1..=16).map(|c: u8| c.to_string()))
+        .chain((0..64u8).map(|c| format!("{}{}", char::from(b'A' + c / 16), c % 16 + 1)))
         .collect();
     let refs: Vec<&str> = channels.iter().map(String::as_str).collect();
     let ch = kit::dropdown(
@@ -402,8 +418,8 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
     let readout = caption(format!("{:.1}", p.volume)).reserve("-00.0");
     let solo_mute = solo_mute(ui, p, n, &id("sm"), out);
     let playing = p.level.first().is_some_and(|l| l.iter().any(|&l| l > 0.));
-    let dot = block(6, 6)
-        .radius(3.)
+    let dot = block(MARK * 2., MARK * 2.)
+        .pill()
         .fill(if playing {
             Fill::from(part_color(n))
         } else {
@@ -424,11 +440,7 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
     if close.changed {
         out.push(Action::Remove(n));
     }
-    let edge = block(3, CONTROL + 2. * TIGHT)
-        .fill(Fill::from(part_color(n)))
-        .shrink(0);
     let mut items = vec![
-        edge,
         fold.el,
         name,
         preset.el.w(TEXT * 16.).min_w(CONTROL * 4.).shrink(1),
@@ -484,7 +496,8 @@ fn tabs(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
     let Some(p) = app.parts.get_mut(n) else {
         return spacer();
     };
-    let mut items = vec![block(3, CONTROL).fill(Fill::from(part_color(n))).shrink(0)];
+    // Under the name: past the fold chevron.
+    let mut items = vec![block(CONTROL, 0).shrink(0)];
     for (which, label, there) in [
         (PartTab::Interface, "Interface", p.face.is_some()),
         (
@@ -496,6 +509,7 @@ fn tabs(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
         (PartTab::Sound, "Sound", true),
         (PartTab::Info, "Info", true),
         (PartTab::Scripts, "Scripts", true),
+        (PartTab::Editor, "Editor", true),
     ] {
         if there {
             let t = tab(ui, format!("part-{n}-tab-{label}"), label, p.tab == which);
@@ -507,9 +521,9 @@ fn tabs(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
     }
     if p.face.is_some() && p.tab == PartTab::Interface {
         let now = p.look.unwrap_or(app.view.face_look);
-        let at = FaceLook::ALL.iter().position(|l| *l == now);
+        let at = Presentation::ALL.iter().position(|l| *l == now);
         let label = at
-            .and_then(|a| FaceLook::LABELS.get(a))
+            .and_then(|a| Presentation::LABELS.get(a))
             .copied()
             .unwrap_or("");
         let pick = kit::dropdown(
@@ -517,10 +531,10 @@ fn tabs(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
             menu,
             &format!("part-{n}-look"),
             (None, label, "How this interface is drawn"),
-            &FaceLook::LABELS,
+            &Presentation::LABELS,
             at,
         );
-        if let Some(&l) = pick.changed.and_then(|a| FaceLook::ALL.get(a)) {
+        if let Some(&l) = pick.changed.and_then(|a| Presentation::ALL.get(a)) {
             p.look = Some(l);
         }
         items.push(pick.el);
@@ -556,9 +570,29 @@ fn tabs(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
                 .iter()
                 .map(|l| caption(l.clone()).w(TEXT * 22.))
                 .collect();
-            items.push(kit::popup(&id, col(lines).gap(TIGHT).pad(TIGHT)));
+            items.push(kit::popup(
+                &id,
+                col(lines)
+                    .gap(TIGHT)
+                    .pad(TIGHT)
+                    .scroll()
+                    .max_size((TEXT * 24., TEXT * 20.))
+                    .id(format!("{id}-list")),
+            ));
         }
     }
+    let nl = latch(
+        ui,
+        format!("part-{n}-note-length"),
+        "Note Length",
+        "Play only for the note length (0 release)",
+        p.note_length,
+    );
+    if nl.changed {
+        p.note_length = !p.note_length;
+        out.push(Action::NoteLength(n, p.note_length));
+    }
+    items.push(nl.el);
     const VELOCITY: [u8; 3] = [0, 64, 127];
     let at = VELOCITY.iter().position(|&v| v == p.velocity);
     let labels = ["Auto", "64", "127"];
@@ -615,7 +649,7 @@ fn foot(ui: &mut Ui, app: &mut App) -> El {
     .pad(SPACE)
     .h(FOOT)
     .w(Len::Pct(100.))
-    .when(over, |e| e.stroke(Role::Ink).stroke_width(1))
+    .when(over, |e| e.stroke(Role::Ink).stroke_width(HAIR))
     .focusable()
     .a11y(A11y::Button)
     .named("Add to rack")

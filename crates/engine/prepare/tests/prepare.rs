@@ -47,6 +47,7 @@ fn sample(name: &str, level_milli: u64) -> ir::Sample {
         frames: 48_000,
         rate: RATE,
         keystream: None,
+        raw: None,
     }
 }
 
@@ -59,6 +60,7 @@ fn zone(sample: usize) -> ir::Zone {
         velocities: 1..=127,
         velocity_fade: (0, 0),
         key_fade: (0, 0),
+        crossfades: Vec::new(),
         root: 60,
         tune: 0.0,
         volume_db: 0.0,
@@ -69,6 +71,7 @@ fn zone(sample: usize) -> ir::Zone {
         loops: Default::default(),
         reverse: false,
         slot: 0,
+        envelopes: Vec::new(),
     }
 }
 
@@ -171,6 +174,7 @@ fn a_zone_moved_into_a_wavetable_group_gets_its_table() {
         gain: 1.0,
         inharmonic: ir::Inharmonic::OFF,
         modosc: ir::ModOsc::OFF,
+        quality: ir::Quality::High,
         warps: [ir::Warp::OFF; 2],
     };
     let mut bank = zone(1);
@@ -244,6 +248,7 @@ fn a_moved_zones_table_follows_its_group() {
         gain: 1.0,
         inharmonic: ir::Inharmonic::OFF,
         modosc: ir::ModOsc::OFF,
+        quality: ir::Quality::High,
         warps: [ir::Warp::OFF; 2],
     };
     let instrument = ir::Instrument {
@@ -319,6 +324,7 @@ fn a_velocity_route_moves_each_voices_table_position() {
                 gain: 1.0,
                 inharmonic: ir::Inharmonic::OFF,
                 modosc: ir::ModOsc::OFF,
+                quality: ir::Quality::High,
                 warps: [ir::Warp::OFF; 2],
             }),
             mods: vec![ir::Mod {
@@ -326,11 +332,11 @@ fn a_velocity_route_moves_each_voices_table_position() {
                 slot: 0,
                 target: 0,
                 bypass: false,
-                kind: ir::ModKind::Wavetable {
-                    source: ir::Source::Velocity,
-                    value: ir::TableValue::Position,
-                    depth: 1.0,
-                },
+                route: ir::ModRoute::new(
+                    ir::Source::Velocity,
+                    ir::ParamAddr::Wavetable(ir::TableValue::Position),
+                    1.0,
+                ),
             }],
             zones: vec![z],
             ..ir::Group::DEFAULT
@@ -376,6 +382,7 @@ fn a_stretched_table_moves_its_partials() {
                 phase_random: 0.0,
                 gain: 1.0,
                 modosc: ir::ModOsc::OFF,
+                quality: ir::Quality::High,
                 inharmonic: ir::Inharmonic {
                     on: true,
                     amount: 1.0,
@@ -397,4 +404,135 @@ fn a_stretched_table_moves_its_partials() {
     let (first, octave, third) = (level(&out, 440.0), level(&out, 880.0), level(&out, 1320.0));
     assert!((third / first - 0.5).abs() < 0.01, "{third} / {first}");
     assert!(octave < 0.01 * first, "{octave}");
+}
+
+/// A group's saved quality reaches its voices' read; nothing is swapped for the default.
+#[test]
+fn a_wavetables_quality_reaches_the_read() {
+    use contra_voice::Quality as V;
+    let read = |quality| {
+        contra_prepare::read(ir::Wavetable {
+            position: 0.0,
+            phase: 0.0,
+            phase_random: 0.0,
+            gain: 1.0,
+            inharmonic: ir::Inharmonic::OFF,
+            modosc: ir::ModOsc::OFF,
+            quality,
+            warps: [ir::Warp::OFF; 2],
+        })
+        .quality
+    };
+    assert_eq!(read(ir::Quality::Lofi), V::Lofi);
+    assert_eq!(read(ir::Quality::Medium), V::Medium);
+    assert_eq!(read(ir::Quality::High), V::High);
+    assert_eq!(read(ir::Quality::Best), V::Best);
+}
+
+#[test]
+fn oscillator_facts_and_cycle_positions_survive_purge_and_wake() {
+    let mut inst = ir::Instrument {
+        groups: vec![ir::Group {
+            generator: Some(ir::Generator::Oscillator {
+                wave: ir::Wave::Saw,
+                tune_semitones: 0.0,
+                phase: 0.0,
+            }),
+            zones: vec![
+                zone(0),
+                ir::Zone {
+                    id: 9,
+                    slot: 7,
+                    ..zone(0)
+                },
+            ],
+            start: vec![(ir::Join::And, ir::StartRule::Cycle { random: false })],
+            ..ir::Group::DEFAULT
+        }],
+        ..ir::Instrument::DEFAULT
+    };
+    let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+    for purged in [false, true] {
+        inst.groups[0].purged = purged;
+        let (plan, diagnostics) = prepare(&inst, RATE, &mut store, &open);
+        assert!(diagnostics.is_empty());
+        assert_eq!(plan.zone_table.len(), 2);
+        assert_eq!(plan.zone_table.ids[1], 9);
+        assert!(plan.zone_sample(9).is_none());
+        let plan = if purged {
+            assert!(plan.zones.is_empty());
+            let (plan, diagnostics, loaded) =
+                contra_prepare::wake(&plan, 0, &mut store, &open).unwrap();
+            assert!(diagnostics.is_empty());
+            assert_eq!(loaded, 0);
+            assert!(plan.dormant.is_empty());
+            plan
+        } else {
+            plan
+        };
+        assert_eq!(plan.zones.len(), 2);
+        for (pos, z) in plan.zones.iter().enumerate() {
+            assert!(
+                matches!(&z.start[..], [(_, contra_engine::Atom::RoundRobin(rr))] if usize::from(rr.position)==pos && rr.length==2)
+            );
+        }
+    }
+}
+
+/// `StartRule::Recent`: a group answers a note that comes less than the
+/// window after another group's last start, never the note that started
+/// that group, and not a later one.
+#[test]
+fn a_recent_rule_answers_only_fast_repeats() {
+    const WINDOW_MS: u32 = 100;
+    let (a, b) = (0.1f32, 0.2f32);
+    let level = |l: f32| (l * 1000.0).round() as u64;
+    let instrument = ir::Instrument {
+        samples: vec![sample("a", level(a)), sample("b", level(b))],
+        groups: vec![
+            ir::Group {
+                zones: vec![zone(0)],
+                ..ir::Group::DEFAULT
+            },
+            ir::Group {
+                start: vec![(
+                    ir::Join::And,
+                    ir::StartRule::Recent {
+                        group: 0,
+                        ms: WINDOW_MS,
+                    },
+                )],
+                zones: vec![zone(1)],
+                ..ir::Group::DEFAULT
+            },
+        ],
+        ..ir::Instrument::DEFAULT
+    };
+    let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let (plan, _) = prepare(&instrument, RATE, &mut store, &open);
+    let mut e = Engine::new(Arc::new(plan), store.client(), RATE);
+    e.set_render_mode(contra_engine::RenderMode::Offline);
+    let mut out = vec![[0.0; 2]; 64];
+    let window = u64::from(WINDOW_MS) * u64::from(RATE) / 1000;
+    let mut now = 0u64;
+    let mut last = 0.0f32;
+    // (frames since the previous note, the level the new note adds).
+    for (gap, adds) in [(0, a), (window / 2, a + b), (window * 2, a)] {
+        let mut ahead = gap;
+        while ahead > 0 {
+            let n = ahead.min(out.len() as u64);
+            e.process(&mut out[..n as usize], &[]);
+            (now, ahead) = (now + n, ahead - n);
+        }
+        let mut note = on(60);
+        note.at = SampleTime(now);
+        e.process(&mut out, &[note]);
+        now += out.len() as u64;
+        let level = out[out.len() - 1][0];
+        assert!(
+            (level - last - adds).abs() < 1e-3,
+            "after {gap} frames: {last} → {level}, expected +{adds}"
+        );
+        last = level;
+    }
 }

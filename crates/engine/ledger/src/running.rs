@@ -1,130 +1,261 @@
-//! The script callback being run, kept across its waits.
+//! The script callback being run, preserved across its waits by typed
+//! [`CallbackContext`].
 
 use crate::NoteRef;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    Init,
-    Note,
-    Release,
-    Controller,
-    PolyAt,
-    Listener,
-    Pgs,
-    UiControl,
-    UiControls,
-    UiUpdate,
-    AsyncComplete,
-    /// After a wait: what the callback was no longer matters.
-    Resumed,
+macro_rules! define_callbacks {
+    (@pat $Variant:ident) => { Self::$Variant };
+    (@pat $Variant:ident { $($rest:tt)* }) => { Self::$Variant { .. } };
+    (
+        $( $Variant:ident $( { $( $field:ident : $ty:ty ),* $(,)? } )? => $cb_type:expr ),* $(,)?
+    ) => {
+        /// The script callback kind.
+        ///
+        /// Every variant maps to the callback-type number scripts read via
+        /// [`Kind::callback_type`]. Wait resumption preserves the original [`Kind`] and
+        /// typed [`CallbackContext`] on the coroutine frame rather than degrading to a
+        /// synthetic resumed kind.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Kind {
+            $( $Variant, )*
+        }
+
+        impl Kind {
+            /// The measured callback-type number scripts read (probes/callback_constants.lua).
+            #[must_use]
+            pub const fn callback_type(self) -> u8 {
+                match self {
+                    $( Self::$Variant => $cb_type, )*
+                }
+            }
+        }
+
+        /// Typed callback identity and payload preserved across `wait(...)` on the
+        /// coroutine frame.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum CallbackContext {
+            $( $Variant $( { $( $field : $ty ),* } )?, )*
+        }
+
+        impl CallbackContext {
+            /// The callback's [`Kind`].
+            #[must_use]
+            pub const fn kind(self) -> Kind {
+                match self {
+                    $( define_callbacks!(@pat $Variant $( { $( $field : $ty ),* } )?) => Kind::$Variant, )*
+                }
+            }
+
+            /// The callback-type number for this context.
+            #[must_use]
+            pub const fn callback_type(self) -> u8 {
+                self.kind().callback_type()
+            }
+        }
+    };
 }
 
-/// The callback being run and what it decided about its event.
+define_callbacks! {
+    Init => 5,
+    PersistenceChanged => 14,
+    Note { event: NoteRef } => 1,
+    Release { event: NoteRef } => 2,
+    Controller { cc: u8 } => 3,
+    Rpn { address: u16, value: u16 } => 10,
+    Nrpn { address: u16, value: u16 } => 11,
+    PolyAt { key: u8 } => 4,
+    NoteController { cc: u8, note: u8, value: i32 } => contra_vm::midi::CB_NOTE_CONTROLLER,
+    MidiIn { bytes: [u8; 4], id: i32 } => contra_vm::midi::CB_MIDI_IN,
+    Listener { signal: u8 } => 12,
+    Pgs => 8,
+    UiControl { id: i32 } => 6,
+    UiControls { id: i32 } => 15,
+    UiUpdate { id: i32 } => 7,
+    AsyncComplete => 13,
+}
+
+/// Coroutine-frame metadata stored per active VM coroutine slot so `wait(...)`
+/// resumes with the exact [`CallbackContext`] and callback ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CallbackFrame {
+    pub generation: u16,
+    pub context: CallbackContext,
+    pub callback_id: u32,
+}
+
+/// The callback currently executing on the engine and its immediate event
+/// decisions.
 #[derive(Clone, Copy, Debug)]
 pub struct Running {
-    pub kind: Kind,
-    pub event: Option<NoteRef>,
-    pub controller: u8,
+    pub context: Option<CallbackContext>,
     pub ignore_release: bool,
     pub ignore_controller: bool,
-    /// The callback's type number scripts read, kept across waits.
-    pub callback_type: u8,
-    /// Unique per callback run, kept across waits.
+    /// The callback set the controller it runs for itself (or its key's
+    /// polyphonic aftertouch): with `ignore_controller`, that value stands
+    /// in for the one that arrived.
+    pub set_own: bool,
+    /// Unique per callback run (20-bit), kept across waits.
     pub callback_id: u32,
     /// The script slot running it.
     pub slot: u8,
-    /// The signal a listener callback answers.
-    pub signal: u8,
-    /// The control id of a UI callback; 0 otherwise.
-    pub ui: i32,
 }
 
-/// Marks a UI id in the low bits of a coroutine context; event ids never set it.
-const UI_BIT: u32 = 1 << 31;
-
-/// The callback type a poly aftertouch callback reports. ponytail:
-/// unmeasured, the gap in the measured numbering (controller 3, control 6).
-const POLY_AT: u8 = 4;
+/// Marks a non-note payload in the low bits of the VM `u64` context so
+/// polyphonic-variable lookup (`take_poly`) never collides with note event IDs.
+const NON_EVENT_BIT: u32 = 1 << 31;
 
 impl Running {
     pub const IDLE: Self = Self {
-        kind: Kind::Resumed,
-        event: None,
-        controller: 0,
+        context: None,
         ignore_release: false,
         ignore_controller: false,
-        callback_type: 0,
+        set_own: false,
         callback_id: 0,
         slot: 0,
-        signal: 0,
-        ui: 0,
     };
 
-    pub fn new(kind: Kind, event: Option<NoteRef>) -> Self {
-        // The script's callback type numbers (measured, probes/callback_constants.lua).
-        let callback_type = match kind {
-            Kind::Init | Kind::Resumed => 5,
-            Kind::Note => 1,
-            Kind::Release => 2,
-            Kind::Controller => 3,
-            Kind::PolyAt => POLY_AT,
-            Kind::Listener => 12,
-            Kind::Pgs => 8,
-            Kind::UiControl => 6,
-            Kind::UiControls => 15,
-            // ponytail: unmeasured, the gap between ui_control (6) and pgs (8).
-            Kind::UiUpdate => 7,
-            Kind::AsyncComplete => 13,
-        };
+    #[must_use]
+    pub const fn new(context: CallbackContext) -> Self {
         Self {
-            kind,
-            event,
-            callback_type,
+            context: Some(context),
             ..Self::IDLE
         }
     }
 
-    /// The coroutine context, so a resumed callback still knows its event
-    /// or UI id (low 32 bits, a UI id with the top bit set), callback type
-    /// (8), callback id (20) and listener signal (4). A poly aftertouch
-    /// callback keeps its key in the low bits instead.
-    pub fn context(&self) -> u64 {
-        let low = match self.event {
+    /// Reconstructs the running state when resuming a suspended coroutine frame.
+    #[must_use]
+    pub const fn from_frame(slot: u8, frame: CallbackFrame) -> Self {
+        Self {
+            context: Some(frame.context),
+            callback_id: frame.callback_id,
+            slot,
+            ..Self::IDLE
+        }
+    }
+
+    /// Extracts the 20-bit callback ID encoded in a VM `u64` context.
+    #[must_use]
+    pub const fn callback_id_of(vm_context: u64) -> u32 {
+        ((vm_context >> 40) as u32) & 0xF_FFFF
+    }
+
+    #[must_use]
+    pub const fn kind(&self) -> Option<Kind> {
+        match self.context {
+            Some(c) => Some(c.kind()),
+            None => None,
+        }
+    }
+
+    #[must_use]
+    pub fn is(&self, kind: Kind) -> bool {
+        self.kind() == Some(kind)
+    }
+
+    #[must_use]
+    pub const fn callback_type(&self) -> u8 {
+        match self.context {
+            Some(c) => c.callback_type(),
+            None => 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn event(&self) -> Option<NoteRef> {
+        match self.context {
+            Some(CallbackContext::Note { event } | CallbackContext::Release { event }) => {
+                Some(event)
+            }
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn controller(&self) -> u8 {
+        match self.context {
+            Some(
+                CallbackContext::Controller { cc } | CallbackContext::NoteController { cc, .. },
+            ) => cc,
+            Some(CallbackContext::PolyAt { key }) => key,
+            _ => 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn ui(&self) -> i32 {
+        match self.context {
+            Some(
+                CallbackContext::UiControl { id }
+                | CallbackContext::UiControls { id }
+                | CallbackContext::UiUpdate { id },
+            ) => id,
+            _ => 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn signal(&self) -> u8 {
+        match self.context {
+            Some(CallbackContext::Listener { signal }) => signal,
+            _ => 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn midi(&self) -> [u8; 4] {
+        match self.context {
+            Some(CallbackContext::MidiIn { bytes, .. }) => bytes,
+            _ => [0; 4],
+        }
+    }
+
+    pub fn midi_mut(&mut self) -> Option<&mut [u8; 4]> {
+        match &mut self.context {
+            Some(CallbackContext::MidiIn { bytes, .. }) => Some(bytes),
+            _ => None,
+        }
+    }
+
+    /// The active MIDI-queue event id while `on midi_in` runs.
+    #[must_use]
+    pub const fn midi_id(&self) -> Option<i32> {
+        match self.context {
+            Some(CallbackContext::MidiIn { id, .. }) => Some(id),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn note_controller(&self) -> Option<(u8, u8, i32)> {
+        match self.context {
+            Some(CallbackContext::NoteController { cc, note, value }) => Some((cc, note, value)),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn rpn(&self) -> Option<(u16, u16)> {
+        match self.context {
+            Some(
+                CallbackContext::Rpn { address, value } | CallbackContext::Nrpn { address, value },
+            ) => Some((address, value)),
+            _ => None,
+        }
+    }
+
+    /// Compact `u64` tag passed to `contra_vm` so polyphonic variable lookup
+    /// (`take_poly`), `has_callback`, and `stop_wait` keep their zero-alloc
+    /// `u64` ABI while full typed payload lives in [`CallbackFrame`].
+    #[must_use]
+    pub fn vm_context(&self) -> u64 {
+        let low = match self.event() {
             Some(n) => n.event_id() as u32,
-            None if self.callback_type == POLY_AT => u32::from(self.controller),
-            None => self.ui as u32 | UI_BIT,
+            None => (self.ui() as u32) | NON_EVENT_BIT,
         };
         u64::from(low)
-            | u64::from(self.callback_type) << 32
+            | u64::from(self.callback_type()) << 32
             | u64::from(self.callback_id & 0xF_FFFF) << 40
-            | u64::from(self.signal & 0xF) << 60
-    }
-
-    pub fn resumed(context: u64) -> Self {
-        let low = context as u32;
-        let callback_type = (context >> 32) as u8;
-        if callback_type == POLY_AT {
-            return Self {
-                kind: Kind::PolyAt,
-                controller: low as u8,
-                callback_type,
-                callback_id: (context >> 40) as u32 & 0xF_FFFF,
-                ..Self::IDLE
-            };
-        }
-        Self {
-            ui: if low & UI_BIT != 0 {
-                (low & !UI_BIT) as i32
-            } else {
-                0
-            },
-            kind: Kind::Resumed,
-            event: NoteRef::from_event_id(context as u32 as i32),
-            callback_type: (context >> 32) as u8,
-            callback_id: (context >> 40) as u32 & 0xF_FFFF,
-            signal: (context >> 60) as u8,
-            ..Self::IDLE
-        }
+            | u64::from(self.signal() & 0xF) << 60
     }
 }
 
@@ -133,27 +264,61 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_resumed_poly_aftertouch_callback_keeps_its_key() {
-        let running = Running {
-            controller: 61,
-            ..Running::new(Kind::PolyAt, None)
-        };
-        let resumed = Running::resumed(running.context());
-        assert_eq!((resumed.kind, resumed.controller), (Kind::PolyAt, 61));
+    fn persistence_changed_reports_cb_type_14() {
+        let r = Running::new(CallbackContext::PersistenceChanged);
+        assert_eq!(r.kind(), Some(Kind::PersistenceChanged));
+        assert_eq!(r.callback_type(), 14);
     }
 
     #[test]
-    fn a_resumed_callback_keeps_its_event_or_control() {
-        let event = NoteRef::from_event_id(0x0003_0002);
-        let mut note = Running::new(Kind::Listener, event);
-        (note.callback_id, note.signal) = (0xA_BCDE, 9);
-        let mut ui = Running::new(Kind::UiControl, None);
-        (ui.ui, ui.callback_id) = (77, 1);
-        for run in [note, ui] {
-            let back = Running::resumed(run.context());
-            let fields = |r: Running| (r.event, r.ui, r.callback_type, r.callback_id, r.signal);
-            assert_eq!(fields(back), fields(run));
-            assert_eq!(back.kind, Kind::Resumed);
+    fn every_callback_context_round_trips_through_callback_frame() {
+        let note = NoteRef::from_event_id(0x0003_0002).unwrap();
+        let cases = [
+            CallbackContext::Init,
+            CallbackContext::PersistenceChanged,
+            CallbackContext::Note { event: note },
+            CallbackContext::Release { event: note },
+            CallbackContext::Controller { cc: 74 },
+            CallbackContext::Rpn {
+                address: 1,
+                value: 8202,
+            },
+            CallbackContext::Nrpn {
+                address: 133,
+                value: 391,
+            },
+            CallbackContext::PolyAt { key: 61 },
+            CallbackContext::NoteController {
+                cc: 12,
+                note: 64,
+                value: -500_000,
+            },
+            CallbackContext::MidiIn {
+                bytes: [0x90, 17, 60, 100],
+                id: 7,
+            },
+            CallbackContext::Listener { signal: 3 },
+            CallbackContext::Pgs,
+            CallbackContext::UiControl { id: 77 },
+            CallbackContext::UiControls { id: 78 },
+            CallbackContext::UiUpdate { id: 79 },
+            CallbackContext::AsyncComplete,
+        ];
+        for (i, ctx) in cases.into_iter().enumerate() {
+            let mut run = Running::new(ctx);
+            run.callback_id = (i as u32) + 1;
+            run.slot = 2;
+            let frame = CallbackFrame {
+                generation: 9,
+                context: ctx,
+                callback_id: run.callback_id,
+            };
+            let resumed = Running::from_frame(run.slot, frame);
+            assert_eq!(resumed.context, Some(ctx));
+            assert_eq!(resumed.kind(), Some(ctx.kind()));
+            assert_eq!(resumed.callback_type(), ctx.callback_type());
+            assert_eq!(resumed.callback_id, run.callback_id);
+            assert_eq!(Running::callback_id_of(run.vm_context()), run.callback_id);
         }
     }
 }

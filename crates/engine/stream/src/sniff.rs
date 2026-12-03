@@ -1,4 +1,5 @@
-//! What a sample file holds, read from its header: WAV, AIFF/AIFC or NCW.
+//! What a sample file holds, read from its header: WAV, AIFF/AIFC, FLAC or
+//! NCW.
 //! Formats only say where the bytes are; the codec is the file's own.
 
 use std::io;

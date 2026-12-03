@@ -4,15 +4,20 @@
 
 pub use contra_law::{CombNetwork, HadamardNetwork, Law, NETWORK_LINES, ReverbNetwork};
 
+use crate::Shared;
+
 /// A reverb's structure as the translator's law gives it.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Network {
     /// Prime-length lines through a feedback matrix.
-    Lines(&'static ReverbNetwork),
+    Lines(Shared<ReverbNetwork>),
     /// Damped combs into allpasses.
-    Combs(&'static CombNetwork),
+    Combs(Shared<CombNetwork>),
     /// Geometric lines through a Hadamard transform.
     Hadamard(HadamardNetwork),
+    /// Sixteen-line Walsh-Hadamard plate network with input allpass diffusion
+    /// and early-reflection taps.
+    Plate,
 }
 
 pub use contra_params::{ReverbControls, ReverbPar};
@@ -29,6 +34,7 @@ impl crate::Reverb {
             ReverbPar::HighCut => self.high_cut_hz,
             ReverbPar::LowShelf => self.low_shelf_db,
             ReverbPar::Stereo => self.stereo,
+            ReverbPar::Modulation => self.modulation_ms,
         }
     }
 
@@ -43,6 +49,7 @@ impl crate::Reverb {
             ReverbPar::HighCut => self.high_cut_hz = value,
             ReverbPar::LowShelf => self.low_shelf_db = value,
             ReverbPar::Stereo => self.stereo = value,
+            ReverbPar::Modulation => self.modulation_ms = value,
         }
     }
 }

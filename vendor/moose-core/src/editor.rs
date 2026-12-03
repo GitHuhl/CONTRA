@@ -1,10 +1,13 @@
+use std::collections::HashMap;
 use std::ops::Deref;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use moose_params::Params;
 use moose_params::sample::Float;
 
 use crate::events::TransportInfo;
+use crate::main_thread::{HostNotice, MenuTarget, ParamIndication, ParamIndicationState};
 use crate::tasks::{AnyTaskSpawner, TaskSpawner};
 
 /// A lock-free editor factory bound to a plugin's param store.
@@ -18,82 +21,44 @@ use crate::tasks::{AnyTaskSpawner, TaskSpawner};
 /// can stash it in their instance struct and call it from the GUI thread.
 pub type EditorBuilder<P> = Box<dyn Fn(Arc<P>) -> Option<Box<dyn Editor>> + Send + Sync>;
 
-/// A raw pointer wrapper that is `Send + Sync`.
-///
-/// Used to capture `*const Params` / host-handle pointers in
-/// `PluginContext` closures without the `ptr as usize` hack. The
-/// `Send`/`Sync` impls are unconditional in `T` - they have to be,
-/// because the wrapped types are typically `#[repr(C)]` host structs
-/// that are themselves `!Send + !Sync` by default. Construction is
-/// therefore `unsafe`: each call site must justify why cross-thread
-/// access to the pointed-to data is sound.
-///
-/// Justifications used in-tree:
-/// - **`P: Params`** - fields are atomic; concurrent reads from the
-///   GUI thread while the audio thread writes are safe by design.
-/// - **Format-host handles** (`clap_host`, `AEffect`, etc.) - used
-///   only from a single thread (UI), and the wrapping is purely for
-///   capturing in `Send + Sync` closures stored in `PluginContext`.
-///
-/// The pointed-to data must outlive the `SendPtr`. In the plugin
-/// context, the plugin instance (which owns the params) always
-/// outlives the editor.
-pub struct SendPtr<T>(*const T);
-
-impl<T> SendPtr<T> {
-    /// Wrap a raw pointer.
-    ///
-    /// # Safety
-    /// The caller must ensure that:
-    /// 1. The pointed-to data outlives every clone of this `SendPtr`.
-    /// 2. Cross-thread access to `*ptr` is sound - either because `T`
-    ///    is `Sync`, because access is synchronized externally
-    ///    (atomic fields, Mutex, single-thread-only access pattern),
-    ///    or because the wrapper is only ever read on a thread where
-    ///    `T: Sync` would hold.
-    pub unsafe fn new(ptr: *const T) -> Self {
-        Self(ptr)
-    }
-
-    /// Dereference the pointer.
-    ///
-    /// # Safety
-    /// The pointed-to data must still be alive.
-    #[must_use]
-    pub unsafe fn get(&self) -> &T {
-        unsafe { &*self.0 }
-    }
-
-    /// Get the raw pointer.
-    #[must_use]
-    pub fn as_ptr(&self) -> *const T {
-        self.0
-    }
-}
-
-impl<T> Clone for SendPtr<T> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<T> Copy for SendPtr<T> {}
-
-// SAFETY: justified at each `unsafe SendPtr::new(...)` call site.
-unsafe impl<T> Send for SendPtr<T> {}
-unsafe impl<T> Sync for SendPtr<T> {}
-
 /// Raw platform window handle for GUI parenting.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub enum RawWindowHandle {
     AppKit(*mut std::ffi::c_void), // macOS NSView*
     UiKit(*mut std::ffi::c_void),  // iOS / iPadOS UIView*
     Win32(*mut std::ffi::c_void),  // HWND
     X11(u64),                      // X11 Window ID
+    /// A host's Wayland surface (VST3 `WaylandSurfaceID`): the editor maps a
+    /// subsurface of `surface` on the host's connection. Both pointers stay
+    /// valid on the host UI thread from `open` until `close` returns. Only
+    /// editors whose [`Editor::supports_wayland_embedding`] is true get one.
+    WaylandSurface {
+        /// The host's `wl_display*`.
+        display: *mut std::ffi::c_void,
+        /// The parent `wl_surface*`, a proxy on `display`.
+        surface: *mut std::ffi::c_void,
+    },
+    /// A slot in a host's nested Wayland compositor (CLAP
+    /// `wayland-surface-embedding-v1`, a draft): the editor connects on
+    /// `socket` and embeds its own surface with `token`. Only editors whose
+    /// [`Editor::supports_wayland_embedding`] is true get one.
+    WaylandNested {
+        /// A socket connected to the host's compositor. `open` takes
+        /// ownership: the editor closes it, whether or not it opens.
+        socket: i32,
+        /// The embedding token, NUL-terminated, valid during `open`.
+        token: *const std::ffi::c_char,
+    },
 }
 
 /// Plugin GUI editor.
 pub trait Editor: Send {
+    /// Whether this editor provides a UI, independent of its size or open state.
+    fn has_ui(&self) -> bool {
+        true
+    }
+
     /// Initial window size in logical points.
     ///
     /// On a 2x Retina display, `(400, 300)` produces an 800x600 pixel window.
@@ -102,6 +67,15 @@ pub trait Editor: Send {
 
     /// Create the GUI as a child of the host-provided parent window.
     fn open(&mut self, parent: RawWindowHandle, context: PluginContext);
+
+    /// Whether the last [`open`](Editor::open) (or floating open) produced a
+    /// window that is still open. Wrappers read it right after `open` and
+    /// report a failure to the host (CLAP `set_parent` `false`, VST3
+    /// `attached` `kResultFalse`, AU view `nil`). Defaults to `true` for
+    /// editors that cannot tell.
+    fn is_open(&self) -> bool {
+        true
+    }
 
     /// Whether this editor supports a floating X11 window.
     fn supports_floating_x11(&self) -> bool {
@@ -138,6 +112,59 @@ pub trait Editor: Send {
 
     /// Update the native floating title, when supported.
     fn set_floating_title(&mut self, _title: &str) {}
+
+    /// Whether `open` accepts [`RawWindowHandle::WaylandSurface`] and
+    /// [`RawWindowHandle::WaylandNested`]. Such an
+    /// editor runs no thread of its own: the host drives it through
+    /// [`Self::event_fd`], [`Self::on_fd`] and [`Self::on_timer`].
+    fn supports_wayland_embedding(&self) -> bool {
+        false
+    }
+
+    /// While an embedded Wayland editor is open: the fd the host watches on its
+    /// UI thread (VST3 `IRunLoop::registerEventHandler`, CLAP
+    /// `posix-fd-support`). Readable means call
+    /// [`Self::on_fd`]. The fd stays the same until `close`.
+    #[cfg(unix)]
+    fn event_fd(&self) -> Option<std::os::fd::RawFd> {
+        None
+    }
+
+    /// [`Self::event_fd`] became readable. Host UI thread.
+    fn on_fd(&mut self) {}
+
+    /// Whether [`Self::event_fd`] has buffered outgoing Wayland requests
+    /// awaiting writability (`EAGAIN` flush -> `CLAP_POSIX_FD_WRITE`).
+    /// Host UI thread.
+    fn wants_write(&self) -> bool {
+        false
+    }
+
+    /// Synchronize or desynchronize an embedded Wayland subsurface around a
+    /// host-driven resize (VST3 3.8 `onSize`: `set_sync` before committing the
+    /// resized buffer, `set_desync` after). Host UI thread.
+    fn set_wayland_sync(&mut self, _sync: bool) {}
+
+    /// Bind a floating Wayland window as transient to a host-exported
+    /// `xdg-foreign-v2` handle (`clap.gui-xdg-foreign-v2/1`). Return `true`
+    /// when accepted. Host UI thread.
+    fn set_wayland_transient(&mut self, _handle: &str) -> bool {
+        false
+    }
+
+    /// Apply a Wayland `xdg-activation-v1` focus token from the host
+    /// (`clap.gui-xdg-activation-v1/1`). Return `true` when accepted. Host UI
+    /// thread.
+    fn set_wayland_activation_token(&mut self, _token: &str) -> bool {
+        false
+    }
+
+    /// The host's ~16 ms UI timer (VST3 `IRunLoop::registerTimer`, CLAP
+    /// `timer-support`), while an
+    /// embedded Wayland editor is open. The host may read the shared display
+    /// and queue the editor's events without the fd waking, and frame
+    /// deadlines need a clock; this catches both. Host UI thread.
+    fn on_timer(&mut self) {}
 
     /// Destroy the GUI.
     fn close(&mut self);
@@ -260,6 +287,14 @@ pub trait Editor: Send {
     /// custom state stored outside the parameter system.
     fn state_changed(&mut self) {}
 
+    /// Parameter ID under logical editor coordinates `(x, y)` (top-left
+    /// origin), for host "learn by mouse position" (VST3 `IParameterFinder`).
+    /// Returns `None` when no parameter control is at `(x, y)` or the editor
+    /// does not expose hit-testing.
+    fn param_at(&self, _x: i32, _y: i32) -> Option<u32> {
+        None
+    }
+
     /// Render a headless screenshot of the editor at its natural size.
     ///
     /// `params` is a type-erased default-state instance the caller
@@ -305,6 +340,10 @@ struct TaskBoundEditor {
 }
 
 impl Editor for TaskBoundEditor {
+    fn has_ui(&self) -> bool {
+        self.editor.has_ui()
+    }
+
     fn size(&self) -> (u32, u32) {
         self.editor.size()
     }
@@ -312,6 +351,10 @@ impl Editor for TaskBoundEditor {
     fn open(&mut self, parent: RawWindowHandle, context: PluginContext) {
         self.editor
             .open(parent, context.with_tasks(self.tasks.clone()));
+    }
+
+    fn is_open(&self) -> bool {
+        self.editor.is_open()
     }
 
     fn supports_floating_x11(&self) -> bool {
@@ -340,6 +383,31 @@ impl Editor for TaskBoundEditor {
     }
     fn set_floating_title(&mut self, title: &str) {
         self.editor.set_floating_title(title);
+    }
+    fn supports_wayland_embedding(&self) -> bool {
+        self.editor.supports_wayland_embedding()
+    }
+    #[cfg(unix)]
+    fn event_fd(&self) -> Option<std::os::fd::RawFd> {
+        self.editor.event_fd()
+    }
+    fn on_fd(&mut self) {
+        self.editor.on_fd();
+    }
+    fn wants_write(&self) -> bool {
+        self.editor.wants_write()
+    }
+    fn set_wayland_sync(&mut self, sync: bool) {
+        self.editor.set_wayland_sync(sync);
+    }
+    fn set_wayland_transient(&mut self, handle: &str) -> bool {
+        self.editor.set_wayland_transient(handle)
+    }
+    fn set_wayland_activation_token(&mut self, token: &str) -> bool {
+        self.editor.set_wayland_activation_token(token)
+    }
+    fn on_timer(&mut self) {
+        self.editor.on_timer();
     }
 
     fn close(&mut self) {
@@ -398,6 +466,10 @@ impl Editor for TaskBoundEditor {
         self.editor.state_changed();
     }
 
+    fn param_at(&self, x: i32, y: i32) -> Option<u32> {
+        self.editor.param_at(x, y)
+    }
+
     fn screenshot(&mut self, params: Arc<dyn Params>) -> Option<(Vec<u8>, u32, u32)> {
         self.editor.screenshot(params)
     }
@@ -409,17 +481,13 @@ impl Editor for TaskBoundEditor {
 ///
 /// ```ignore
 /// fn editor(params: Arc<MyParams>) -> Box<dyn Editor> {
-///     EguiEditor::new(params, (W, H), ui)
-///         .with_visuals(theme)
-///         .into_editor()
+///     MorfEditor::new(params, ui, (W, H), build).into_editor()
 /// }
 /// ```
 ///
 /// Implemented for every [`Editor`] via a blanket impl and re-exported
 /// from every `moose::prelude*`, so it's in scope without an extra
-/// import - egui / iced / slint / hand-rolled editors all use it.
-/// Layout-only plugins use `moose_gui::IntoLayoutEditor` instead (its
-/// `into_editor` takes `&Arc<Params>` and picks the built-in renderer).
+/// import.
 pub trait IntoEditor {
     /// Box this editor into a `Box<dyn Editor>`.
     fn into_editor(self) -> Box<dyn Editor>;
@@ -429,6 +497,31 @@ impl<E: Editor + 'static> IntoEditor for E {
     fn into_editor(self) -> Box<dyn Editor> {
         Box::new(self)
     }
+}
+
+/// No-op editor for headless plugins that provide no custom GUI.
+///
+/// Reports a `(0, 0)` size and `is_open() == false`, so hosts fall back to
+/// their generic parameter view and standalone runs headless.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoEditor;
+
+impl Editor for NoEditor {
+    fn has_ui(&self) -> bool {
+        false
+    }
+
+    fn size(&self) -> (u32, u32) {
+        (0, 0)
+    }
+
+    fn open(&mut self, _parent: RawWindowHandle, _context: PluginContext) {}
+
+    fn is_open(&self) -> bool {
+        false
+    }
+
+    fn close(&mut self) {}
 }
 
 /// Bridge between the editor and the host / plugin. Format wrappers
@@ -577,26 +670,462 @@ pub enum EditorNotificationDelivery {
     QueuedAll,
 }
 
-/// Context passed to [`Editor::open`]. Carries:
+/// Live host modulation state for one parameter (plain units).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ParamModulation {
+    /// Monophonic modulation offset (`CLAP_EVENT_PARAM_MOD` with `note_id == -1`).
+    pub mono: f64,
+    /// Polyphonic modulation envelope `(min, max)` observed across active notes
+    /// when the host has sent per-note `CLAP_EVENT_PARAM_MOD` (`note_id >= 0`).
+    pub poly_range: Option<(f64, f64)>,
+}
+
+struct PolyModSlot {
+    id: u32,
+    /// Packed `(min: f32, max: f32)` in a single atomic word:
+    /// high 32 bits = `min.to_bits()`, low 32 bits = `max.to_bits()`.
+    /// [`Self::EMPTY`] (`u64::MAX`, a quiet-NaN pair) denotes an inactive slot
+    /// so `(0.0, 0.0)` stays distinct from inactive, and a reader sees both
+    /// bounds from one load (no torn reads, no reader retry).
+    packed: AtomicU64,
+}
+
+impl PolyModSlot {
+    const EMPTY: u64 = u64::MAX;
+
+    fn new(id: u32) -> Self {
+        Self {
+            id,
+            packed: AtomicU64::new(Self::EMPTY),
+        }
+    }
+
+    #[inline]
+    fn pack(min: f32, max: f32) -> u64 {
+        ((u64::from(min.to_bits())) << 32) | u64::from(max.to_bits())
+    }
+
+    #[inline]
+    fn unpack(bits: u64) -> Option<(f32, f32)> {
+        if bits == Self::EMPTY {
+            return None;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let min = f32::from_bits((bits >> 32) as u32);
+        #[allow(clippy::cast_possible_truncation)]
+        let max = f32::from_bits(bits as u32);
+        if !min.is_finite() || !max.is_finite() {
+            return None;
+        }
+        Some((min.min(max), min.max(max)))
+    }
+
+    #[inline]
+    fn record(&self, amount: f64) -> bool {
+        if !amount.is_finite() {
+            return false;
+        }
+        // A finite offset beyond the f32 range saturates to `±f32::MAX`
+        // so it still reports active modulation.
+        #[allow(clippy::cast_possible_truncation)]
+        let value = (amount as f32).clamp(f32::MIN, f32::MAX);
+        let mut cur = self.packed.load(Ordering::Acquire);
+        loop {
+            let (min, max) = match Self::unpack(cur) {
+                Some((lo, hi)) => (lo.min(value), hi.max(value)),
+                None => (value, value),
+            };
+            let next = Self::pack(min, max);
+            match self
+                .packed
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    #[inline]
+    fn clear(&self) {
+        self.packed.store(Self::EMPTY, Ordering::Release);
+    }
+
+    #[inline]
+    fn read(&self) -> Option<(f64, f64)> {
+        Self::unpack(self.packed.load(Ordering::Acquire))
+            .map(|(min, max)| (f64::from(min), f64::from(max)))
+    }
+}
+
+/// Per-instance reactive UI feedback shared between a format wrapper and its
+/// open editor:
 ///
-/// - An `Arc<dyn EditorBridge>` - the host-plugin protocol surface
-///   (begin/set/end edit, `request_resize`, `get_state`, transport, …).
-/// - An `Arc<P>` typed parameter store - plugin authors `Deref` to
-///   `&P` and read fields directly: `state.gain.read()`.
+/// - Main-thread host [`ParamIndicationState`] table (`clap.param-indication/4`)
+///   with a monotonic revision counter.
+/// - Pre-allocated, lock-free single-`AtomicU64` per-parameter polyphonic
+///   modulation range slots (updated on the audio thread with zero
+///   allocations or locks; recording is a lock-free `compare_exchange_weak`
+///   retry loop, which can retry spuriously, and reading is a single load).
+/// - A coalesced editor wakeup callback invoked on the host main thread when
+///   indications, automation, or modulation change.
+pub struct EditorFeedback {
+    indications: RwLock<HashMap<u32, ParamIndicationState>>,
+    indication_rev: AtomicU64,
+    poly_slots: Box<[PolyModSlot]>,
+    any_poly_active: AtomicBool,
+    has_waker: AtomicBool,
+    waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl std::fmt::Debug for EditorFeedback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EditorFeedback")
+            .field(
+                "indication_rev",
+                &self.indication_rev.load(Ordering::Relaxed),
+            )
+            .field("poly_slot_count", &self.poly_slots.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl EditorFeedback {
+    /// Allocate feedback storage for the given parameter IDs. Pre-allocates the
+    /// sorted poly-modulation slot array once off the audio thread so audio
+    /// updates never allocate or lock.
+    #[must_use]
+    pub fn new(param_ids: impl IntoIterator<Item = u32>) -> Self {
+        let mut ids: Vec<u32> = param_ids.into_iter().collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let poly_slots = ids
+            .into_iter()
+            .map(PolyModSlot::new)
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            indications: RwLock::new(HashMap::new()),
+            indication_rev: AtomicU64::new(0),
+            poly_slots,
+            any_poly_active: AtomicBool::new(false),
+            has_waker: AtomicBool::new(false),
+            waker: Mutex::new(None),
+        }
+    }
+
+    /// Main thread: apply a host [`ParamIndication`] update and wake the open
+    /// editor when the indication changed.
+    pub fn set_indication(&self, id: u32, indication: &ParamIndication) -> bool {
+        let changed = {
+            let mut map = self
+                .indications
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.entry(id).or_default().apply(indication)
+        };
+        if changed {
+            self.indication_rev.fetch_add(1, Ordering::Release);
+            self.wake_editor();
+        }
+        changed
+    }
+
+    /// Read the current combined [`ParamIndicationState`] for `id`.
+    #[must_use]
+    pub fn indication(&self, id: u32) -> ParamIndicationState {
+        self.indications
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Monotonic revision bumped on every indication change.
+    #[must_use]
+    pub fn indication_revision(&self) -> u64 {
+        self.indication_rev.load(Ordering::Acquire)
+    }
+
+    /// Audio thread (RT-safe: zero allocations, zero locks): reset active
+    /// polyphonic modulation slots before recording a new block's events so
+    /// each slot reflects active live modulation instead of latching session
+    /// extremes forever.
+    #[inline]
+    pub fn begin_poly_mod_block(&self) {
+        let _ = self.clear_poly_mod();
+    }
+
+    /// Audio thread (RT-safe: zero allocations, zero locks): record a
+    /// polyphonic `CLAP_EVENT_PARAM_MOD` offset for `id`. NaN and infinite
+    /// offsets are ignored; finite offsets beyond the `f32` range saturate to
+    /// `±f32::MAX`. Uses a lock-free CAS retry loop (see [`EditorFeedback`]).
+    #[inline]
+    pub fn record_poly_mod(&self, id: u32, amount: f64) {
+        if let Ok(idx) = self.poly_slots.binary_search_by_key(&id, |s| s.id)
+            && self.poly_slots[idx].record(amount)
+        {
+            self.any_poly_active.store(true, Ordering::Release);
+        }
+    }
+
+    /// Audio/main thread (RT-safe: zero allocations, zero locks): clear all
+    /// polyphonic modulation summaries (e.g. on reset/deactivate/stop/silence).
+    /// Returns `true` when any slot was active and cleared.
+    #[inline]
+    pub fn clear_poly_mod(&self) -> bool {
+        if !self.any_poly_active.load(Ordering::Acquire) {
+            return false;
+        }
+        if !self.any_poly_active.swap(false, Ordering::AcqRel) {
+            return false;
+        }
+        for slot in &self.poly_slots {
+            slot.clear();
+        }
+        true
+    }
+
+    /// Read the current polyphonic modulation range `(min, max)` for `id`.
+    #[must_use]
+    pub fn poly_range(&self, id: u32) -> Option<(f64, f64)> {
+        // Fast path: no voice modulates anything (the common case), so skip
+        // the binary search and the slot read entirely.
+        if !self.any_poly_active.load(Ordering::Acquire) {
+            return None;
+        }
+        self.poly_slots
+            .binary_search_by_key(&id, |s| s.id)
+            .ok()
+            .and_then(|idx| self.poly_slots[idx].read())
+    }
+
+    /// Build the combined [`ParamModulation`] snapshot for `id` using `mono`
+    /// from the parameter store plus the tracked polyphonic range.
+    #[must_use]
+    pub fn modulation(&self, id: u32, mono: f64) -> ParamModulation {
+        ParamModulation {
+            mono,
+            poly_range: self.poly_range(id),
+        }
+    }
+
+    /// Audio-thread safe (single atomic load) check for whether an open editor
+    /// has registered a wakeup callback. Format wrappers check this before
+    /// signalling `HostSignal::EDITOR_WAKE` so headless/closed-editor
+    /// automation never wakes the host main thread unnecessarily.
+    #[inline]
+    #[must_use]
+    pub fn has_waker(&self) -> bool {
+        self.has_waker.load(Ordering::Acquire)
+    }
+
+    /// Install or clear the editor's 0 Hz render-loop wakeup callback.
+    pub fn set_waker(&self, waker: Option<Arc<dyn Fn() + Send + Sync>>) {
+        let mut slot = self
+            .waker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.has_waker.store(waker.is_some(), Ordering::Release);
+        *slot = waker;
+    }
+
+    /// Main thread: invoke the registered editor waker (if an editor is open).
+    /// Releases the internal lock before calling the callback.
+    pub fn wake_editor(&self) {
+        let waker = self
+            .waker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(wake) = waker {
+            wake();
+        }
+    }
+}
+
+/// Everything an editor asks of its host, implemented once per format
+/// wrapper and handed to the editor inside its [`PluginContext`].
 ///
-/// The default `P = dyn Params` keeps the trait-object boundary
-/// (`Editor::open(ctx: PluginContext)`) one-typed; editor crates
-/// that want typed access (moose-egui, moose-slint, moose-iced) carry
-/// their own `<P>` and reconstitute `PluginContext<P>` internally
-/// via [`PluginContext::with_params`] using the `Arc<P>` they stored
-/// at editor construction.
+/// The [`EditorBridge`] supertrait carries the parameter gestures, reads,
+/// custom state and resize request. The methods here are the host
+/// notifications a format may or may not have; each defaults to "this
+/// format has no such call". Every method may be called from any thread the
+/// editor runs on: a wrapper whose host API is main-thread-only queues the
+/// call on its [`HostQueue`](crate::host_queue::HostQueue) and makes it in
+/// its main-thread callback.
+pub trait HostContext: EditorBridge {
+    /// Which of the bridge's notifications are already safe off the host's
+    /// UI thread. Metadata only.
+    fn delivery(&self) -> EditorNotificationDelivery {
+        EditorNotificationDelivery::HostThread
+    }
+
+    /// The project changed outside the parameters (CLAP
+    /// `state.mark_dirty`, VST3 `IComponentHandler2::setDirty`).
+    fn mark_dirty(&self) {}
+
+    /// Open or close a group of edits the host treats as one undo step
+    /// (VST3 `IComponentHandler2::startGroupEdit` / `finishGroupEdit`,
+    /// CLAP `clap.undo/4`).
+    fn group_edits(&self, _edge: EditGroup) {}
+
+    /// Open a named group of edits (the host's undo-history label, e.g.
+    /// "Load preset"). Formats without labels ignore the name; the default
+    /// forwards to [`Self::group_edits`].
+    fn begin_group_named(&self, _label: &str) {
+        self.group_edits(EditGroup::Begin);
+    }
+
+    /// Close a group opened by [`Self::begin_group_named`], naming the
+    /// action. The default forwards to [`Self::group_edits`].
+    fn end_group_named(&self, _label: &str) {
+        self.group_edits(EditGroup::End);
+    }
+
+    /// Inform the host which parameter control is currently hovered by the
+    /// pointer (`None` when no control is hovered; CLAP `clap.param-hovered/1`).
+    fn param_hovered(&self, _id: Option<u32>) {}
+
+    /// Ask the host to perform an undo step (CLAP `clap.undo/4`).
+    fn request_undo(&self) {}
+
+    /// Ask the host to perform a redo step (CLAP `clap.undo/4`).
+    fn request_redo(&self) {}
+
+    /// Ask the host to deactivate and reactivate the plugin, for a change
+    /// the processor can only pick up in `activate` (CLAP
+    /// `host.request_restart`, VST3 `restartComponent`).
+    fn request_restart(&self) {}
+
+    /// Show the host's context menu for `target` at `(x, y)`, logical
+    /// points from the editor's top-left corner (CLAP `context-menu.popup`,
+    /// VST3 `IComponentHandler3::createContextMenu`). The plugin's own items
+    /// come from [`MainThreadHooks::menu_items`](crate::main_thread::MainThreadHooks::menu_items).
+    /// `true` when the request was made or queued; `false` when the format
+    /// or host has no host menu, and the editor should show its own.
+    fn context_menu(&self, _target: MenuTarget, _x: i32, _y: i32) -> bool {
+        false
+    }
+
+    /// The plugin's note names, voice info or ports changed.
+    fn notify(&self, _notice: HostNotice) {}
+
+    /// The editor's window moved to another OS scale. See
+    /// [`PluginContext::window_rescaled`].
+    fn window_rescaled(&self, _scale: f64) {}
+
+    /// A key the editor's own top-level window didn't use; `true` when the
+    /// host took it. See [`PluginContext::unhandled_key`].
+    #[cfg(feature = "keyboard")]
+    fn unhandled_key(&self, _key: &keyboard_types::KeyboardEvent) -> bool {
+        false
+    }
+
+    /// Forward an unhandled Wayland XKB key event to the host
+    /// (`clap.gui-xkb-key-forwarding/1`). Any thread.
+    fn forward_xkb_key(
+        &self,
+        _keycode: u32,
+        _keysym: u32,
+        _modifiers: u32,
+        _pressed: bool,
+    ) -> bool {
+        false
+    }
+
+    /// Current host indication state (automation state/colour and controller
+    /// mapping) for parameter `id` (`clap.param-indication/4`).
+    fn param_indication(&self, _id: u32) -> ParamIndicationState {
+        ParamIndicationState::default()
+    }
+
+    /// Monotonic revision counter bumped whenever any parameter's
+    /// [`ParamIndicationState`] changes.
+    fn param_indication_revision(&self) -> u64 {
+        0
+    }
+
+    /// Current live modulation offsets (mono + optional poly range, in plain
+    /// units) for parameter `id` (`CLAP_EVENT_PARAM_MOD`).
+    fn param_modulation(&self, _id: u32) -> ParamModulation {
+        ParamModulation::default()
+    }
+
+    /// Register or clear a main-thread wakeup callback that nudges the open
+    /// editor's 0 Hz render loop when host automation, modulation, or
+    /// indications change.
+    fn set_editor_waker(&self, _waker: Option<Arc<dyn Fn() + Send + Sync>>) {}
+}
+
+/// A [`ClosureBridge`] is a host with no optional notifications.
+impl HostContext for ClosureBridge {}
+
+/// A bare [`EditorBridge`] seen as a [`HostContext`] with no optional
+/// notifications.
+struct BridgeHost(Arc<dyn EditorBridge>);
+
+impl EditorBridge for BridgeHost {
+    fn begin_edit(&self, id: u32) {
+        self.0.begin_edit(id);
+    }
+    fn set_param(&self, id: u32, normalized: f64) {
+        self.0.set_param(id, normalized);
+    }
+    fn end_edit(&self, id: u32) {
+        self.0.end_edit(id);
+    }
+    fn request_resize(&self, w: u32, h: u32) -> bool {
+        self.0.request_resize(w, h)
+    }
+    fn get_param(&self, id: u32) -> f64 {
+        self.0.get_param(id)
+    }
+    fn get_param_plain(&self, id: u32) -> f64 {
+        self.0.get_param_plain(id)
+    }
+    fn format_param(&self, id: u32) -> String {
+        self.0.format_param(id)
+    }
+    fn format_param_into(&self, id: u32, out: &mut String) {
+        self.0.format_param_into(id, out);
+    }
+    fn get_meter(&self, id: u32) -> f32 {
+        self.0.get_meter(id)
+    }
+    fn get_state(&self) -> Vec<u8> {
+        self.0.get_state()
+    }
+    fn set_state(&self, data: Vec<u8>) {
+        self.0.set_state(data);
+    }
+    fn transport(&self) -> Option<TransportInfo> {
+        self.0.transport()
+    }
+}
+
+impl HostContext for BridgeHost {}
+
+/// Context passed to [`Editor::open`]: the wrapper's [`HostContext`], the
+/// background-task lanes and the typed parameter store.
 ///
-/// `Clone` is two refcount bumps (bridge + params). Editors that need
-/// to hand the context to UI worker threads or animation timers clone
-/// freely.
+/// Plugin authors `Deref` to `&P` and read fields directly:
+/// `state.gain.read()`. The default `P = dyn Params` keeps the
+/// trait-object boundary (`Editor::open(ctx: PluginContext)`) one-typed;
+/// editor crates that want typed access (moose-egui, moose-slint,
+/// moose-iced) carry their own `<P>` and reconstitute `PluginContext<P>`
+/// internally via [`PluginContext::with_params`] using the `Arc<P>` they
+/// stored at editor construction.
+///
+/// `Clone` is a few refcount bumps. Editors that need to hand the context
+/// to UI worker threads or animation timers clone freely.
 pub struct PluginContext<P: ?Sized = dyn Params> {
+    host: Arc<dyn HostContext>,
+    /// The bridge gestures, reads and state go through: the host itself
+    /// unless an editor-side adapter replaced it ([`Self::with_bridge`]).
     bridge: Arc<dyn EditorBridge>,
-    notification_delivery: EditorNotificationDelivery,
+    delivery: EditorNotificationDelivery,
     /// Background-task spawner bundle (one lane per declared task type),
     /// stamped by the format wrapper from `PluginExport::task_spawner`
     /// when the plugin wired `tasks:`. Lets the editor schedule work via
@@ -605,11 +1134,19 @@ pub struct PluginContext<P: ?Sized = dyn Params> {
     params: Arc<P>,
 }
 
+/// One edge of a group of parameter edits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EditGroup {
+    Begin,
+    End,
+}
+
 impl<P: ?Sized> Clone for PluginContext<P> {
     fn clone(&self) -> Self {
         Self {
+            host: Arc::clone(&self.host),
             bridge: Arc::clone(&self.bridge),
-            notification_delivery: self.notification_delivery,
+            delivery: self.delivery,
             tasks: self.tasks.clone(),
             params: Arc::clone(&self.params),
         }
@@ -617,33 +1154,179 @@ impl<P: ?Sized> Clone for PluginContext<P> {
 }
 
 impl<P: ?Sized> PluginContext<P> {
-    /// Build a typed context from any [`EditorBridge`] implementor and
-    /// the plugin's typed param store. Add background-task scheduling
-    /// with [`Self::with_tasks`].
-    pub fn new(bridge: Arc<dyn EditorBridge>, params: Arc<P>) -> Self {
+    /// Build a context from the wrapper's [`HostContext`] and the plugin's
+    /// typed param store. Add background-task scheduling with
+    /// [`Self::with_tasks`].
+    pub fn from_host(host: Arc<dyn HostContext>, params: Arc<P>) -> Self {
+        let delivery = host.delivery();
         Self {
-            bridge,
-            notification_delivery: EditorNotificationDelivery::HostThread,
+            bridge: Arc::clone(&host) as Arc<dyn EditorBridge>,
+            host,
+            delivery,
             tasks: None,
             params,
         }
     }
 
-    /// Declare which notifications the format already queues safely. This is
-    /// metadata only: it does not change when or how any bridge method runs.
+    /// Build a context from a bare [`EditorBridge`]: a host with none of
+    /// the optional notifications. Tests and editor harnesses use this;
+    /// format wrappers implement [`HostContext`] and call
+    /// [`Self::from_host`].
+    pub fn new(bridge: Arc<dyn EditorBridge>, params: Arc<P>) -> Self {
+        Self::from_host(Arc::new(BridgeHost(bridge)), params)
+    }
+
+    /// Tell the host the project changed in a way it cannot see through
+    /// parameters (custom state edited in the editor), so it offers to save.
+    /// Parameter edits need no call: the host tracks those itself. A no-op
+    /// on formats without the API (AU, standalone). Any thread.
+    pub fn mark_dirty(&self) {
+        self.host.mark_dirty();
+    }
+
+    /// The open window moved to another OS scale (Windows monitor DPI, X11
+    /// `Xft.dpi`) and kept its logical size. Call it before asking the host
+    /// for that size with [`Self::request_resize`], which then converts at
+    /// the new scale. Not for host-set scales. Any thread.
+    pub fn window_rescaled(&self, scale: f64) {
+        self.host.window_rescaled(scale);
+    }
+
+    /// Offer the host a key the editor's top-level window didn't use;
+    /// true when the host took it. Embedded editors never call it: their
+    /// host's window gets unused keys by itself. Any thread.
+    #[cfg(feature = "keyboard")]
+    #[must_use]
+    pub fn unhandled_key(&self, key: &keyboard_types::KeyboardEvent) -> bool {
+        self.host.unhandled_key(key)
+    }
+
+    /// Forward an unhandled XKB key event from an embedded/nested Wayland
+    /// editor to the host (`clap.gui-xkb-key-forwarding/1`). Returns `true`
+    /// when queued for host delivery. Any thread.
+    #[must_use]
+    pub fn forward_xkb_key(
+        &self,
+        keycode: u32,
+        keysym: u32,
+        modifiers: u32,
+        pressed: bool,
+    ) -> bool {
+        self.host
+            .forward_xkb_key(keycode, keysym, modifiers, pressed)
+    }
+
+    /// Start a group of edits the host treats as one (one undo step), such
+    /// as a preset morph that moves several parameters. Close it with
+    /// [`Self::end_group`]; the gestures inside still need
+    /// `begin_edit` / `end_edit`. A no-op on formats without the API. Any
+    /// thread.
+    pub fn begin_group(&self) {
+        self.host.group_edits(EditGroup::Begin);
+    }
+
+    /// Close the group started by [`Self::begin_group`].
+    pub fn end_group(&self) {
+        self.host.group_edits(EditGroup::End);
+    }
+
+    /// [`Self::begin_group`] with an action label for the host's undo history.
+    pub fn begin_group_named(&self, label: &str) {
+        self.host.begin_group_named(label);
+    }
+
+    /// [`Self::end_group`] with an action label for the host's undo history.
+    pub fn end_group_named(&self, label: &str) {
+        self.host.end_group_named(label);
+    }
+
+    /// Report the parameter control currently under the pointer (`None` when
+    /// none is hovered). Forwarded to CLAP `clap.param-hovered/1` when enabled.
+    /// Any thread.
+    pub fn param_hovered(&self, id: Option<u32>) {
+        self.host.param_hovered(id);
+    }
+
+    /// Ask the host to undo the last step (CLAP `clap.undo/4`). Any thread.
+    pub fn request_undo(&self) {
+        self.host.request_undo();
+    }
+
+    /// Ask the host to redo the last undone step (CLAP `clap.undo/4`). Any thread.
+    pub fn request_redo(&self) {
+        self.host.request_redo();
+    }
+
+    /// Ask the host to deactivate and reactivate the plugin, for a change
+    /// the processor only picks up in `activate` (an oversampling switch
+    /// that changes latency). A no-op where the format has no such call.
+    /// Any thread.
+    pub fn request_restart(&self) {
+        self.host.request_restart();
+    }
+
+    /// Show the host's context menu for `target` (a parameter's automation
+    /// and MIDI-learn entries, plus the plugin's own
+    /// [`MainThreadHooks::menu_items`](crate::main_thread::MainThreadHooks::menu_items))
+    /// at `(x, y)`, logical points from the editor's top-left corner.
+    /// `false` when the host has no such menu; show the editor's own then.
+    /// Any thread.
+    #[must_use]
+    pub fn context_menu(&self, target: MenuTarget, x: i32, y: i32) -> bool {
+        self.host.context_menu(target, x, y)
+    }
+
+    /// Tell the host `notice` changed (CLAP `note_name.changed`,
+    /// `voice_info.changed`). A no-op on formats without the API. Any
+    /// thread except the audio thread.
+    pub fn notify_host(&self, notice: HostNotice) {
+        self.host.notify(notice);
+    }
+
+    /// Current host indication state (automation state/colour and mapped
+    /// controller metadata) for parameter `id`.
+    #[must_use]
+    pub fn param_indication(&self, id: impl Into<u32>) -> ParamIndicationState {
+        self.host.param_indication(id.into())
+    }
+
+    /// Monotonic revision counter for host parameter indications.
+    #[must_use]
+    pub fn param_indication_revision(&self) -> u64 {
+        self.host.param_indication_revision()
+    }
+
+    /// Live modulation offsets (mono + optional poly range, plain units) for
+    /// parameter `id`.
+    #[must_use]
+    pub fn param_modulation(&self, id: impl Into<u32>) -> ParamModulation {
+        self.host.param_modulation(id.into())
+    }
+
+    /// Register (`Some`) or clear (`None`) a wakeup callback that wakes the
+    /// editor's 0 Hz render loop when host automation, modulation, or
+    /// parameter indications change.
+    pub fn set_editor_waker(&self, waker: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.host.set_editor_waker(waker);
+    }
+
+    /// Which notifications the format already queues safely.
+    #[must_use]
+    pub fn notification_delivery(&self) -> EditorNotificationDelivery {
+        self.delivery
+    }
+
+    /// Override the notification delivery reported by
+    /// [`Self::notification_delivery`] (for test harnesses built with
+    /// [`Self::new`] or [`Self::from_closures`]).
     #[must_use]
     pub fn with_notification_delivery(mut self, delivery: EditorNotificationDelivery) -> Self {
-        self.notification_delivery = delivery;
+        self.delivery = delivery;
         self
     }
 
-    #[must_use]
-    pub const fn notification_delivery(&self) -> EditorNotificationDelivery {
-        self.notification_delivery
-    }
-
     /// Install an editor-side bridge adapter without losing task lanes, the
-    /// typed parameter store, or the format's delivery capabilities.
+    /// typed parameter store, or the host's notifications.
     #[must_use]
     pub fn with_bridge(mut self, bridge: Arc<dyn EditorBridge>) -> Self {
         self.bridge = bridge;
@@ -675,6 +1358,12 @@ impl<P: ?Sized> PluginContext<P> {
         &self.bridge
     }
 
+    /// The wrapper's host handle, for editors that pass it to a worker.
+    #[must_use]
+    pub fn host(&self) -> &Arc<dyn HostContext> {
+        &self.host
+    }
+
     /// Access the typed param store as an `Arc`. Use this when you
     /// need to capture the params in a `'static` closure (e.g. an iced
     /// `Subscription` or a worker thread).
@@ -684,13 +1373,14 @@ impl<P: ?Sized> PluginContext<P> {
     }
 
     /// Replace the param-store generic parameter while reusing the
-    /// same bridge. Used by editor crates that receive the dyn-erased
-    /// `PluginContext` from [`Editor::open`] and want the typed
+    /// same host and bridge. Used by editor crates that receive the
+    /// dyn-erased `PluginContext` from [`Editor::open`] and want the typed
     /// `PluginContext<P>` for their UI closure.
     pub fn with_params<Q: ?Sized>(&self, params: Arc<Q>) -> PluginContext<Q> {
         PluginContext {
+            host: Arc::clone(&self.host),
             bridge: Arc::clone(&self.bridge),
-            notification_delivery: self.notification_delivery,
+            delivery: self.delivery,
             tasks: self.tasks.clone(),
             params,
         }
@@ -750,8 +1440,11 @@ impl<P: ?Sized> PluginContext<P> {
     pub fn get_state(&self) -> Vec<u8> {
         self.bridge.get_state()
     }
+    /// Hand custom state to the plugin (its `load_state`) and mark the
+    /// project dirty, since the host cannot see this change otherwise.
     pub fn set_state(&self, data: Vec<u8>) {
         self.bridge.set_state(data);
+        self.mark_dirty();
     }
     #[must_use]
     pub fn transport(&self) -> Option<TransportInfo> {
@@ -760,15 +1453,10 @@ impl<P: ?Sized> PluginContext<P> {
 }
 
 impl PluginContext<dyn Params> {
-    /// Build a dyn-erased context from a [`ClosureBridge`]. Convenience
-    /// for format wrappers that compose state inline via closures.
+    /// Build a dyn-erased context from a [`ClosureBridge`]: a host with no
+    /// optional notifications. Tests and editor harnesses use this.
     pub fn from_closures(bridge: ClosureBridge, params: Arc<dyn Params>) -> Self {
-        Self {
-            bridge: Arc::new(bridge),
-            notification_delivery: EditorNotificationDelivery::HostThread,
-            tasks: None,
-            params,
-        }
+        Self::from_host(Arc::new(bridge), params)
     }
 }
 
@@ -778,8 +1466,9 @@ impl<P: Params + 'static> PluginContext<P> {
     #[must_use]
     pub fn dyn_erase(self) -> PluginContext<dyn Params> {
         PluginContext {
+            host: self.host,
             bridge: self.bridge,
-            notification_delivery: self.notification_delivery,
+            delivery: self.delivery,
             tasks: self.tasks,
             params: self.params as Arc<dyn Params>,
         }
@@ -1049,6 +1738,118 @@ fn derive_width(h: u32, min_w: u32, max_w: u32, num64: u64, denom64: u64) -> (u3
     (clamped, clamped != on_ratio)
 }
 
+/// The one scale precedence between a host's physical pixels and an
+/// editor's logical size, shared by every format wrapper and matching the
+/// editor window layer: the host's content scale when the host sent one
+/// (CLAP `gui.set_scale`, VST3 `setContentScaleFactor`), else the open
+/// window's own scale ([`Editor::window_scale`]), else `1.0`. The two are
+/// never multiplied.
+///
+/// Atomics so wrapper callbacks reach it through a shared reference
+/// without re-entering the GUI cell; host UI thread only in practice.
+#[derive(Debug, Default)]
+pub struct EditorScale {
+    /// f64 bits, `0` = the host sent none.
+    host: AtomicU64,
+    /// f64 bits, `0` = no open window or unknown.
+    window: AtomicU64,
+}
+
+impl EditorScale {
+    /// The scale to convert host pixels and editor points with.
+    #[must_use]
+    pub fn effective(&self) -> f64 {
+        self.host().or_else(|| self.window()).unwrap_or(1.0)
+    }
+
+    /// The host's content scale, if it sent one.
+    #[must_use]
+    pub fn host(&self) -> Option<f64> {
+        from_bits(self.host.load(Ordering::Relaxed))
+    }
+
+    /// The open window's own scale, if known.
+    #[must_use]
+    pub fn window(&self) -> Option<f64> {
+        from_bits(self.window.load(Ordering::Relaxed))
+    }
+
+    /// Record the host's content scale. Non-finite or non-positive values
+    /// clear it.
+    pub fn set_host(&self, scale: f64) {
+        self.host.store(to_bits(scale), Ordering::Relaxed);
+    }
+
+    /// Forget the host's scale (a floating or nested window takes its
+    /// scale from the window system).
+    pub fn clear_host(&self) {
+        self.host.store(0, Ordering::Relaxed);
+    }
+
+    /// Record the window's own scale. Non-finite or non-positive values
+    /// clear it.
+    pub fn set_window(&self, scale: f64) {
+        self.window.store(to_bits(scale), Ordering::Relaxed);
+    }
+
+    /// Refresh the window scale from `editor`.
+    pub fn note_window(&self, editor: &dyn Editor) {
+        self.set_window(editor.window_scale().unwrap_or(0.0));
+    }
+}
+
+fn to_bits(scale: f64) -> u64 {
+    if scale.is_finite() && scale > 0.0 {
+        scale.to_bits()
+    } else {
+        0
+    }
+}
+
+fn from_bits(bits: u64) -> Option<f64> {
+    (bits != 0).then(|| f64::from_bits(bits))
+}
+
+#[cfg(test)]
+mod editor_scale_tests {
+    use super::EditorScale;
+
+    /// Every (host, window) combination against the rule written out:
+    /// host if sent, else window if known, else 1.
+    #[test]
+    fn host_beats_window_beats_one() {
+        let cases = [
+            (None, None, 1.0),
+            (None, Some(1.5), 1.5),
+            (Some(2.0), None, 2.0),
+            (Some(2.0), Some(1.5), 2.0),
+            (Some(1.25), Some(3.0), 1.25),
+            (Some(f64::NAN), Some(1.5), 1.5),
+            (Some(0.0), Some(-1.0), 1.0),
+        ];
+        for (host, window, want) in cases {
+            let s = EditorScale::default();
+            if let Some(h) = host {
+                s.set_host(h);
+            }
+            if let Some(w) = window {
+                s.set_window(w);
+            }
+            assert_eq!(s.effective(), want, "host {host:?} window {window:?}");
+        }
+    }
+
+    #[test]
+    fn clearing_the_host_falls_back_to_the_window() {
+        let s = EditorScale::default();
+        s.set_host(2.0);
+        s.set_window(1.5);
+        s.clear_host();
+        assert_eq!(s.host(), None);
+        assert_eq!(s.effective(), 1.5);
+    }
+}
+
 #[cfg(test)]
 mod corrector_tests {
     use super::ResizeCorrector;
@@ -1201,15 +2002,13 @@ mod fit_tests {
 }
 
 #[cfg(test)]
-mod notification_delivery_tests {
+mod host_context_tests {
     use super::*;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    #[test]
-    fn adapting_context_preserves_delivery_params_and_tasks_without_dispatching() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let set_calls = Arc::clone(&calls);
-        let bridge: Arc<dyn EditorBridge> = Arc::new(ClosureBridge {
+    fn bridge(set_calls: Arc<AtomicUsize>) -> ClosureBridge {
+        ClosureBridge {
             begin_edit: Box::new(|_| {}),
             set_param: Box::new(move |_, _| {
                 set_calls.fetch_add(1, Ordering::Relaxed);
@@ -1223,28 +2022,243 @@ mod notification_delivery_tests {
             get_state: Box::new(Vec::new),
             set_state: Box::new(|_| {}),
             transport: Box::new(|| None),
-        });
+        }
+    }
+
+    /// A host that records every optional notification.
+    struct Recorder {
+        bridge: ClosureBridge,
+        log: Mutex<Vec<String>>,
+    }
+
+    impl Recorder {
+        fn new() -> Self {
+            Self {
+                bridge: bridge(Arc::new(AtomicUsize::new(0))),
+                log: Mutex::new(Vec::new()),
+            }
+        }
+        fn push(&self, entry: String) {
+            self.log.lock().expect("log lock").push(entry);
+        }
+    }
+
+    impl EditorBridge for Recorder {
+        fn begin_edit(&self, id: u32) {
+            self.push(format!("begin {id}"));
+        }
+        fn set_param(&self, id: u32, normalized: f64) {
+            self.push(format!("set {id} {normalized}"));
+        }
+        fn end_edit(&self, id: u32) {
+            self.push(format!("end {id}"));
+        }
+        fn request_resize(&self, w: u32, h: u32) -> bool {
+            self.bridge.request_resize(w, h)
+        }
+        fn get_param(&self, id: u32) -> f64 {
+            self.bridge.get_param(id)
+        }
+        fn get_param_plain(&self, id: u32) -> f64 {
+            self.bridge.get_param_plain(id)
+        }
+        fn format_param(&self, id: u32) -> String {
+            self.bridge.format_param(id)
+        }
+        fn get_meter(&self, id: u32) -> f32 {
+            self.bridge.get_meter(id)
+        }
+        fn get_state(&self) -> Vec<u8> {
+            self.bridge.get_state()
+        }
+        fn set_state(&self, data: Vec<u8>) {
+            self.push(format!("state {data:?}"));
+        }
+        fn transport(&self) -> Option<TransportInfo> {
+            None
+        }
+    }
+
+    impl HostContext for Recorder {
+        fn delivery(&self) -> EditorNotificationDelivery {
+            EditorNotificationDelivery::QueuedEdits
+        }
+        fn mark_dirty(&self) {
+            self.push("dirty".into());
+        }
+        fn group_edits(&self, edge: EditGroup) {
+            self.push(format!("group {edge:?}"));
+        }
+        fn request_restart(&self) {
+            self.push("restart".into());
+        }
+        fn context_menu(&self, target: MenuTarget, x: i32, y: i32) -> bool {
+            self.push(format!("menu {target:?} {x} {y}"));
+            true
+        }
+        fn notify(&self, notice: HostNotice) {
+            self.push(format!("notify {notice:?}"));
+        }
+        fn window_rescaled(&self, scale: f64) {
+            self.push(format!("scale {scale}"));
+        }
+    }
+
+    #[test]
+    fn every_editor_call_reaches_the_one_host() {
+        let host = Arc::new(Recorder::new());
+        let context =
+            PluginContext::from_host(Arc::clone(&host) as Arc<dyn HostContext>, Arc::new(()))
+                .with_params(Arc::new(()));
+        context.begin_group();
+        context.automate(3_u32, 0.5);
+        context.end_group();
+        context.set_state(vec![9]);
+        context.request_restart();
+        assert!(context.context_menu(MenuTarget::Param(3), 10, 20));
+        context.notify_host(HostNotice::VOICE_INFO);
+        context.window_rescaled(2.0);
+        assert_eq!(
+            context.notification_delivery(),
+            EditorNotificationDelivery::QueuedEdits
+        );
+        let log = host.log.lock().expect("log lock").clone();
+        assert_eq!(
+            log,
+            [
+                "group Begin",
+                "begin 3",
+                "set 3 0.5",
+                "end 3",
+                "group End",
+                "state [9]",
+                "dirty",
+                "restart",
+                "menu Param(3) 10 20",
+                "notify HostNotice(VOICE_INFO)",
+                "scale 2",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_bridge_adapter_keeps_the_hosts_notifications_params_and_tasks() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let host = Arc::new(Recorder::new());
         let tasks = TaskSpawner::<u8>::new(|_| {});
         let params = Arc::new(());
-        let context = PluginContext::new(Arc::clone(&bridge), Arc::clone(&params))
-            .with_tasks(Some(AnyTaskSpawner::new(&tasks)))
-            .with_notification_delivery(EditorNotificationDelivery::QueuedEdits);
+        let context =
+            PluginContext::from_host(host.clone() as Arc<dyn HostContext>, Arc::clone(&params))
+                .with_tasks(Some(AnyTaskSpawner::new(&tasks)));
         let adapted = context
             .clone()
             .with_params(Arc::clone(&params))
-            .with_bridge(bridge);
+            .with_bridge(Arc::new(bridge(Arc::clone(&calls))));
         assert_eq!(
             adapted.notification_delivery(),
             EditorNotificationDelivery::QueuedEdits
         );
         assert!(Arc::ptr_eq(adapted.params(), &params));
         assert!(adapted.tasks::<u8>().is_some());
-        assert_eq!(calls.load(Ordering::Relaxed), 0);
         adapted.set_param(1_u32, 0.5);
-        assert_eq!(
-            calls.load(Ordering::Relaxed),
-            1,
-            "capabilities add no queue or latency"
+        adapted.mark_dirty();
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "edits go to the adapter");
+        assert_eq!(*host.log.lock().expect("log lock"), ["dirty"]);
+    }
+
+    #[test]
+    fn a_bare_bridge_has_no_optional_notifications() {
+        let context = PluginContext::new(
+            Arc::new(bridge(Arc::new(AtomicUsize::new(0)))) as Arc<dyn EditorBridge>,
+            Arc::new(()),
         );
+        context.mark_dirty();
+        context.request_restart();
+        assert!(!context.context_menu(MenuTarget::Global, 0, 0));
+        assert_eq!(
+            context.notification_delivery(),
+            EditorNotificationDelivery::HostThread
+        );
+    }
+
+    #[test]
+    fn poly_mod_finite_offset_beyond_f32_range_stays_active() {
+        let fb = EditorFeedback::new([7]);
+        fb.record_poly_mod(7, 1e40);
+        assert_eq!(
+            fb.poly_range(7),
+            Some((f64::from(f32::MAX), f64::from(f32::MAX)))
+        );
+        fb.record_poly_mod(7, -1e40);
+        assert_eq!(
+            fb.poly_range(7),
+            Some((f64::from(f32::MIN), f64::from(f32::MAX)))
+        );
+        fb.begin_poly_mod_block();
+        fb.record_poly_mod(7, f64::INFINITY);
+        fb.record_poly_mod(7, f64::NAN);
+        assert_eq!(fb.poly_range(7), None);
+    }
+
+    #[test]
+    fn poly_mod_tracks_live_blocks_clears_and_is_atomic_u64_consistent() {
+        let feedback = Arc::new(EditorFeedback::new([0, 1]));
+        assert_eq!(feedback.poly_range(0), None);
+        assert!(!feedback.clear_poly_mod());
+
+        // Zero modulation offset is distinguishable from inactive (`EMPTY`).
+        feedback.begin_poly_mod_block();
+        feedback.record_poly_mod(0, 0.0);
+        assert_eq!(feedback.poly_range(0), Some((0.0, 0.0)));
+
+        // Non-finite values are ignored and cannot corrupt the packed sentinel.
+        feedback.record_poly_mod(0, f64::NAN);
+        feedback.record_poly_mod(0, f64::INFINITY);
+        assert_eq!(feedback.poly_range(0), Some((0.0, 0.0)));
+
+        // Block 1: wide range (-1.0, 3.0).
+        feedback.begin_poly_mod_block();
+        feedback.record_poly_mod(0, -1.0);
+        feedback.record_poly_mod(0, 3.0);
+        assert_eq!(feedback.poly_range(0), Some((-1.0, 3.0)));
+
+        // Block 2: narrower live range shrinks instead of latching extremes.
+        feedback.begin_poly_mod_block();
+        feedback.record_poly_mod(0, 0.25);
+        feedback.record_poly_mod(0, 0.5);
+        assert_eq!(feedback.poly_range(0), Some((0.25, 0.5)));
+
+        // Clear returns true once, then false when already clear.
+        assert!(feedback.clear_poly_mod());
+        assert_eq!(feedback.poly_range(0), None);
+        assert!(!feedback.clear_poly_mod());
+
+        // Concurrent writer/reader stress test: single-AtomicU64 reader must
+        // never observe torn `lo > hi` or uninitialized `(0.0, 0.0)`.
+        let done = Arc::new(AtomicBool::new(false));
+        let writer_fb = Arc::clone(&feedback);
+        let writer_done = Arc::clone(&done);
+        let writer = std::thread::spawn(move || {
+            for i in 0..5_000u32 {
+                writer_fb.begin_poly_mod_block();
+                writer_fb.record_poly_mod(0, -2.5);
+                writer_fb.record_poly_mod(0, 4.0);
+                if i % 3 == 0 {
+                    let _ = writer_fb.clear_poly_mod();
+                }
+            }
+            writer_done.store(true, Ordering::Release);
+        });
+
+        while !done.load(Ordering::Acquire) {
+            if let Some((lo, hi)) = feedback.poly_range(0) {
+                assert!(lo <= hi, "torn poly_range: lo={lo} > hi={hi}");
+                assert!(
+                    lo != 0.0 || hi != 0.0,
+                    "observed uninitialized (0.0, 0.0) before min/max store"
+                );
+            }
+        }
+        writer.join().unwrap();
     }
 }

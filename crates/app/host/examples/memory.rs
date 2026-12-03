@@ -4,6 +4,8 @@
 //! With `CONTRA_PLAY_SECONDS=60` it then plays chords for that many seconds
 //! of audio and reports the process again.
 
+#![allow(clippy::disallowed_types)]
+
 use std::sync::Arc;
 
 use contra_engine::{Engine, Event, HostNote, HostPattern, SampleTime, Timed};
@@ -71,7 +73,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (start, cpu) = (std::time::Instant::now(), cpu_s());
         let mut store = Store::new(StoreConfig::DEFAULT)?;
         eprintln!("  rss after store {} MB", rss_mb().saturating_sub(before));
-        let ir = contra_host::instrument::read(path.as_ref())?;
+        // CONTRA_TRANSLATE_ONLY=1: print the translator's diagnostics, then
+        // the next file (a fast corpus sweep for one feature).
+        let ir = match contra_host::instrument::read(path.as_ref()) {
+            Ok(ir) => ir,
+            Err(e) if std::env::var_os("CONTRA_TRANSLATE_ONLY").is_some() => {
+                println!("{path}\tERROR\t{e}");
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if std::env::var_os("CONTRA_TRANSLATE_ONLY").is_some() {
+            for d in &ir.diagnostics {
+                println!("{path}\t{:?}\t{}\t{}", d.impact, d.feature, d.detail);
+            }
+            continue;
+        }
         eprintln!("  rss after read {} MB", rss_mb().saturating_sub(before));
         let (read, read_cpu) = (start.elapsed(), cpu_s() - cpu);
         let read_io = io_mb();
@@ -104,6 +121,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "  {modded} zones with S.Mod, sum S.Mod {start_mod} frames, sum sample frames x channels {frames}"
             );
         }
+        if std::env::var_os("CONTRA_GAPS").is_some() {
+            // What the instrument carries besides its zones: scripts and their data.
+            let data: usize = (ir.scripts.iter())
+                .map(|s| s.source.len() + s.data.iter().map(|(_, d)| d.len()).sum::<usize>())
+                .sum();
+            println!(
+                "  {} scripts, {:.1} MB of script source and data",
+                ir.scripts.len(),
+                data as f64 / 1e6
+            );
+            let g = &ir.groups;
+            let sum =
+                |f: &dyn Fn(&contra_engine::ir::Group) -> usize| g.iter().map(f).sum::<usize>();
+            println!(
+                "  {} groups: inserts {} (Effect {} B), mods {} (Mod {} B), routes {} (targets {}), lfos {}, envelopes {} (points {}), shaper bytes {}, blends {}, start {}",
+                g.len(),
+                sum(&|g| g.inserts.len()),
+                std::mem::size_of::<Option<contra_engine::ir::Effect>>(),
+                sum(&|g| g.mods.len()),
+                std::mem::size_of::<contra_engine::ir::Mod>(),
+                sum(&|g| g.routes.len()),
+                sum(&|g| g.routes.iter().map(|r| r.names.len()).sum::<usize>()),
+                sum(&|g| g.lfos.len()),
+                sum(&|g| g.envelopes.len()),
+                sum(&|g| g.envelopes.iter().map(|e| e.points.len()).sum::<usize>()),
+                sum(&|g| g.shapers.iter().map(|t| t.table.len() * 4).sum::<usize>()),
+                sum(&|g| g.blends.len()),
+                sum(&|g| g.start.len()),
+            );
+        }
         let loaded = contra_host::instrument::build(ir, 48_000, &mut store);
         let pinned = store.pinned_bytes() as f64 / 1e6;
         println!(
@@ -118,6 +165,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             rss_split().0,
             rss_split().1
         );
+        if std::env::var_os("CONTRA_GAPS").is_some() {
+            gaps(&loaded);
+        }
         if let Some(seconds) = std::env::var("CONTRA_PLAY_SECONDS")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
@@ -142,6 +192,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     Ok(())
+}
+
+/// Peak resident memory of the process, MB.
+fn peak_mb() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    (status.lines())
+        .find(|l| l.starts_with("VmHWM:"))
+        .and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
+        .unwrap_or(0)
+        / 1024
+}
+
+/// What did not load: the loader's diagnostics by impact and feature, then
+/// what the scripts' `on init` left unanswered (an engine runs it).
+fn gaps(loaded: &contra_host::instrument::Loaded) {
+    let mut by: std::collections::BTreeMap<
+        (std::cmp::Reverse<contra_engine::ir::Impact>, &str),
+        (usize, &str),
+    > = Default::default();
+    for d in &loaded.diagnostics {
+        let e = by
+            .entry((std::cmp::Reverse(d.impact), d.feature.as_str()))
+            .or_insert((0, d.detail.as_str()));
+        e.0 += 1;
+    }
+    println!(
+        "  peak rss {} MB; diagnostics {}",
+        peak_mb(),
+        loaded.diagnostics.len()
+    );
+    for ((impact, feature), (n, detail)) in &by {
+        let detail: String = detail
+            .chars()
+            .take(140)
+            .collect::<String>()
+            .replace('\n', " / ");
+        println!("  GAP\t{:?}\t{feature}\t{n}\t{detail}", impact.0);
+    }
+    let Ok(store) = Store::new(StoreConfig::DEFAULT) else {
+        return;
+    };
+    let engine = Engine::new(Arc::new(loaded.plan.clone()), store.client(), 48_000);
+    for (action, n) in engine.unhandled_actions() {
+        println!("  UNANSWERED\t{action:?}\t{n}");
+    }
 }
 
 /// Four-note chords every half second, wandering over the keyboard, for

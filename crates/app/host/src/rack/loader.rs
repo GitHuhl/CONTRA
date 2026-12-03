@@ -1,0 +1,249 @@
+//! Off-thread instrument loading: the latest load per part wins and [`Rack::finish_loads`] installs it.
+
+use std::path::PathBuf;
+use std::sync::{Arc, mpsc};
+
+use super::{Built, Rack};
+use crate::state::{SavedId, SavedPart};
+
+#[derive(Default)]
+pub(crate) struct Job {
+    pub part: usize,
+    generation: u64,
+    pub path: PathBuf,
+    pub restore: Option<(SavedPart, Vec<SavedId>)>,
+    known: Arc<Vec<PathBuf>>,
+    moved: Vec<(PathBuf, PathBuf)>,
+    saves: Option<PathBuf>,
+    pub bases: Vec<Arc<contra_format_kontakt::SnapshotBase>>,
+    snapshot: Option<Arc<contra_format_kontakt::SnapshotBase>>,
+}
+
+impl Job {
+    pub fn new(part: usize, path: PathBuf) -> Self {
+        Self {
+            part,
+            path,
+            ..Self::default()
+        }
+    }
+}
+
+type Done = (Job, Result<Built, crate::Error>);
+
+#[derive(Default)]
+pub(crate) struct Loads {
+    thread: Option<(mpsc::Sender<Job>, mpsc::Receiver<Done>)>,
+    latest: Vec<u64>,
+    running: Vec<(usize, u64, SavedPart, bool)>,
+}
+
+fn snapshot(job: &mut Job) -> Option<Result<contra_engine::ir::Instrument, crate::Error>> {
+    if !job
+        .path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("nksn"))
+        || job.restore.is_some()
+    {
+        return None;
+    }
+    let preset = crate::instrument::preset(&job.path, &job.known)?;
+    let held = std::mem::take(&mut job.bases)
+        .into_iter()
+        .find(|b| b.path() == preset.base);
+    let key = crate::instrument::read_key(&job.path, &[], &job.known);
+    if let Some(hit) = key.as_ref().and_then(crate::instrument::recalled) {
+        job.snapshot = held;
+        return Some(Ok(hit));
+    }
+    let base = held.or_else(|| {
+        Some(Arc::new(
+            contra_format_kontakt::open_snapshot_base(&preset.base).ok()?,
+        ))
+    })?;
+    let read = contra_format_kontakt::load_snapshot_onto(&base, &job.path, &job.known);
+    job.snapshot = Some(base);
+    if let (Some(key), Ok(read)) = (key, &read) {
+        crate::instrument::remember(key, read);
+    }
+    Some(read.map_err(Into::into))
+}
+
+fn read(job: &mut Job, rate: u32, store: &mut super::Store) -> Result<Built, crate::Error> {
+    let snapshot = snapshot(job);
+    let scripts = job
+        .restore
+        .as_ref()
+        .map_or(&[][..], |(p, _)| &p.scripts[..]);
+    let overrides = job
+        .restore
+        .as_ref()
+        .map(|(p, _)| &p.load_overrides)
+        .cloned()
+        .unwrap_or_default();
+    let mut instrument = match snapshot {
+        Some(read) => read?,
+        None => {
+            crate::instrument::read_saved_with_options(&job.path, scripts, &job.known, &overrides)?
+        }
+    };
+    if job.restore.is_some() {
+        for (script, saved) in instrument.scripts.iter_mut().zip(scripts) {
+            script.saved.clone_from(saved);
+        }
+        instrument.recalled = false;
+    }
+    Ok(Rack::build_part(
+        instrument,
+        rate,
+        store,
+        &job.moved,
+        job.saves.as_deref(),
+    ))
+}
+
+impl Rack {
+    pub fn load_in_background(&mut self, ready: impl Fn() + Send + 'static) {
+        let (jobs, take) = mpsc::channel::<Job>();
+        let (give, done) = mpsc::channel();
+        let (rate, mut store) = (self.rate, self.store.loader());
+        if std::thread::Builder::new()
+            .name("contra-loader".into())
+            .spawn(move || {
+                for mut job in take {
+                    let built = read(&mut job, rate, &mut store);
+                    if give.send((job, built)).is_err() {
+                        return;
+                    }
+                    ready();
+                }
+            })
+            .is_ok()
+        {
+            self.loads.thread = Some((jobs, done));
+        }
+    }
+
+    pub(crate) fn post(&mut self, mut job: Job) -> Result<(), crate::Error> {
+        if let Some(progress) = self.store.progress() {
+            progress.begin();
+        }
+        let loads = &mut self.loads;
+        loads.latest.resize(loads.latest.len().max(job.part + 1), 0);
+        if let Some(latest) = loads.latest.get_mut(job.part) {
+            *latest += 1;
+            job.generation = *latest;
+        }
+        (job.known, job.moved) = (Arc::clone(&self.known.1), self.moved.clone());
+        job.saves.clone_from(&self.saves);
+        let saved = job.restore.as_ref().map_or_else(
+            || SavedPart::new(job.part, job.path.clone(), self.mix_of(job.part)),
+            |(p, _)| p.clone(),
+        );
+        let loads = &mut self.loads;
+        loads.running.retain(|r| r.0 != job.part);
+        loads.running.push((job.part, job.generation, saved, false));
+        let mut job = match &loads.thread {
+            Some((jobs, _)) => match jobs.send(job) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::SendError(job)) => job,
+            },
+            None => job,
+        };
+        let built = read(&mut job, self.rate, &mut self.store);
+        self.land(job, built)
+    }
+
+    fn land(&mut self, job: Job, built: Result<Built, crate::Error>) -> Result<(), crate::Error> {
+        self.loads
+            .running
+            .retain(|r| (r.0, r.1) != (job.part, job.generation));
+        if self.loads.latest.get(job.part) != Some(&job.generation) {
+            return Ok(());
+        }
+        let slots = job
+            .restore
+            .as_ref()
+            .map_or_else(Default::default, |(p, _)| {
+                crate::state::live_slots(&p.slot_types, &p.slot_responses, &p.mixer)
+            });
+        let overrides = job
+            .restore
+            .as_ref()
+            .map(|(p, _)| p.load_overrides.clone())
+            .unwrap_or_default();
+        self.install_built(job.part, built?, Some(job.path), &slots, overrides)?;
+        if let (Some(base), Some(slot)) = (job.snapshot, self.snapshot_bases.get_mut(job.part)) {
+            *slot = Some(base);
+        }
+        if let Some((p, _)) = &job.restore {
+            self.restored(p);
+        }
+        Ok(())
+    }
+
+    pub fn finish_loads(&mut self) -> (Vec<usize>, Vec<String>) {
+        let (mut placed, mut failed) = (Vec::new(), Vec::new());
+        let Some(done) = self
+            .loads
+            .thread
+            .as_ref()
+            .map(|t| t.1.try_iter().collect::<Vec<_>>())
+        else {
+            return (placed, failed);
+        };
+        for (job, built) in done {
+            let (part, path, restore) = (job.part, job.path.clone(), job.restore.clone());
+            let place = self
+                .loads
+                .running
+                .iter()
+                .any(|r| (r.0, r.1, r.3) == (part, job.generation, true));
+            match (self.land(job, built), restore) {
+                (Ok(()), _) if place && self.parts.get(part).is_some_and(Option::is_some) => {
+                    placed.push(part)
+                }
+                (Ok(()), _) => {}
+                (Err(e), Some((p, ids))) if !crate::relink::present(&p.path) => {
+                    self.awaiting.push((p, ids));
+                    failed.push(format!(
+                        "part {}: {e}; its library moved or is missing: it loads once found (Locate\u{2026} in the browser)",
+                        part + 1
+                    ));
+                }
+                (Err(e), Some(_)) => failed.push(format!("part {}: {e}", part + 1)),
+                (Err(e), None) => failed.push(format!("{}: {e}", path.display())),
+            }
+        }
+        (placed, failed)
+    }
+
+    pub fn place_later(&mut self, part: usize) -> bool {
+        self.loads
+            .running
+            .iter_mut()
+            .find(|r| r.0 == part)
+            .map(|r| r.3 = true)
+            .is_some()
+    }
+
+    #[must_use]
+    pub fn in_flight(&self) -> usize {
+        self.loads.running.len()
+    }
+
+    pub(crate) fn supersede(&mut self, part: Option<usize>) {
+        for (n, g) in self.loads.latest.iter_mut().enumerate() {
+            if part.is_none_or(|p| p == n) {
+                *g += 1;
+            }
+        }
+        self.loads
+            .running
+            .retain(|r| part.is_some_and(|p| p != r.0));
+    }
+
+    pub(crate) fn running(&self) -> impl Iterator<Item = &SavedPart> {
+        self.loads.running.iter().map(|r| &r.2)
+    }
+}

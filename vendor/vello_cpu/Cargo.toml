@@ -40,35 +40,12 @@ default-target = "x86_64-unknown-linux-gnu"
 targets = []
 
 [features]
-default = [
-    "std",
-    "png",
-    "text",
-    "u8_pipeline",
-]
+default = ["std", "png", "text", "u8_pipeline"]
 f32_pipeline = []
-libm = [
-    "vello_common/libm",
-    "glifo?/libm",
-]
-multithreading = [
-    "std",
-    "dep:rayon",
-    "dep:thread_local",
-    "dep:ordered-channel",
-    "dep:crossbeam-channel",
-    "vello_common/multithreading",
-]
-png = [
-    "std",
-    "dep:png",
-    "vello_common/png",
-    "glifo?/png",
-]
-std = [
-    "vello_common/std",
-    "glifo?/std",
-]
+libm = ["vello_common/libm", "glifo?/libm"]
+multithreading = ["std", "dep:rayon", "dep:thread_local", "dep:ordered-channel", "dep:crossbeam-channel", "vello_common/multithreading"]
+png = ["std", "dep:png", "vello_common/png", "glifo?/png"]
+std = ["vello_common/std", "glifo?/std"]
 text = ["dep:glifo"]
 u8_pipeline = []
 
@@ -76,21 +53,54 @@ u8_pipeline = []
 name = "vello_cpu"
 path = "src/lib.rs"
 
-[dependencies]
-bytemuck = {version = "1.25.0", features = ["derive"]}
-crossbeam-channel = {version = "0.5.15", optional = true}
-glifo = {version = "0.4.0", optional = true, default-features = false}
-hashbrown = {version = "0.17.1", features = ["default-hasher"], default-features = false}
-ordered-channel = {version = "1.2.0", features = [
+[dependencies.bytemuck]
+version = "1.25.0"
+features = ["derive"]
+
+[dependencies.crossbeam-channel]
+version = "0.5.15"
+optional = true
+
+[dependencies.glifo]
+path = "../glifo"
+version = "0.4.0"
+optional = true
+default-features = false
+
+[dependencies.hashbrown]
+version = "0.17.1"
+features = ["default-hasher"]
+default-features = false
+
+[dependencies.ordered-channel]
+version = "1.2.0"
+features = [
     "crossbeam-channel",
     "crossbeam-channel",
-], optional = true}
-png = {version = "0.18.1", optional = true}
-rayon = {version = "1.12.0", optional = true}
-thread_local = {version = "1.1.9", optional = true}
-vello_common = {version = "0.3.0", default-features = false}
-[dev-dependencies]
-fearless_simd = {version = "0.7.0", features = ["force_support_fallback"], default-features = false}
+]
+optional = true
+
+[dependencies.png]
+version = "0.18.1"
+optional = true
+
+[dependencies.rayon]
+version = "1.12.0"
+optional = true
+
+[dependencies.thread_local]
+version = "1.1.9"
+optional = true
+
+[dependencies.vello_common]
+version = "0.3.0"
+default-features = false
+
+[dev-dependencies.fearless_simd]
+version = "0.7.0"
+features = ["force_support_fallback"]
+default-features = false
+
 [lints.clippy]
 allow_attributes_without_reason = "warn"
 cargo_common_metadata = "warn"

@@ -56,15 +56,18 @@ pub struct ModTarget {
     pub name: String,
     /// Owning module slot for module parameters; `None` for group parameters.
     pub slot: Option<u8>,
-    /// Invert button.
-    pub invert: bool,
+    /// UI shaper-table open toggle (`tableOpen`, native `+0x16`,
+    /// [ref]). Audio polarity inversion is stored in
+    /// `unknown_flags & 2` (see [`Self::signed_intensity`]), not here.
+    #[cfg_attr(feature = "serde", serde(alias = "invert"))]
+    pub table_open: bool,
     /// Modulation shaper curve, when one was ever edited.
     pub shaper: Option<ModShaper>,
     /// Always -1 in local presets.
-    #[cfg_attr(feature = "serde", serde(skip))]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub unknown_i16: i16,
     /// Bit field; 0x02 is negative depth, other bits retain unassigned meaning.
-    #[cfg_attr(feature = "serde", serde(skip))]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub unknown_flags: u8,
 }
 
@@ -164,7 +167,12 @@ pub enum ModSource {
     RandomBipolar,
     /// Value sent by the script in this script slot.
     Script(u32),
-    /// Assignment without a source.
+    /// Per-zone envelope (`BZEnvMod`, `BParExternalMod` category 2).
+    ZoneEnvelope,
+    /// Per-note / polyphonic expression source (Kontakt 8 source codes 13..=18:
+    /// MPE/polyphonic timbre, pitch, pressure, etc.).
+    PolyExpression(u8),
+    /// Assignment without a source (category 0).
     Unassigned,
 }
 
@@ -190,17 +198,17 @@ pub struct ExternalModParams {
     pub source: ModSource,
     pub targets: Vec<ModTarget>,
     /// Numeric id stored after the source; meaning unknown.
-    #[cfg_attr(feature = "serde", serde(skip))]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub unknown_id: u32,
     /// Source bytes of unknown meaning: four with a source (e.g. `7f000000`
     /// for some CCs), two when unassigned.
-    #[cfg_attr(feature = "serde", serde(skip))]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub unknown_source_data: Vec<u8>,
     /// Additional private footer bytes: one in v0x103, two in v0x104/0x105
     /// (Kontakt 8.13.1 FUN_140d09620 stores them as two flag bytes at +0x550/+0x551;
     /// +0x550 defaults to 1 before v0x103).
     /// Their semantics are unknown; retain them without treating them as flags.
-    #[cfg_attr(feature = "serde", serde(skip))]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub unknown_tail: Vec<u8>,
 }
 
@@ -221,6 +229,28 @@ impl ExternalModParams {
             .ok()
             .map(|v| v.min(127))
     }
+
+    /// Whether this external modulator assignment is bypassed (`+0x53c`,
+    /// [ref]): always the second-to-last
+    /// byte of `unknown_source_data` (index 2 for category 1, index 0 for
+    /// categories 0 and 2).
+    pub fn bypass(&self) -> bool {
+        self.unknown_source_data
+            .len()
+            .checked_sub(2)
+            .and_then(|i| self.unknown_source_data.get(i))
+            .is_some_and(|&b| b != 0)
+    }
+
+    /// Legacy Kontakt 2 envelope-time compatibility flag (`+0x53d`,
+    /// [ref]
+    /// [ref]): always the last byte of
+    /// `unknown_source_data`. When false (modern K3–K8), envelope-time routes
+    /// scale the logarithmic time knob; when true (K2 compat), they scale the
+    /// duration linearly by the cubed modulation multiplier.
+    pub fn simulate_k2_env_time(&self) -> bool {
+        self.unknown_source_data.last().is_some_and(|&b| b != 0)
+    }
 }
 
 impl ExternalMod {
@@ -237,8 +267,11 @@ impl ExternalMod {
         let targets = read_targets(&mut reader, legacy)?;
         let name = read_assignment_name(&mut reader, legacy)?;
         let (source, unknown_len) = match reader.read_u32_le()? {
+            0 => (ModSource::Unassigned, 2),
             1 => (read_source(&mut reader)?, 4),
-            2 => (ModSource::Unassigned, 2),
+            // Kontakt 8.13.1 [ref] / BGroup::UpdateTemplates [ref]:
+            // category 2 is BZEnvMod (per-zone envelope), not unassigned.
+            2 => (ModSource::ZoneEnvelope, 2),
             other => {
                 return Err(Error::Generic(format!(
                     "Unknown external modulation category {other}"
@@ -289,6 +322,7 @@ impl TryFrom<&Chunk> for ExternalMod {
 /// carry no extra payload, which the exact-length check would expose.
 fn read_source(reader: &mut Cursor<&[u8]>) -> Result<ModSource, Error> {
     Ok(match reader.read_u32_le()? {
+        0 => ModSource::Unassigned,
         1 => ModSource::PitchBend,
         2 => ModSource::PolyAftertouch,
         3 => ModSource::MonoAftertouch,
@@ -301,6 +335,7 @@ fn read_source(reader: &mut Cursor<&[u8]>) -> Result<ModSource, Error> {
         10 => ModSource::RandomUnipolar,
         11 => ModSource::RandomBipolar,
         12 => ModSource::Script(reader.read_u32_le()?),
+        code @ 13..=18 => ModSource::PolyExpression(code as u8),
         other => {
             return Err(Error::Generic(format!(
                 "Unknown external modulation source {other}"
@@ -316,7 +351,8 @@ pub(crate) fn read_targets(
     legacy: bool,
 ) -> Result<Vec<ModTarget>, Error> {
     let count = reader.read_u32_le()?;
-    if !(1..=MAX_TARGETS).contains(&count) {
+    // Native [ref] permits 0 targets.
+    if count > MAX_TARGETS {
         return Err(Error::Generic(format!(
             "Invalid modulation target count {count}"
         )));
@@ -338,15 +374,16 @@ pub(crate) fn read_targets(
         } else {
             Some(reader.read_u8()?)
         };
-        let invert = read_flag(reader)
-            .map_err(|error| Error::context(format!("Modulation target {param} invert"), error))?;
+        let table_open = read_flag(reader).map_err(|error| {
+            Error::context(format!("Modulation target {param} table_open"), error)
+        })?;
         targets.push(ModTarget {
             param,
             intensity,
             lag_ms,
             name,
             slot,
-            invert,
+            table_open,
             shaper: None,
             unknown_i16,
             unknown_flags,
@@ -372,19 +409,26 @@ fn read_shaper(reader: &mut Cursor<&[u8]>) -> Result<Option<ModShaper>, Error> {
             let table = (0..SHAPER_TABLE_LEN)
                 .map(|_| reader.read_f32_le())
                 .collect::<Result<Vec<_>, _>>()?;
+            if !table.iter().all(|v| v.is_finite()) {
+                return Err(Error::Static("Non-finite modulation shaper value"));
+            }
             ShaperCurve::Table(table)
         }
         2 => {
-            let count = reader.read_u8()?;
+            // Native [ref] reads a signed i8 count (< 0 => 0 breakpoints).
+            let raw_count = reader.read_u8()? as i8;
+            let count = usize::try_from(raw_count).unwrap_or(0);
             let points = (0..count)
                 .map(|_| {
-                    Ok(Breakpoint {
-                        x: reader.read_f32_le()?,
-                        y: reader.read_f32_le()?,
-                        curve: reader.read_f32_le()?,
-                    })
+                    let x = reader.read_f32_le()?;
+                    let y = reader.read_f32_le()?;
+                    let curve = reader.read_f32_le()?;
+                    if !x.is_finite() || !y.is_finite() || !curve.is_finite() {
+                        return Err(Error::Static("Non-finite modulation shaper breakpoint"));
+                    }
+                    Ok(Breakpoint { x, y, curve })
                 })
-                .collect::<Result<Vec<_>, std::io::Error>>()?;
+                .collect::<Result<Vec<_>, Error>>()?;
             ShaperCurve::Breakpoints(points)
         }
         other => {
@@ -533,7 +577,7 @@ mod tests {
                 });
                 let p = object.params().unwrap();
                 assert_eq!(p.targets[0].signed_intensity(), -0.25);
-                assert!(p.targets[0].invert);
+                assert!(p.targets[0].table_open);
                 assert_eq!(
                     p.targets[0].lag_ms,
                     if source % 2 == 0 { -250 } else { 250 }
@@ -602,7 +646,7 @@ mod tests {
                 (
                     parsed.targets[0].param.as_str(),
                     parsed.targets[0].slot,
-                    parsed.targets[0].invert
+                    parsed.targets[0].table_open
                 ),
                 (*param, None, true)
             );
@@ -610,7 +654,7 @@ mod tests {
                 (
                     parsed.targets[1].param.as_str(),
                     parsed.targets[1].slot,
-                    parsed.targets[1].invert
+                    parsed.targets[1].table_open
                 ),
                 ("filterCutoff", Some(7), false)
             );
@@ -729,6 +773,108 @@ mod tests {
         assert!(
             modulator.params().is_err(),
             "v0x103 does not accept the v0x104 footer"
+        );
+    }
+
+    #[test]
+    fn external_mod_decodes_category_0_source_0_poly_expression_and_flags() {
+        let build = |category: u32, source_code: Option<u32>, source_data: &[u8]| {
+            let mut private = Vec::new();
+            private.extend(1u32.to_le_bytes());
+            private.extend(6u32.to_le_bytes());
+            private.extend(b"volume");
+            private.extend(0.5f32.to_le_bytes());
+            private.extend((-1i16).to_le_bytes());
+            private.push(0);
+            private.extend(0i16.to_le_bytes());
+            private.extend(0u32.to_le_bytes());
+            private.extend([0, 0]);
+            private.extend(4u32.to_le_bytes());
+            private.extend(b"TEST");
+            private.extend(category.to_le_bytes());
+            if let Some(code) = source_code {
+                private.extend(code.to_le_bytes());
+            }
+            private.extend(source_data);
+            private.extend(0u32.to_le_bytes());
+            ExternalMod(StructuredObject {
+                version: 0x102,
+                private_data: private,
+                public_data: Vec::new(),
+                children: Vec::new(),
+            })
+            .params()
+            .unwrap()
+        };
+
+        let cat0 = build(0, None, &[1, 0]);
+        assert_eq!(cat0.source, ModSource::Unassigned);
+        assert!(cat0.bypass());
+        assert!(!cat0.simulate_k2_env_time());
+
+        let src0 = build(1, Some(0), &[0xff, 0xff, 0, 1]);
+        assert_eq!(src0.source, ModSource::Unassigned);
+        assert!(!src0.bypass());
+        assert!(src0.simulate_k2_env_time());
+
+        for code in 13..=18u32 {
+            let poly = build(1, Some(code), &[0, 0, 1, 1]);
+            assert_eq!(poly.source, ModSource::PolyExpression(code as u8));
+            assert!(poly.bypass());
+            assert!(poly.simulate_k2_env_time());
+        }
+    }
+
+    #[test]
+    fn zero_targets_and_signed_shaper_breakpoint_counts_are_handled() {
+        // 0 targets is valid in native [ref].
+        let mut zero_targets = Vec::new();
+        zero_targets.extend(0u32.to_le_bytes()); // target count = 0
+        zero_targets.extend(4u32.to_le_bytes());
+        zero_targets.extend(b"NONE");
+        zero_targets.extend(0u32.to_le_bytes()); // category 0 (Unassigned)
+        zero_targets.extend([0u8; 2]);
+        zero_targets.extend(0u32.to_le_bytes());
+        let parsed = ExternalMod(StructuredObject {
+            version: 0x102,
+            private_data: zero_targets,
+            public_data: Vec::new(),
+            children: Vec::new(),
+        })
+        .params()
+        .unwrap();
+        assert!(parsed.targets.is_empty());
+
+        // Shaper kind 2 with signed i8 count = -1 (0xff) decodes as 0 breakpoints.
+        let mut neg_shaper = Vec::new();
+        neg_shaper.extend(1u32.to_le_bytes());
+        neg_shaper.extend(6u32.to_le_bytes());
+        neg_shaper.extend(b"volume");
+        neg_shaper.extend(0.5f32.to_le_bytes());
+        neg_shaper.extend((-1i16).to_le_bytes());
+        neg_shaper.push(0);
+        neg_shaper.extend(0i16.to_le_bytes());
+        neg_shaper.extend(0u32.to_le_bytes());
+        neg_shaper.push(0); // invert
+        neg_shaper.extend([2u8, 1, 0xff]); // kind=2, enabled=1, count=-1i8
+        neg_shaper.extend(0u32.to_le_bytes());
+        neg_shaper.extend(0u32.to_le_bytes());
+        neg_shaper.extend([0u8; 2]);
+        neg_shaper.extend(0u32.to_le_bytes());
+        let p = ExternalMod(StructuredObject {
+            version: 0x102,
+            private_data: neg_shaper,
+            public_data: Vec::new(),
+            children: Vec::new(),
+        })
+        .params()
+        .unwrap();
+        assert_eq!(
+            p.targets[0].shaper,
+            Some(ModShaper {
+                enabled: true,
+                curve: ShaperCurve::Breakpoints(Vec::new()),
+            })
         );
     }
 }

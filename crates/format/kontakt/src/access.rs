@@ -8,18 +8,80 @@ use std::sync::Arc;
 
 use ni_file::nis::LibraryKey;
 
+/// Maximum `.nicnt` prefix scanned for `<JDX>` / `<HU>` registration tags.
+const NICNT_SCAN_BYTES: u64 = 256 * 1024;
+
+/// Parsed metadata and optional decryption keystream from a `.nicnt` file.
+pub(crate) struct NicntInfo {
+    pub snpid: String,
+    pub name: Option<String>,
+    pub keystream: Option<Arc<[u8]>>,
+}
+
+/// Reads `<SNPID>`, `<Name>`, and `<JDX>`/`<HU>` keystream from a `.nicnt` file.
+pub(crate) fn read_nicnt(path: &Path) -> Option<NicntInfo> {
+    let mut bytes = Vec::new();
+    File::open(path)
+        .and_then(|f| f.take(NICNT_SCAN_BYTES).read_to_end(&mut bytes))
+        .ok()?;
+    let snpid = text_tag(&bytes, b"SNPID")?;
+    let name = text_tag(&bytes, b"Name");
+    let keystream = field::<32>(&bytes, b"JDX")
+        .zip(field::<16>(&bytes, b"HU"))
+        .map(|(key, iv)| expand(key, iv));
+    Some(NicntInfo {
+        snpid,
+        name,
+        keystream,
+    })
+}
+
+/// Wraps an already expanded 64 KiB keystream as an `ni_file::nis::LibraryKey`.
+pub(crate) fn key_from_stream(stream: Arc<[u8]>) -> Arc<dyn LibraryKey> {
+    Arc::new(Key(stream))
+}
+
+fn text_tag(bytes: &[u8], tag: &[u8]) -> Option<String> {
+    let open = [b"<", tag, b">"].concat();
+    let close = [b"</", tag, b">"].concat();
+    let start = bytes.windows(open.len()).position(|w| w == open)? + open.len();
+    let rest = bytes.get(start..)?;
+    let end = rest.windows(close.len()).position(|w| w == close)?;
+    let text = std::str::from_utf8(rest.get(..end)?.trim_ascii()).ok()?;
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
 /// The keystream of the library `path` belongs to, for presets.
 pub(crate) fn library_key(path: &Path) -> Result<Arc<dyn LibraryKey>, String> {
     Ok(Arc::new(Key(keystream(path)?)))
 }
 
-/// The 64 KiB keystream of the library `path` belongs to; the search stops at
-/// the library root (the folder holding `Samples`).
+/// The 64 KiB keystream of the library `path` belongs to; searches ancestors up
+/// to the library root depth for a `.nicnt` carrying `<JDX>` and `<HU>` tags.
 pub(crate) fn keystream(path: &Path) -> Result<Arc<[u8]>, String> {
-    let path = std::path::absolute(path).map_err(|e| e.to_string())?;
-    for parent in path.ancestors().skip(1) {
-        let mut files: Vec<_> = std::fs::read_dir(parent)
-            .map_err(|e| format!("reading {}: {e}", parent.display()))?
+    let abs = std::path::absolute(path).map_err(|e| e.to_string())?;
+    let canon = path.canonicalize().ok();
+    let primary = canon.as_deref().unwrap_or(&abs);
+    match keystream_for(primary) {
+        Ok(stream) => Ok(stream),
+        Err(primary_err) => {
+            if primary != abs
+                && let Ok(stream) = keystream_for(&abs)
+            {
+                return Ok(stream);
+            }
+            Err(primary_err)
+        }
+    }
+}
+
+fn keystream_for(path: &Path) -> Result<Arc<[u8]>, String> {
+    let mut saw_nicnt = None;
+    for parent in path.ancestors().skip(1).take(crate::resources::DEPTH) {
+        let Ok(read_dir) = std::fs::read_dir(parent) else {
+            continue;
+        };
+        let mut files: Vec<_> = read_dir
             .filter_map(|entry| entry.ok().map(|entry| entry.path()))
             .filter(|f| {
                 f.extension()
@@ -31,18 +93,33 @@ pub(crate) fn keystream(path: &Path) -> Result<Arc<[u8]>, String> {
             // Product XML precedes artwork.
             let mut bytes = Vec::new();
             File::open(&file)
-                .and_then(|f| f.take(64 * 1024).read_to_end(&mut bytes))
+                .and_then(|f| f.take(NICNT_SCAN_BYTES).read_to_end(&mut bytes))
                 .map_err(|e| format!("reading {}: {e}", file.display()))?;
             if let (Some(key), Some(iv)) = (field::<32>(&bytes, b"JDX"), field::<16>(&bytes, b"HU"))
             {
                 return Ok(expand(key, iv));
             }
+            if saw_nicnt.is_none() {
+                saw_nicnt = Some(file);
+            }
         }
-        if parent.join("Samples").is_dir() {
+        // Stop climbing once we found a library `.nicnt` at this level.
+        if saw_nicnt.is_some() {
             break;
         }
     }
-    Err(format!("no .nicnt access data for {}", path.display()))
+    if let Some(nicnt) = saw_nicnt {
+        Err(format!(
+            "{} has no <JDX>/<HU> library access keys for {}",
+            nicnt.display(),
+            path.display()
+        ))
+    } else {
+        Err(format!(
+            "no .nicnt access data found for {}",
+            path.display()
+        ))
+    }
 }
 
 /// Exactly `N` hex-encoded bytes inside `<tag>…</tag>`.
@@ -87,11 +164,43 @@ struct Key(Arc<[u8]>);
 
 impl LibraryKey for Key {
     fn apply_at(&self, offset: u64, bytes: &mut [u8]) {
-        let key = contra_ir::Keystream::Repeat {
-            stream: Arc::clone(&self.0),
-            origin: 0,
-        };
-        key.apply(offset, bytes);
+        repeat(&self.0, 0, offset, bytes);
+    }
+}
+
+/// Repeating XOR keystream starting at `origin`: file byte `origin + n` is
+/// XORed with `stream[n % stream.len()]`. Deliberately not `Debug`.
+struct RepeatXor {
+    stream: Arc<[u8]>,
+    origin: u64,
+}
+
+impl contra_ir::ByteTransform for RepeatXor {
+    fn apply(&self, offset: u64, bytes: &mut [u8]) {
+        repeat(&self.stream, self.origin, offset, bytes);
+    }
+}
+
+/// Wraps a repeating 64 KiB Kontakt keystream starting at `origin` for streaming reads.
+pub(crate) fn repeat_keystream(stream: Arc<[u8]>, origin: u64) -> contra_ir::Keystream {
+    contra_ir::Keystream::new(Arc::new(RepeatXor { stream, origin }))
+}
+
+fn repeat(stream: &[u8], origin: u64, at: u64, bytes: &mut [u8]) {
+    let len = stream.len() as u64;
+    if len == 0 {
+        return;
+    }
+    // Whole runs of the key at a time, so the XOR vectorises.
+    let mut position = (at.wrapping_sub(origin) % len) as usize;
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let key = stream.get(position..).unwrap_or_default();
+        let n = key.len().min(rest.len());
+        let (head, tail) = std::mem::take(&mut rest).split_at_mut(n);
+        head.iter_mut().zip(key).for_each(|(b, k)| *b ^= k);
+        rest = tail;
+        position = 0;
     }
 }
 
@@ -126,5 +235,51 @@ mod tests {
             field::<16>(format!("<HU>{hex}ab</HU>").as_bytes(), b"HU"),
             None
         );
+    }
+
+    #[test]
+    fn finds_nicnt_even_when_nested_subfolder_has_samples_dir() {
+        let root =
+            std::env::temp_dir().join(format!("contra-access-nested-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sub = root.join("Instruments/4 Tonality");
+        std::fs::create_dir_all(sub.join("Samples")).unwrap();
+        let hex32 = "11".repeat(32);
+        let hex16 = "22".repeat(16);
+        std::fs::write(
+            root.join("Lib.nicnt"),
+            format!("<ProductHints><JDX>{hex32}</JDX><HU>{hex16}</HU></ProductHints>"),
+        )
+        .unwrap();
+        let patch = sub.join("Patch.nki");
+        std::fs::write(&patch, b"").unwrap();
+        assert!(keystream(&patch).is_ok());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finds_nicnt_through_file_symlink_in_separate_scan_root() {
+        let base =
+            std::env::temp_dir().join(format!("contra-access-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real_lib = base.join("RealLibrary");
+        let scan_root = base.join("ScanRoot");
+        std::fs::create_dir_all(real_lib.join("Instruments")).unwrap();
+        std::fs::create_dir_all(&scan_root).unwrap();
+        let hex32 = "aa".repeat(32);
+        let hex16 = "bb".repeat(16);
+        std::fs::write(
+            real_lib.join("Real.nicnt"),
+            format!("<ProductHints><JDX>{hex32}</JDX><HU>{hex16}</HU></ProductHints>"),
+        )
+        .unwrap();
+        let real_patch = real_lib.join("Instruments/Patch.nki");
+        std::fs::write(&real_patch, b"").unwrap();
+        let alias = scan_root.join("Alias.nki");
+        std::os::unix::fs::symlink(&real_patch, &alias).unwrap();
+
+        assert!(keystream(&alias).is_ok());
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

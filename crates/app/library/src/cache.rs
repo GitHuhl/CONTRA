@@ -1,31 +1,39 @@
-//! What a scan read once (a `.nicnt`'s product, a bank's program list),
-//! kept by path and reused while the file's size and time are unchanged.
-//! Only metadata: no instrument, script or sample is ever held.
+//! Scan metadata cache (`.nicnt` product, bank program lists and protection
+//! status), keyed by path and reused while file size and mtime are unchanged.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use contra_format::ProtectionStatus;
 use serde::{Deserialize, Serialize};
 
-/// Bumped when what is kept, or how it is read, changes; an older file is
-/// dropped whole.
-const VERSION: u32 = 2;
+use crate::{BankError, BankInspector, BankListing};
+
+const VERSION: u32 = 3;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 enum Metadata {
     Product(String, String),
     NoProduct,
+    Programs {
+        members: Vec<String>,
+        #[serde(default)]
+        protection: ProtectionStatus,
+    },
+    Failed {
+        reason: String,
+        #[serde(default)]
+        protection: ProtectionStatus,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Entry {
-    /// File length and modification time in nanoseconds.
     stamp: (u64, u128),
     metadata: Metadata,
 }
 
-/// The scan cache. [`Cache::load`] it before a scan and [`Cache::save`] it
-/// after; a missing or broken file is an empty cache.
+/// The scan cache. Load before a scan and save after; missing/broken = empty.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Cache {
     version: u32,
@@ -34,34 +42,32 @@ pub struct Cache {
     seen: BTreeSet<PathBuf>,
     #[serde(skip)]
     dirty: bool,
-    /// How many files were read rather than reused, since it was loaded.
+    /// How many files were read rather than reused since loading.
     #[serde(skip)]
     pub reads: usize,
 }
 
 fn stamp(path: &Path) -> Option<(u64, u128)> {
     let meta = path.metadata().ok()?;
-    let time = meta
+    let nanos = meta
         .modified()
         .ok()?
         .duration_since(std::time::UNIX_EPOCH)
-        .ok()?;
-    Some((meta.len(), time.as_nanos()))
+        .ok()?
+        .as_nanos();
+    Some((meta.len(), nanos))
 }
 
 impl Cache {
     /// The cache saved at `path`, or an empty one.
     #[must_use]
     pub fn load(path: &Path) -> Self {
-        std::fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
+        crate::load_json::<Self>(path)
             .filter(|c| c.version == VERSION)
             .unwrap_or_default()
     }
 
-    /// Writes the cache to `path` if it changed, through a temporary file
-    /// renamed into place so a crash never leaves half a cache.
+    /// Atomically writes the cache to `path` if dirty.
     ///
     /// # Errors
     /// When the file can't be written.
@@ -70,25 +76,33 @@ impl Cache {
             return Ok(());
         }
         self.version = VERSION;
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-        let written = std::fs::write(&tmp, serde_json::to_vec(self)?)
-            .and_then(|()| std::fs::rename(&tmp, path));
-        if written.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
+        let written = crate::write_atomic(path, "tmp", &serde_json::to_vec(self)?);
         self.dirty = written.is_err();
         written
     }
 
-    /// Drops what the last scan did not touch: removed files.
+    /// Drops what the last scan did not touch.
     pub(crate) fn forget_unseen(&mut self) {
         let before = self.entries.len();
         let seen = std::mem::take(&mut self.seen);
         self.entries.retain(|p, _| seen.contains(p));
         self.dirty |= before != self.entries.len();
+    }
+
+    /// Evicts protected cached entries when `should_recheck(path)` is true.
+    pub fn invalidate_protected(&mut self, mut should_recheck: impl FnMut(&Path) -> bool) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|path, entry| {
+            let protected = matches!(
+                &entry.metadata,
+                Metadata::Programs { protection, .. } | Metadata::Failed { protection, .. }
+                    if protection.is_protected()
+            );
+            !(protected && should_recheck(path))
+        });
+        let dropped = before - self.entries.len();
+        self.dirty |= dropped > 0;
+        dropped
     }
 
     fn memo(&mut self, path: &Path, read: impl FnOnce() -> Metadata) -> Metadata {
@@ -117,7 +131,37 @@ impl Cache {
             crate::product(nicnt).map_or(Metadata::NoProduct, |(n, c)| Metadata::Product(n, c))
         }) {
             Metadata::Product(name, company) => Some((name, company)),
-            Metadata::NoProduct => None,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn bank_listing(
+        &mut self,
+        bank: &Path,
+        inspect: BankInspector<'_>,
+    ) -> Result<BankListing, BankError> {
+        match self.memo(bank, || match inspect(bank) {
+            Ok(listing) => Metadata::Programs {
+                members: listing.presets,
+                protection: listing.protection,
+            },
+            Err(err) => Metadata::Failed {
+                reason: err.reason,
+                protection: err.protection,
+            },
+        }) {
+            Metadata::Programs {
+                members,
+                protection,
+            } => Ok(BankListing {
+                presets: members,
+                protection,
+            }),
+            Metadata::Failed { reason, protection } => Err(BankError { reason, protection }),
+            Metadata::Product(..) | Metadata::NoProduct => Err(BankError {
+                reason: "not a bank".to_owned(),
+                protection: ProtectionStatus::Open,
+            }),
         }
     }
 }

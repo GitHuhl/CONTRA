@@ -27,6 +27,7 @@ mod tests;
 mod visibility_tree;
 mod window_shared;
 mod window_thread;
+mod xembed;
 pub(crate) use window_thread::WindowThreadControl;
 
 pub use error::{CookieExt as _, PlatformError};
@@ -126,5 +127,5 @@ impl Display for ParentWindowHandleError {
 
 #[inline]
 pub fn assume_standalone_in_process() {
-    // No-op on X11
+    crate::wrappers::xlib::XlibConnection::init_threads_for_standalone();
 }

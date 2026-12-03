@@ -25,15 +25,26 @@ pub(super) fn text(engine: &dyn Looks, slot: u8, cells: Cells) -> Option<&str> {
     }
 }
 
-/// Points a knob's drag travels up to sweep its range (Kontakt 8, measured;
-/// scratch/laneJ/drag/FACTS.md).
-const KNOB_SWEEP: f64 = 350.;
-/// Points a slider without `MOUSE_BEHAVIOUR` travels to sweep its range (same).
-const SLIDER_SWEEP: f64 = 172.;
-/// The `MOUSE_BEHAVIOUR` that sweeps a slider in its picture's length (manual).
-const BEHAVIOUR_PER_LENGTH: f64 = 1000.;
-/// Points a value edit's drag travels per unit (same measurement).
-const VALUE_EDIT_PER_UNIT: f64 = 4.;
+/// The oracle's screen pixels per page point: the drag facts below were
+/// measured at its 144 DPI. A drag sweeps the same page points at every
+/// zoom (Kontakt 8, `tools/ksp-ui` widgets page driven at 100 % and 150 %:
+/// a knob, a slider and a value edit land on the same values).
+const MEASURED_AT: f64 = 1.5;
+/// Points a knob's drag travels up to sweep its range (Kontakt 8: 350 px at
+/// 150 %, scratch/laneJ/drag/FACTS.md).
+const KNOB_SWEEP: f64 = 350. / MEASURED_AT;
+/// Points a slider without `MOUSE_BEHAVIOUR` travels to sweep its range (172 px).
+const SLIDER_SWEEP: f64 = 172. / MEASURED_AT;
+/// The `MOUSE_BEHAVIOUR` that sweeps a slider in its picture's length:
+/// 1000 sweeps it in twice that (Kontakt 8 oracle, tools/ksp-ui pictures
+/// page: a 40-point picture at 1000 swept in 78 points, at -500 in 158).
+const BEHAVIOUR_PER_LENGTH: f64 = 2000.;
+/// Points a value edit's drag travels up to sweep its range: 4 units a
+/// pixel on 0..1000 at 100 % (Kontakt 8.13, `tools/ksp-ui` behaviour page).
+/// The earlier 150 % fact, 4 px a unit on 0..100, fits it too.
+// ponytail: only 0..1000 dragged up is measured; the rig loses value-edit
+// drags down, on other ranges and with Shift (behaviour page notes).
+const VALUE_EDIT_SWEEP: f64 = 250.;
 
 pub(super) fn widget(
     bld: &mut Builder<'_>,
@@ -68,6 +79,7 @@ pub(super) fn widget(
     let display = || ui::Display {
         ratio: f64::from(param(2).filter(|&r| r != 0).unwrap_or(1)),
         unit: unit(p.int("$CONTROL_PAR_UNIT").unwrap_or(0)).into(),
+        format: ui::ValueFormat::FixedPrecision,
     };
     let array = match cells {
         Cells::Int { base, len } | Cells::Real { base, len } if len > 1 => Some((base, len)),
@@ -155,7 +167,9 @@ pub(super) fn widget(
         },
         ControlKind::Waveform => ui::Kind::Waveform,
         ControlKind::Wavetable => ui::Kind::Wavetable {
-            view_mode: p.int("$CONTROL_PAR_WT_VIS_MODE"),
+            three_d: p
+                .symbol("$CONTROL_PAR_WT_VIS_MODE")
+                .is_some_and(|s| s.eq_ignore_ascii_case("$NI_WT_VIS_3D")),
             parallax: ["$CONTROL_PAR_PARALLAX_X", "$CONTROL_PAR_PARALLAX_Y"]
                 .map(|n| p.int(n).unwrap_or(0)),
         },
@@ -167,31 +181,48 @@ pub(super) fn widget(
             },
             channel: p.int("level_meter").and_then(|c| u8::try_from(c).ok()),
             // attach_level_meter(id, group, slot, channel, generic): with no
-            // group, a generic of 0..15 is that instrument bus.
+            // group, a generic of 0..15 is Kontakt's instrument bus, which maps
+            // to IR bus `generic + 1` (IR bus 0 is Main).
             bus: (p.int("level_meter_group") == Some(-1))
                 .then(|| p.int("level_meter_generic"))
                 .flatten()
+                .filter(|&b| b >= 0)
+                .and_then(|b| b.checked_add(1))
                 .and_then(|b| u8::try_from(b).ok())
                 .filter(|&b| usize::from(b) < contra_protocol::BUSES),
         },
         ControlKind::FileSelector => ui::Kind::FileSelector {
             base_path: p.text("$CONTROL_PAR_BASEPATH").map(Into::into),
-            // $NI_FILE_TYPE_MIDI, _AUDIO, _ARRAY.
-            files: match p.int("$CONTROL_PAR_FILE_TYPE") {
-                Some(0) => ui::Files::Midi,
-                Some(1) => ui::Files::Audio,
-                Some(2) => ui::Files::Data,
-                _ => ui::Files::Any,
-            },
+            files: ui::Files::of_type(p.int("$CONTROL_PAR_FILE_TYPE").unwrap_or(0)),
             column_width: p
                 .int("$CONTROL_PAR_COLUMN_WIDTH")
                 .and_then(|n| u32::try_from(n).ok()),
+            tops: Vec::new(),
         },
         ControlKind::TextEdit => ui::Kind::TextEdit,
-        ControlKind::MouseArea => ui::Kind::MouseArea,
+        // $NI_DND_ACCEPT_NONE 0, _ONE 1, _MULTIPLE 512 (Kontakt 8 oracle).
+        ControlKind::MouseArea => ui::Kind::MouseArea {
+            takes: [
+                "$CONTROL_PAR_DND_ACCEPT_AUDIO",
+                "$CONTROL_PAR_DND_ACCEPT_MIDI",
+                "$CONTROL_PAR_DND_ACCEPT_ARRAY",
+            ]
+            .map(|par| p.int(par).and_then(|n| u16::try_from(n).ok()).unwrap_or(0)),
+            drag: p
+                .int("$CONTROL_PAR_RECEIVE_DRAG_EVENTS")
+                .is_some_and(|n| n != 0),
+        },
     };
     // Missing sizes stay 0: the renderer applies Kontakt's stock sizes.
-    let (width, height) = (p.int("$CONTROL_PAR_WIDTH"), p.int("$CONTROL_PAR_HEIGHT"));
+    // GRID_WIDTH and GRID_HEIGHT size in the grid's 92 by 21 cells
+    // (Kontakt 8 oracle, probe/grid.ksp: 3 by 2 cells read back 276 by 42).
+    let in_grid = |par: &str, cell: i32| p.int(par).map(|n| n * cell);
+    let width = p
+        .int("$CONTROL_PAR_WIDTH")
+        .or_else(|| in_grid("$CONTROL_PAR_GRID_WIDTH", 92));
+    let height = p
+        .int("$CONTROL_PAR_HEIGHT")
+        .or_else(|| in_grid("$CONTROL_PAR_GRID_HEIGHT", 21));
     let rect = ui::Rect::new(
         p.int("$CONTROL_PAR_POS_X").unwrap_or(0),
         p.int("$CONTROL_PAR_POS_Y").unwrap_or(0),
@@ -203,10 +234,26 @@ pub(super) fn widget(
     w.default_axes = [width.is_none(), height.is_none()];
     w.source_id = (id >= 0).then_some(id);
     w.active_index = p.int("$CONTROL_PAR_ACTIVE_INDEX");
+    // A meter shows 0 to 1000000 unless the script narrows or inverts it.
+    let range = ["$CONTROL_PAR_RANGE_MIN", "$CONTROL_PAR_RANGE_MAX"].map(|n| p.int(n));
+    w.meter_range = (range != [None; 2]).then(|| {
+        let [min, max] = range;
+        [min.unwrap_or(0), max.unwrap_or(1_000_000)]
+    });
     w.value = match &w.kind {
         ui::Kind::Table { cells, .. } => Some(ui::Value::Integers(
             cells.iter().map(|n| n.round() as i32).collect(),
         )),
+        // A pad's cursors, x then y each, as the script's real array holds them.
+        ui::Kind::Xy { .. } => array.map(|(base, len)| {
+            ui::Value::Reals(
+                (base..base + len)
+                    .map(|c| {
+                        f64::from_bits(engine.script_cell_in(slot, c as usize).unwrap_or(0) as u64)
+                    })
+                    .collect(),
+            )
+        }),
         _ => look.value.map(|v| ui::Value::Integer(v as i32)),
     };
     if matches!(kind, ControlKind::Waveform | ControlKind::Wavetable) {
@@ -216,20 +263,48 @@ pub(super) fn widget(
             flags: p.int("wf_flags").unwrap_or(0) as u32,
             cursor_us: p.int("wf_cursor").map_or(0, i64::from),
             table: vec![],
-            highlighted: None,
-            midi_start_note: 60,
+            // set_ui_wf_property: one highlighted slice (-1 none) and the
+            // MIDI drag's first note, 60 until set (the wf_props probe).
+            highlighted: p.int("wf_highlight").and_then(|v| u32::try_from(v).ok()),
+            midi_start_note: p.int("wf_drag_note").map_or(60, |v| v.clamp(0, 127) as u8),
             peaks: vec![],
             length_us: 0,
+            // Modes 2 (X-ray) and 3 (X-ray filled) draw alike (probe/wave.ksp).
+            xray: p.symbol("$CONTROL_PAR_WF_VIS_MODE").is_some_and(|s| {
+                ["$NI_WF_VIS_MODE_2", "$NI_WF_VIS_MODE_3"]
+                    .iter()
+                    .any(|m| s.eq_ignore_ascii_case(m))
+            }),
+            density: vec![],
+            frames: vec![],
+            frame: 0,
+            alpha: [
+                "$CONTROL_PAR_BG_ALPHA",
+                "$CONTROL_PAR_WAVE_ALPHA",
+                "$CONTROL_PAR_WAVE_END_ALPHA",
+                "$CONTROL_PAR_WAVETABLE_ALPHA",
+                "$CONTROL_PAR_WAVETABLE_END_ALPHA",
+            ]
+            .map(|n| p.int(n).map(|a| a.clamp(0, 255) as u8)),
         });
     }
     w.z = p.int("$CONTROL_PAR_Z_LAYER").unwrap_or(0);
     let hide = p.int("$CONTROL_PAR_HIDE").unwrap_or(0);
     w.hidden = hide & HIDE_WHOLE_CONTROL != 0;
-    // move_control(x, y) places on Kontakt's grid; (0, 0) hides.
-    if let (Some(column), Some(row)) = (p.int("grid_x"), p.int("grid_y")) {
+    // move_control(x, y) places on Kontakt's grid; (0, 0) hides. A subsequent
+    // pixel move (`move_control_px` / `$CONTROL_PAR_POS_X`/`_Y`) keeps the grid
+    // cells for readback but positions the widget at the pixel coordinates.
+    if let (Some(column), Some(row)) = (p.int("$CONTROL_PAR_GRID_X"), p.int("$CONTROL_PAR_GRID_Y"))
+    {
         match (u32::try_from(column), u32::try_from(row)) {
             (Ok(column @ 1..), Ok(row @ 1..)) => {
-                w.placement = ui::Placement::Grid { column, row };
+                let grid_x = (column as i32 - 1).saturating_mul(92);
+                let grid_y = (row as i32 - 1).saturating_mul(21);
+                let moved_px = p.int("$CONTROL_PAR_POS_X").is_some_and(|x| x != grid_x)
+                    || p.int("$CONTROL_PAR_POS_Y").is_some_and(|y| y != grid_y);
+                if !moved_px {
+                    w.placement = ui::Placement::Grid { column, row };
+                }
             }
             _ => w.hidden = true,
         }
@@ -246,18 +321,23 @@ pub(super) fn widget(
     w.activate_on_press = matches!(kind, ControlKind::Switch);
     w.value_y = p.int("$CONTROL_PAR_VALUEPOS_Y");
     w.value_text = p.text("$CONTROL_PAR_LABEL").map(Into::into);
-    // Kontakt 8's drags, measured (scratch/laneJ/drag/FACTS.md): a knob
-    // sweeps in 350 points up, ignoring MOUSE_BEHAVIOUR; a slider in 172,
-    // or 1000 / |MOUSE_BEHAVIOUR| of its picture along the sign's axis; a
-    // value edit 4 points a unit, up. Each runs its callback again on release.
+    // Kontakt 8's drags, measured in 150 % screen pixels and held in page
+    // points (the constants above): a knob sweeps in 350 px up, ignoring
+    // MOUSE_BEHAVIOUR; a slider in 172 px, or 2000 / |MOUSE_BEHAVIOUR| lengths of its
+    // picture along the sign's axis; a value edit in 250 points (100 %), up. Each runs
+    // its callback again on release.
     // ponytail: 172 measured on the stock skin only; a picture may scale it.
-    let behaviour = p.int("$CONTROL_PAR_MOUSE_BEHAVIOUR").filter(|&m| m != 0);
+    // A slider set to 0 sweeps in no travel at all: any move takes it to
+    // an end (the same page: a drag of 30 took 0 to its top, 100).
+    let behaviour = p.int("$CONTROL_PAR_MOUSE_BEHAVIOUR");
     let sweep = match kind {
         ControlKind::Knob => Some(ui::Sweep::Points(KNOB_SWEEP)),
-        ControlKind::Slider => Some(behaviour.map_or(ui::Sweep::Points(SLIDER_SWEEP), |m| {
-            ui::Sweep::Lengths(BEHAVIOUR_PER_LENGTH / f64::from(m.unsigned_abs()))
-        })),
-        ControlKind::ValueEdit => Some(ui::Sweep::PerUnit(VALUE_EDIT_PER_UNIT)),
+        ControlKind::Slider => Some(match behaviour {
+            None => ui::Sweep::Points(SLIDER_SWEEP),
+            Some(0) => ui::Sweep::Points(0.),
+            Some(m) => ui::Sweep::Lengths(BEHAVIOUR_PER_LENGTH / f64::from(m.unsigned_abs())),
+        }),
+        ControlKind::ValueEdit => Some(ui::Sweep::Points(VALUE_EDIT_SWEEP)),
         _ => None,
     };
     w.drag = sweep.map(|sweep| ui::Drag {
@@ -293,6 +373,16 @@ pub(super) fn widget(
         },
         Into::into,
     );
+    // Kontakt's label tabs advance without drawing a missing-glyph box: one
+    // space in the 9 px pixel font's family, about two in the others (the
+    // reference 8.13, tools/ksp-ui tables page: 3 px in font 0, 5 px in 13).
+    if kind == ControlKind::Label && w.text.contains('\t') {
+        let pixel = matches!(
+            p.int("$CONTROL_PAR_FONT_TYPE"),
+            None | Some(0 | 2 | 3 | 4 | 6 | 8 | 9 | 10 | 11 | 15 | 26)
+        );
+        w.text = w.text.replace('\t', if pixel { " " } else { "  " });
+    }
     // A text edit shows its variable once the script or the user wrote it.
     if let Cells::Text { base, .. } = cells
         && let Some(text) = engine
@@ -300,6 +390,10 @@ pub(super) fn widget(
             .filter(|t| !t.is_empty())
     {
         w.text = text.into();
+    }
+    // A file selector shows the file `FILEPATH` names, or the last picked.
+    if kind == ControlKind::FileSelector {
+        w.text = p.text("$CONTROL_PAR_FILEPATH").unwrap_or_default().into();
     }
     w.tooltip = p.text("$CONTROL_PAR_HELP").unwrap_or_default().into();
     w.automation = ui::Automation {
@@ -311,14 +405,45 @@ pub(super) fn widget(
             .and_then(|n| u32::try_from(n).ok()),
     };
     let font = p.int("$CONTROL_PAR_FONT_TYPE");
-    // Kontakt sets a label's words from the left and centres the rest
-    // (KSP manual: "Set and center text in labels").
+    // Kontakt sets a label's, a menu's, a button's and a switch's words from
+    // the left unless TEXT_ALIGNMENT says otherwise (the reference 8.13,
+    // tools/ksp-ui widgets and fields pages), and centres the rest.
     let align = p.int("$CONTROL_PAR_TEXT_ALIGNMENT");
     let set = align.is_some();
-    let align = align.unwrap_or(i32::from(kind != ControlKind::Label));
-    if font.is_some() || set {
-        let font = font.unwrap_or(0);
-        w.style = Some(bld.style(font, align, engine.font(slot, font)));
+    // A text edit too, in font 0's glyphs but #181818 ink when unset
+    // (Kontakt 8 oracle, probe/wave.ksp).
+    let left = matches!(
+        kind,
+        ControlKind::Label
+            | ControlKind::TextEdit
+            | ControlKind::Menu
+            | ControlKind::Button
+            | ControlKind::Switch
+    );
+    let align = align.unwrap_or(i32::from(!left));
+    if font.is_some() || set || kind == ControlKind::TextEdit {
+        let style = bld.style(
+            font.unwrap_or(0),
+            align,
+            engine.font(slot, font.unwrap_or(0)),
+        );
+        w.style = Some(match (kind, font) {
+            (ControlKind::TextEdit, None) => {
+                let mut ink = bld.ui.styles.get(style.0).cloned();
+                if let Some(s) = ink.as_mut() {
+                    s.color = ui::Rgba::rgb(0x18_1818);
+                }
+                ink.map_or(style, |s| {
+                    let styles = &mut bld.ui.styles;
+                    let at = styles.iter().position(|t| *t == s).unwrap_or_else(|| {
+                        styles.push(s);
+                        styles.len() - 1
+                    });
+                    ui::StyleRef(at)
+                })
+            }
+            _ => style,
+        });
     }
     for (style, par) in w.state_styles.iter_mut().zip(STATE_FONTS) {
         *style = p
@@ -338,6 +463,13 @@ pub(super) fn widget(
             _ => ui::Role::Background,
         };
         let mut image = ui::ImageUse::new(asset, role);
+        // A button or switch picture, of any frame count, sits one pixel
+        // right and down inside its face (probed in Kontakt 8 at 100 % and 150 %)
+        // and uses Kontakt's 6-state interactive strip layout.
+        if matches!(kind, ControlKind::Button | ControlKind::Switch) {
+            image.inset = [1.0, 1.0];
+            image.strip_mode = ui::StripMode::SixStateKontakt;
+        }
         // KSP: PICTURE_STATE picks the frame of a label, table, value edit
         // or XY pad only. Any other control's value picks its frame; read for
         // all, an unset 0 pinned every knob and switch to its first frame.
@@ -349,7 +481,35 @@ pub(super) fn widget(
             .int("$CONTROL_PAR_PICTURE_STATE")
             .filter(|_| fixed)
             .and_then(|f| u32::try_from(f).ok());
+        if let Some(f) = image.frame {
+            image.strip_mode = ui::StripMode::Fixed(f);
+        }
         w.images.push(image);
+    }
+    // Cursor pictures: an XY pad gets one per cursor (`set_control_par_str_arr`,
+    // or a plain `set_control_par_str` for cursor 0); buttons and switches can
+    // also carry a hover/cursor picture (`$CONTROL_PAR_CURSOR_PICTURE`).
+    match w.kind {
+        ui::Kind::Xy { cursors, .. } => {
+            for i in 0..cursors {
+                let own = p.entry("$CONTROL_PAR_CURSOR_PICTURE", i as i32);
+                let name = own.or_else(|| p.text("$CONTROL_PAR_CURSOR_PICTURE").filter(|_| i == 0));
+                if let Some(asset) = name.and_then(|n| bld.asset(n)) {
+                    let mut cursor = ui::ImageUse::new(asset, ui::Role::Handle);
+                    cursor.part = i;
+                    w.images.push(cursor);
+                }
+            }
+        }
+        ui::Kind::Button { .. } | ui::Kind::Switch => {
+            if let Some(asset) = p
+                .text("$CONTROL_PAR_CURSOR_PICTURE")
+                .and_then(|n| bld.asset(n))
+            {
+                w.images.push(ui::ImageUse::new(asset, ui::Role::Handle));
+            }
+        }
+        _ => {}
     }
     w
 }

@@ -1,15 +1,15 @@
 //! Filters whose 0..=1 cutoff and resonance knobs follow a control clock
-//! (Kontakt 8's `0x140ae9f90`): in 32-frame segments, carried across calls,
+//! (reference [ref]): in 32-frame segments, carried across calls,
 //! the cutoff steps at most `clamp(1/(31·r + 4), 1/35, 1/4)` toward its
 //! knob (`r` the resonance at the call's start) and the resonance moves
 //! 0.015 of the way while either is more than 1e-4 off. A still call runs in
 //! one piece; the first snaps to the knobs.
 //!
 //! The kernels: four first-order allpasses around up to 0.85 of feedback,
-//! mixed half and half with the input (setter `0x14095d770`, kernel
-//! `0x140909810`); or two formant sections in parallel, the low one warped
+//! mixed half and half with the input (setter [ref], kernel
+//! [ref]); or two formant sections in parallel, the low one warped
 //! down to unit gain at DC and the high one mirrored to unit gain at Nyquist
-//! (setters `0x14095dd00` and `0x14095e250`, kernel `0x140914a20`).
+//! (setters [ref], kernel [ref]).
 
 /// Frames per clock segment.
 const TICK: usize = 32;
@@ -163,32 +163,74 @@ impl Clocked {
     }
 
     fn run(&mut self, io: &mut [[f32; 2]]) {
-        let law = self.law;
-        for frame in io.iter_mut() {
-            for (v, st) in frame.iter_mut().zip(&mut self.state) {
-                *v = match law {
-                    Law::Allpass { a, feedback } => {
-                        let [xs, ys] = st;
-                        let mut stage = feedback * ys[3] + *v;
-                        for (x, y) in xs.iter_mut().zip(ys.iter_mut()) {
-                            let out = (stage + *y) * a - *x;
-                            *x = stage;
-                            *y = out;
-                            stage = out;
-                        }
-                        (stage + *v) * 0.5
-                    }
-                    Law::Vowel(sections) => {
-                        let mut sum = 0.0;
-                        for (c, s) in sections.iter().zip(st.iter_mut()) {
-                            let [x1, x2, y1, y2] = *s;
-                            let y = c.c1 * y1 + c.c2 * y2 + c.b2 * x2 + c.b1 * x1 + c.b0 * *v;
-                            *s = [*v, x1, y, y1];
-                            sum += y;
-                        }
-                        sum
-                    }
-                };
+        if io.is_empty() {
+            return;
+        }
+        if self.state.iter().flatten().flatten().all(|&v| v == 0.0)
+            && io.iter().all(|f| f[0] == 0.0 && f[1] == 0.0)
+        {
+            return;
+        }
+        #[inline(always)]
+        fn tick_sec(c: Section, s: &mut [f32; 4], x: f32) -> f32 {
+            let y =
+                c.b0.algebraic_mul(x)
+                    .algebraic_add(c.b1.algebraic_mul(s[0]))
+                    .algebraic_add(c.b2.algebraic_mul(s[1]))
+                    .algebraic_add(c.c1.algebraic_mul(s[2]))
+                    .algebraic_add(c.c2.algebraic_mul(s[3]));
+            *s = [x, s[0], y, s[2]];
+            y
+        }
+        match self.law {
+            Law::Allpass { a, feedback } => {
+                let [
+                    [
+                        [mut lx0, mut lx1, mut lx2, mut lx3],
+                        [mut ly0, mut ly1, mut ly2, mut ly3],
+                    ],
+                    [
+                        [mut rx0, mut rx1, mut rx2, mut rx3],
+                        [mut ry0, mut ry1, mut ry2, mut ry3],
+                    ],
+                ] = self.state;
+                for frame in io.iter_mut() {
+                    let (vl, vr) = (frame[0], frame[1]);
+                    let sl0 = feedback.algebraic_mul(ly3).algebraic_add(vl);
+                    let sr0 = feedback.algebraic_mul(ry3).algebraic_add(vr);
+
+                    let ol0 = a.algebraic_mul(sl0.algebraic_add(ly0)) - lx0;
+                    let or0 = a.algebraic_mul(sr0.algebraic_add(ry0)) - rx0;
+                    (lx0, ly0, rx0, ry0) = (sl0, ol0, sr0, or0);
+
+                    let ol1 = a.algebraic_mul(ol0.algebraic_add(ly1)) - lx1;
+                    let or1 = a.algebraic_mul(or0.algebraic_add(ry1)) - rx1;
+                    (lx1, ly1, rx1, ry1) = (ol0, ol1, or0, or1);
+
+                    let ol2 = a.algebraic_mul(ol1.algebraic_add(ly2)) - lx2;
+                    let or2 = a.algebraic_mul(or1.algebraic_add(ry2)) - rx2;
+                    (lx2, ly2, rx2, ry2) = (ol1, ol2, or1, or2);
+
+                    let ol3 = a.algebraic_mul(ol2.algebraic_add(ly3)) - lx3;
+                    let or3 = a.algebraic_mul(or2.algebraic_add(ry3)) - rx3;
+                    (lx3, ly3, rx3, ry3) = (ol2, ol3, or2, or3);
+
+                    frame[0] = (ol3 + vl).algebraic_mul(0.5);
+                    frame[1] = (or3 + vr).algebraic_mul(0.5);
+                }
+                self.state = [
+                    [[lx0, lx1, lx2, lx3], [ly0, ly1, ly2, ly3]],
+                    [[rx0, rx1, rx2, rx3], [ry0, ry1, ry2, ry3]],
+                ];
+            }
+            Law::Vowel([c0, c1]) => {
+                let [[mut l0, mut l1], [mut r0, mut r1]] = self.state;
+                for frame in io.iter_mut() {
+                    let (vl, vr) = (frame[0], frame[1]);
+                    frame[0] = tick_sec(c0, &mut l0, vl) + tick_sec(c1, &mut l1, vl);
+                    frame[1] = tick_sec(c0, &mut r0, vr) + tick_sec(c1, &mut r1, vr);
+                }
+                self.state = [[l0, l1], [r0, r1]];
             }
         }
         for v in self.state.as_flattened_mut().as_flattened_mut() {
@@ -205,7 +247,7 @@ fn clamp01(v: f32) -> f32 {
 
 /// The allpass coefficient `(1 − f)/(1 + f)` with
 /// `f = 0.0543·(e − 1)·0.33 + 0.02`, `e` the series of `e^(3c)` through its sixth power; feedback
-/// `0.85·r`. Kontakt's `f` ignores the rate (its corner follows the host's);
+/// `0.85·r`. The reference `f` ignores the rate (its corner follows the host's);
 /// here it is held at its 48 kHz corner.
 fn allpass(cutoff: f32, resonance: f32, scale: f32) -> Law {
     let p = clamp01(cutoff);

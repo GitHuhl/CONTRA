@@ -9,10 +9,11 @@ publish = false
 workspace = true
 
 [dependencies]
-contra-ui-model = {path = "../../model/ui-model"}
-contra-ui-pictures = {path = "../ui-pictures"}
-mui = {workspace = true}
+contra-library = { path = "../library" }
+contra-ui-model = { path = "../../model/ui-model" }
+contra-ui-pictures = { path = "../ui-pictures" }
+morf = { workspace = true }
 
 [dev-dependencies]
-mui-headless = {workspace = true}
+morf-headless = { workspace = true }
 png = "0.18"

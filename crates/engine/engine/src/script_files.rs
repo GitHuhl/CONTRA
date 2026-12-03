@@ -25,6 +25,10 @@ impl Engine {
 
     /// `r` failed: `on async_complete` says so, and a pick reads cancelled.
     fn refused(&mut self, r: &FileRequest) {
+        // A navigation has no async id: dropped, nothing follows.
+        if r.navigate.is_some() {
+            return;
+        }
         if r.len == 0 && self.picked.len() < FILES {
             self.picked.push((r.slot, r.id, None));
         }
@@ -52,6 +56,9 @@ impl Engine {
     /// the room is reserved) for the control side to write. Then, once the
     /// load landed or the save was written, `on async_complete` follows.
     pub fn file_done(&mut self, reply: &mut FileReply) {
+        if self.midi_file_done(reply) || self.detect_done(reply) {
+            return;
+        }
         let r = reply.request;
         // A pick of a name alone (no array): the script reads the answer.
         if r.len == 0 {

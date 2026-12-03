@@ -36,46 +36,53 @@ pub fn skreamer(tone: f32, drive: f32, bass: f32, bright: f32, mix: f32) -> ir::
         drive: table(199.315_67 * drive + 1_550.795_7) * 4.0,
         mix: table(398.631_35 * mix + 1_070.444_8) * 0.5,
         level: 0.447,
-        curve: &CURVE,
+        curve: std::borrow::Cow::Borrowed(CURVE.as_slice()),
     })
 }
 
 /// The saved record's knobs as a script moves them: every move rebuilds
 /// the overdrive from all five through [`skreamer`].
+/// Single-encoding module descriptor for Skreamer (`0x21`).
+pub static MODULE: crate::module::Module = crate::module::Module {
+    id: crate::module::ids::SKREAMER,
+    module_id: 0x21,
+    versions: (0, u32::MAX),
+    name: "Skreamer",
+    script_type: 21,
+    mix: crate::module::MixMode::OwnMix,
+    knobs: &[
+        ir::SlotKnob::Knob(0),
+        ir::SlotKnob::Knob(1),
+        ir::SlotKnob::Knob(2),
+        ir::SlotKnob::Knob(3),
+        ir::SlotKnob::Mix,
+    ],
+    build: |p| {
+        let [tone, drive, bass, bright, mix] = *p else {
+            return None;
+        };
+        Some(skreamer(tone, drive, bass, bright, mix))
+    },
+};
+
 pub fn model(public: &[u8]) -> Option<ir::KnobModel> {
-    use ir::SlotKnob::{Knob, Mix};
-    let saved = (0..5)
-        .map(|i| {
-            Some(f32::from_le_bytes(
-                public.get(4 * i..4 * i + 4)?.try_into().ok()?,
-            ))
-        })
-        .collect::<Option<Box<[f32]>>>()?;
-    Some(ir::KnobModel {
-        knobs: [Knob(0), Knob(1), Knob(2), Knob(3), Mix].into(),
-        saved,
-        build: |p| {
-            let [tone, drive, bass, bright, mix] = *p else {
-                return None;
-            };
-            Some(skreamer(tone, drive, bass, bright, mix))
-        },
-    })
+    let saved: [f32; 5] = crate::module::Cursor::new(public).f32_array()?;
+    Some(MODULE.knob_model(&saved))
 }
 
-/// The KSP names of [`model`]'s knobs. Each is the record's field as set
-/// (bindings table `fx_dynamics_dist_tape.tsv`); Kontakt 8.13.1 displays
-/// each as 0..100 % in a straight line (sweep `sk-tp-sweep/sweep.tsv`).
+/// The KSP names of [`model`]'s knobs.
 pub fn rows() -> [(&'static str, ir::KnobTarget, ir::Law); 5] {
-    use ir::KnobTarget::Slot;
-    use ir::SlotKnob::{Knob, Mix};
-    let unit = || ir::Law::Linear { lo: 0.0, hi: 1.0 };
+    use crate::module::{UNIT_LAW, knob_row};
     [
-        ("$ENGINE_PAR_SK_TONE", Slot(Knob(0)), unit()),
-        ("$ENGINE_PAR_SK_DRIVE", Slot(Knob(1)), unit()),
-        ("$ENGINE_PAR_SK_BASS", Slot(Knob(2)), unit()),
-        ("$ENGINE_PAR_SK_BRIGHT", Slot(Knob(3)), unit()),
-        ("$ENGINE_PAR_SK_MIX", Slot(Mix), unit()),
+        knob_row("$ENGINE_PAR_SK_TONE", 0, UNIT_LAW),
+        knob_row("$ENGINE_PAR_SK_DRIVE", 1, UNIT_LAW),
+        knob_row("$ENGINE_PAR_SK_BASS", 2, UNIT_LAW),
+        knob_row("$ENGINE_PAR_SK_BRIGHT", 3, UNIT_LAW),
+        (
+            "$ENGINE_PAR_SK_MIX",
+            ir::KnobTarget::Slot(ir::SlotKnob::Mix),
+            UNIT_LAW,
+        ),
     ]
 }
 
@@ -140,7 +147,7 @@ mod tests {
             .flat_map(|x| x.to_le_bytes())
             .collect();
         let model = model(&public).unwrap();
-        let drive = |p: &[f32]| match (model.build)(p) {
+        let drive = |p: &[f32]| match model.build(p) {
             Some(ir::EffectKind::Overdrive(o)) => o.drive,
             _ => panic!("an overdrive"),
         };

@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::OnceLock;
 
+use crate::CLAP_VERSION;
 use clap_sys::factory::preset_discovery::{
     CLAP_PRESET_DISCOVERY_IS_FACTORY_CONTENT, CLAP_PRESET_DISCOVERY_IS_USER_CONTENT,
     CLAP_PRESET_DISCOVERY_LOCATION_FILE, clap_preset_discovery_factory,
@@ -26,7 +27,6 @@ use clap_sys::factory::preset_discovery::{
     clap_preset_discovery_provider, clap_preset_discovery_provider_descriptor,
 };
 use clap_sys::universal_plugin_id::clap_universal_plugin_id;
-use clap_sys::version::CLAP_VERSION;
 
 use moose_core::export::PluginExport;
 use moose_core::presets::{PresetRef, PresetScope, read_preset_ref, user_preset_root};
@@ -49,6 +49,7 @@ pub unsafe fn set_plugin_path(plugin_path: *const c_char) {
     if plugin_path.is_null() {
         return;
     }
+    // SAFETY: `plugin_path` is non-null (checked above) and NUL-terminated per CLAP.
     let path = unsafe { CStr::from_ptr(plugin_path) };
     if let Ok(s) = path.to_str()
         && !s.is_empty()
@@ -89,6 +90,7 @@ struct ProviderDescHolder {
 // `CString`s above, which are immutable after construction; the
 // holder is only ever read once initialized.
 unsafe impl Send for ProviderDescHolder {}
+// SAFETY: Same as `Send`: the holder is immutable after initialisation and only read.
 unsafe impl Sync for ProviderDescHolder {}
 
 /// One per shared library, like every other CLAP static here - a
@@ -140,11 +142,18 @@ unsafe extern "C" fn factory_get_descriptor<P: PluginExport>(
     _factory: *const clap_preset_discovery_factory,
     index: u32,
 ) -> *const clap_preset_discovery_provider_descriptor {
-    if index == 0 {
-        &raw const provider_descriptor::<P>().desc
-    } else {
-        ptr::null()
-    }
+    run_extern_callback_with::<P, *const clap_preset_discovery_provider_descriptor>(
+        "CLAP",
+        "preset_factory_get_descriptor",
+        ptr::null(),
+        || {
+            if index == 0 {
+                &raw const provider_descriptor::<P>().desc
+            } else {
+                ptr::null()
+            }
+        },
+    )
 }
 
 /// Provider instance handed to the host. `provider` must stay the
@@ -160,33 +169,41 @@ unsafe extern "C" fn factory_create<P: PluginExport>(
     indexer: *const clap_preset_discovery_indexer,
     provider_id: *const c_char,
 ) -> *const clap_preset_discovery_provider {
-    if indexer.is_null() || provider_id.is_null() {
-        return ptr::null();
-    }
-    let requested = unsafe { CStr::from_ptr(provider_id) };
-    let ours = provider_descriptor::<P>();
-    // SAFETY: `desc.id` points into the holder's owned CString.
-    if requested != unsafe { CStr::from_ptr(ours.desc.id) } {
-        return ptr::null();
-    }
+    run_extern_callback_with::<P, *const clap_preset_discovery_provider>(
+        "CLAP",
+        "preset_factory_create",
+        ptr::null(),
+        || {
+            if indexer.is_null() || provider_id.is_null() {
+                return ptr::null();
+            }
+            // SAFETY: `provider_id` is non-null (checked above) and NUL-terminated per CLAP.
+            let requested = unsafe { CStr::from_ptr(provider_id) };
+            let ours = provider_descriptor::<P>();
+            // SAFETY: `desc.id` points into the holder's owned CString.
+            if requested != unsafe { CStr::from_ptr(ours.desc.id) } {
+                return ptr::null();
+            }
 
-    let handle = Box::new(ProviderHandle {
-        provider: clap_preset_discovery_provider {
-            desc: &raw const ours.desc,
-            provider_data: ptr::null_mut(),
-            init: Some(provider_init::<P>),
-            destroy: Some(provider_destroy),
-            get_metadata: Some(provider_get_metadata::<P>),
-            get_extension: Some(provider_get_extension),
+            let handle = Box::new(ProviderHandle {
+                provider: clap_preset_discovery_provider {
+                    desc: &raw const ours.desc,
+                    provider_data: ptr::null_mut(),
+                    init: Some(provider_init::<P>),
+                    destroy: Some(provider_destroy),
+                    get_metadata: Some(provider_get_metadata::<P>),
+                    get_extension: Some(provider_get_extension),
+                },
+                indexer,
+            });
+            let raw = Box::into_raw(handle);
+            // SAFETY: `raw` is the freshly leaked allocation above.
+            unsafe {
+                (*raw).provider.provider_data = raw.cast::<c_void>();
+            }
+            raw.cast::<clap_preset_discovery_provider>()
         },
-        indexer,
-    });
-    let raw = Box::into_raw(handle);
-    // SAFETY: `raw` is the freshly leaked allocation above.
-    unsafe {
-        (*raw).provider.provider_data = raw.cast::<c_void>();
-    }
-    raw.cast::<clap_preset_discovery_provider>()
+    )
 }
 
 unsafe extern "C" fn provider_init<P: PluginExport>(
@@ -196,9 +213,13 @@ unsafe extern "C" fn provider_init<P: PluginExport>(
     // `P::info()`; firewall so a panic degrades to "init failed" instead of
     // unwinding across this `extern "C"` boundary and aborting the host.
     run_extern_callback_with::<P, bool>("CLAP", "preset_provider_init", false, || {
+        // SAFETY: `provider` is null or the `clap_preset_discovery_provider` we allocated, whose
+        // first field is `ProviderHandle`'s; `as_ref` maps null to `None`.
         let Some(handle) = (unsafe { provider.cast::<ProviderHandle>().as_ref() }) else {
             return false;
         };
+        // SAFETY: `handle.indexer` is null or the host's indexer, which outlives the provider;
+        // `as_ref` maps null to `None`.
         let indexer = unsafe { handle.indexer.as_ref() };
         let Some(indexer) = indexer else {
             return false;
@@ -213,6 +234,8 @@ unsafe extern "C" fn provider_init<P: PluginExport>(
                 description: description.as_ptr(),
                 file_extension: extension.as_ptr(),
             };
+            // SAFETY: `handle.indexer` is the live host indexer, and `filetype` and its strings are
+            // locals that outlive the call.
             if !unsafe { declare_filetype(handle.indexer, &raw const filetype) } {
                 return false;
             }
@@ -282,14 +305,18 @@ fn declare_dir(
         kind: CLAP_PRESET_DISCOVERY_LOCATION_FILE,
         location: location.as_ptr(),
     };
+    // SAFETY: `indexer` is the live host indexer, and `loc` and its strings are locals that outlive
+    // the call.
     unsafe { declare_location(indexer, &raw const loc) }
 }
 
 unsafe extern "C" fn provider_destroy(provider: *const clap_preset_discovery_provider) {
     if !provider.is_null() {
-        // SAFETY: `provider` is the `Box<ProviderHandle>` leaked in
-        // `factory_create` (provider is the first, repr(C) field).
-        drop(unsafe { Box::from_raw(provider.cast_mut().cast::<ProviderHandle>()) });
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: `provider` is the `Box<ProviderHandle>` leaked in
+            // `factory_create` (provider is the first, repr(C) field).
+            drop(unsafe { Box::from_raw(provider.cast_mut().cast::<ProviderHandle>()) });
+        }));
     }
 }
 
@@ -317,10 +344,12 @@ unsafe extern "C" fn provider_get_metadata<P: PluginExport>(
         {
             return false;
         }
+        // SAFETY: `location` is non-null (checked above) and NUL-terminated per CLAP.
         let Ok(location) = (unsafe { CStr::from_ptr(location) }).to_str() else {
             return false;
         };
         let path = Path::new(location);
+        // SAFETY: `metadata_receiver` is non-null (checked above) and live for this call.
         let receiver = unsafe { &*metadata_receiver };
         let info = P::info();
 
@@ -380,6 +409,8 @@ fn report_preset<P: PluginExport>(
         return true; // skip this preset, keep scanning
     };
     let load_key = CString::new(preset.uuid.as_str()).unwrap_or_default();
+    // SAFETY: `receiver_ptr` is the live receiver, and both C strings are locals that outlive the
+    // call.
     if !unsafe { begin_preset(receiver_ptr, name.as_ptr(), load_key.as_ptr()) } {
         // Host not interested in this preset; keep going.
         return true;
@@ -392,18 +423,22 @@ fn report_preset<P: PluginExport>(
                 abi: c"clap".as_ptr(),
                 id: id.as_ptr(),
             };
+            // SAFETY: `receiver_ptr` is the live receiver, and `universal` and its strings are
+            // locals that outlive the call.
             unsafe { add_plugin_id(receiver_ptr, &raw const universal) };
         }
     }
     if let (Some(add_creator), Some(author)) = (receiver.add_creator, preset.author.as_deref())
         && let Ok(author) = CString::new(author)
     {
+        // SAFETY: `receiver_ptr` is the live receiver, and `author` outlives the call.
         unsafe { add_creator(receiver_ptr, author.as_ptr()) };
     }
     if let (Some(set_description), Some(comment)) =
         (receiver.set_description, preset.comment.as_deref())
         && let Ok(comment) = CString::new(comment)
     {
+        // SAFETY: `receiver_ptr` is the live receiver, and `comment` outlives the call.
         unsafe { set_description(receiver_ptr, comment.as_ptr()) };
     }
     true

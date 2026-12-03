@@ -2,7 +2,7 @@
 //! placement, grid page heights and stock control sizes, and a picture's
 //! own size on the axes it does not stretch (ported from v2's `ir_view`).
 
-use contra_ui_model::{AssetKind, Interface, Kind, Orientation, Placement, Role};
+use contra_ui_model::{AssetKind, Interface, Kind, Orientation, PictureSizing, Placement, Role};
 
 /// Kontakt's layout grid (`move_control`): column and row pitch, and the
 /// first cell's corner; `set_ui_height` rows are [`GRID_ROW_HEIGHT`] tall.
@@ -10,11 +10,15 @@ const GRID: (i32, i32, i32, i32) = (92, 21, 66, 2);
 const GRID_ROW_HEIGHT: u32 = 68;
 
 /// A widget's size where its source left it to the host: Kontakt's stock sizes.
-// KSP stock sizes.
+// ponytail: KSP stock sizes for every source; per-source tables once Falcon UIs arrive.
 fn default_size(kind: &Kind) -> (u32, u32) {
     match kind {
         Kind::Knob { .. } => (85, 52),
-        Kind::Table { .. } | Kind::Xy { .. } | Kind::MouseArea => (92, 92),
+        // An unsized table draws 87 by 18 (Kontakt 8 oracle, tools/ksp-ui data page).
+        Kind::Table { .. } => (87, 18),
+        Kind::MouseArea { .. } => (92, 92),
+        // Drawn 87 by 30 (it reports 87 by 18; Kontakt 8 oracle, probe/xy.ksp).
+        Kind::Xy { .. } => (87, 30),
         Kind::Waveform | Kind::Wavetable { .. } => (184, 92),
         Kind::FileSelector { .. } => (184, 184),
         Kind::LevelMeter {
@@ -69,6 +73,9 @@ pub fn resolve(tree: &mut Interface, changed: impl IntoIterator<Item = usize>) {
             w.auto_size = false;
             w.default_axes = [false; 2];
         }
+        if tree.picture_sizing == PictureSizing::PreserveAuthoredRect {
+            continue;
+        }
         let meta = w
             .images
             .iter()
@@ -77,7 +84,9 @@ pub fn resolve(tree: &mut Interface, changed: impl IntoIterator<Item = usize>) {
                 AssetKind::Image(m) => m.size.map(|s| (s, m.stretch)),
                 AssetKind::BitmapFont | AssetKind::TrueTypeFont => None,
             });
-        if let Some((size, stretch)) = meta {
+        // An XY pad keeps its own size over a smaller picture: its cursors
+        // travel the whole pad (Kontakt 8 oracle, probe/xy2.ksp).
+        if let Some((size, stretch)) = meta.filter(|_| !matches!(w.kind, Kind::Xy { .. })) {
             if !stretch[0] && !label_bounds[0] {
                 w.rect.width = size.width;
             }

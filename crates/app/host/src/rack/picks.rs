@@ -159,8 +159,10 @@ impl Rack {
                         ints: Vec::new(),
                         texts: Vec::new(),
                         written: None,
+                        midi: None,
+                        detected: None,
                     },
-                    _ => answer(self.saves.as_deref(), request),
+                    _ => answer(self.saves.as_deref(), None, request),
                 }
             }
             // Cancelled, or a path too long to name: the request fails.
@@ -170,6 +172,8 @@ impl Rack {
                 ints: Vec::new(),
                 texts: Vec::new(),
                 written: request.save.then_some(false),
+                midi: None,
+                detected: None,
             },
         };
         self.send(Command::File {

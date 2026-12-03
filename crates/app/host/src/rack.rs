@@ -4,17 +4,19 @@
 //! and only renders. They share nothing but the protocol's rings and cells,
 //! so no lock is reachable from audio.
 
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 
 use contra_engine::{EffectRequest, Engine, Prepared};
-
-use crate::persist::Capture;
-use crate::view::Interfaces;
 pub use contra_engine::{Event, HostNote, HostPattern, NoteExpression, Plan, RenderMode, ir};
 use contra_protocol::{MAX_PARTS, MeterCells, Meters, Ring, StatCells, Stats};
 pub use contra_stream::{Store, StoreConfig};
 use contra_ui_model::UiModifiers;
+
+use crate::persist::Capture;
+use crate::view::Interfaces;
 pub(crate) use files::DiskFiles;
 pub use files::user_saves;
 pub use picks::Pick;
@@ -23,6 +25,7 @@ mod audio;
 mod command;
 mod files;
 mod hold;
+pub(crate) mod loader;
 mod macros;
 mod named;
 mod native;
@@ -35,9 +38,7 @@ pub use command::Command;
 pub use hold::{HOLD_STEPS, Hold};
 pub use macros::{Control, MACROS, MacroTarget, STEPS, Scale};
 
-/// A part's attack delays as auto-align measured them, by velocity range
-/// in rising order: its top velocity, then how late a first note and a
-/// legato sound, in ms after the note-on (`None` where nothing was measured).
+/// A part's attack delays as auto-align measured them, by velocity range.
 pub type Delays = Vec<(u8, Option<f32>, Option<f32>)>;
 
 /// Stereo outputs a rack renders: one pair per part at most.
@@ -46,9 +47,9 @@ pub const OUTPUTS: usize = MAX_PARTS;
 /// How a part sounds in the rack.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Mix {
-    /// MIDI channel 1..=16 it listens on, or 0 for every channel.
+    /// Kontakt port/channel `1..=64` (A1..D16), or `0` for omni.
     pub channel: u8,
-    /// The stereo output pair it plays into, from 0.
+    /// Stereo output pair from 0.
     pub output: u8,
     /// Linear gain, and pan from -1 (left) to 1.
     pub gain: f32,
@@ -72,109 +73,184 @@ pub struct Channels {
     pub commands: Ring<Command>,
     pub retired: Ring<Box<Engine>>,
     pub captured: Ring<Box<Capture>>,
-    /// Parts' engines lent for a recall ([`Command::Recall`]).
     pub recalled: Ring<Box<command::Recalling>>,
-    /// Effect types the parts' scripts asked for: (part, its load, request).
     pub requests: Ring<(usize, u64, EffectRequest)>,
-    /// Array files the parts' scripts asked for: (part, its load, request).
     pub files: Ring<(usize, u64, contra_engine::files::FileRequest)>,
-    /// Answered file requests, by part and load: a save's values to write,
-    /// the rest to free.
     pub filed: Ring<(usize, u64, Box<contra_engine::files::FileReply>)>,
-    /// Zone edits scripts made, and plans swapped out to free here.
     pub zones: requests::ZoneRings,
-    /// Purged groups scripts asked to load: (part, its load, request).
     pub unpurges: Ring<(usize, u64, contra_engine::Unpurge)>,
-    /// Effect units swapped out, to free on the control side.
     pub units: Ring<Box<Option<Prepared>>>,
-    /// Sound edits' emptied boxes ([`Command::Sound`]), to free here.
     pub sounds: Ring<Box<Option<(usize, ir::Effect)>>>,
-    /// Typed texts the audio side wrote ([`Command::ControlText`]), to free here.
     pub typed: Ring<Box<contra_engine::Text>>,
-    /// Interface reads filled on the audio side ([`Command::Look`]).
     pub looks: Ring<Box<crate::view::LookFrame>>,
     pub meters: MeterCells,
     pub stats: StatCells,
+    pub ui_epochs: [AtomicU64; MAX_PARTS],
+    pub persist_epochs: [AtomicU64; MAX_PARTS],
+    pub wake_tick: AtomicBool,
 }
 
 /// A loaded part as the control thread knows it.
 pub struct Part {
-    /// The instrument file, or None for one built in memory.
     pub path: Option<PathBuf>,
-    /// The instrument file its IR was read from (a snapshot's base
-    /// instrument): a preset of the same source recalls into this part.
     pub source: Option<PathBuf>,
-    /// What a recall does to its scripts, as they asked in `on init`.
     pub recall: contra_engine::Recall,
     pub name: String,
     pub diagnostics: Vec<ir::Diagnostic>,
-    /// By script slot, what its UI tree is built from.
     pub faces: Vec<Option<crate::ui::Face>>,
     pub mix: Mix,
     pub solo: bool,
     pub mute: bool,
+    /// Play only for the MIDI note length (force a click-free 0 release).
+    pub note_length: bool,
     pub script: ScriptState,
-    /// What the engine plays, to measure it again (auto-align); None for
-    /// an engine built elsewhere.
     pub plan: Option<Arc<Plan>>,
-    /// How late its notes sound, once auto-align measured it.
     pub delays: Option<Delays>,
-    /// Its library's interface, as `on init` left it.
     pub view: Option<crate::view::View>,
-    /// Each group's envelope and filters, as the editor edits them.
     pub sounds: crate::sound::Sounds,
-    /// Effect types its scripts loaded into slots after `on init`, as
-    /// (rack, slot, type); a reload puts them back before `on init`.
+    pub mixer: crate::mixer::Mixer,
     pub slot_types: Vec<(ir::RackAt, u8, u16)>,
-    /// Library responses its scripts loaded into convolutions after
-    /// `on init`, as (rack, slot, name); put back after the types.
     pub slot_responses: Vec<(ir::RackAt, u8, String)>,
-    /// The player changed one of its library's controls since its preset
-    /// loaded: what plays is no longer the preset as saved.
+    pub load_overrides: BTreeMap<String, String>,
     pub modified: bool,
-    /// What its script named lately ([`Rack::take_named`]).
     pub named: named::Named,
+    pub editor_state: crate::edit::PartEditorState,
+}
+
+impl Part {
+    /// What the player and its scripts changed in its slots and mixer
+    /// since it loaded, as a save or a restart puts them back.
+    #[must_use]
+    pub fn slots(&self) -> crate::state::LiveSlots {
+        crate::state::LiveSlots {
+            types: self.slot_types.clone(),
+            responses: self.slot_responses.clone(),
+            mixer: self.mixer.edits().to_vec(),
+        }
+    }
+
+    /// Sorted, disjoint inclusive key ranges this part's zones play now.
+    #[must_use]
+    pub fn played_keys(&self) -> Vec<(u8, u8)> {
+        let Some(plan) = self.plan.as_deref() else {
+            return vec![(0, 127)];
+        };
+        let mut keys: Vec<(u8, u8)> = plan
+            .zones
+            .iter()
+            .filter(|z| !z.keys.is_empty())
+            .map(|z| (*z.keys.start(), (*z.keys.end()).min(127)))
+            .collect();
+        keys.sort_unstable();
+        let mut out: Vec<(u8, u8)> = Vec::with_capacity(keys.len());
+        for (lo, hi) in keys {
+            match out.last_mut() {
+                Some(last) if lo <= last.1.saturating_add(1) => last.1 = last.1.max(hi),
+                _ => out.push((lo, hi)),
+            }
+        }
+        out
+    }
+
+    /// Actionable user-facing items (`Broken` and `Audible` diagnostics, first line each).
+    #[must_use]
+    pub fn needs(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for d in self
+            .diagnostics
+            .iter()
+            .filter(|d| matches!(d.impact, ir::Impact::Broken | ir::Impact::Audible))
+        {
+            let first = d.detail.lines().next().unwrap_or_default().trim();
+            let line = if first.is_empty() {
+                d.feature.clone()
+            } else {
+                format!("{}: {first}", d.feature)
+            };
+            if !out.contains(&line) {
+                out.push(line);
+            }
+        }
+        out
+    }
+
+    fn diagnostics_filtered(&self, part: usize, latent: bool) -> Vec<String> {
+        self.diagnostics
+            .iter()
+            .filter(|d| (d.impact == ir::Impact::Latent) == latent)
+            .map(|d| format_diagnostic(part, &self.name, d))
+            .collect()
+    }
+
+    /// Diagnostics visible in the default Report view (excludes `Latent`).
+    #[must_use]
+    pub fn visible_diagnostics(&self, part: usize) -> Vec<String> {
+        self.diagnostics_filtered(part, false)
+    }
+
+    /// Developer-only `Impact::Latent` diagnostics.
+    #[must_use]
+    pub fn latent_diagnostics(&self, part: usize) -> Vec<String> {
+        self.diagnostics_filtered(part, true)
+    }
+}
+
+fn format_diagnostic(part: usize, name: &str, d: &ir::Diagnostic) -> String {
+    let tag = match d.impact {
+        ir::Impact::Broken => "Broken",
+        ir::Impact::Audible => "Audible",
+        ir::Impact::Cosmetic => "Cosmetic",
+        ir::Impact::Latent => "Latent",
+    };
+    if d.detail.is_empty() {
+        format!("[{tag}] part {} ({name}): {}", part + 1, d.feature)
+    } else {
+        format!(
+            "[{tag}] part {} ({name}): {}: {}",
+            part + 1,
+            d.feature,
+            d.detail
+        )
+    }
 }
 
 /// What the rack keeps to save a part's scripts.
 #[derive(Default)]
 pub struct ScriptState {
-    /// By script slot, its persistent variables.
     pub vars: Vec<crate::persist::Vars>,
-    /// By instrument script, the saved values it loaded with.
     pub loaded: Vec<Vec<String>>,
-    /// By instrument script, its script slot ([`ir::Script::slot`]).
     pub slots: Vec<usize>,
     generation: u64,
     latest: Option<Box<Capture>>,
-    /// The capture before `latest`, sent again: its room is reused.
     spare: Option<Box<Capture>>,
     asked: bool,
+    look_needed: bool,
+    ui_epoch_seen: u64,
+    capture_needed: bool,
+    persist_epoch_seen: u64,
 }
 
 impl ScriptState {
-    /// Moves on every install: a part with the same generation is the same
-    /// load.
     #[must_use]
     pub fn generation(&self) -> u64 {
         self.generation
     }
+
+    fn mark_dirty(&mut self) {
+        self.look_needed = true;
+        self.capture_needed = true;
+    }
 }
 
-/// Plays events on every part from any thread, straight into the audio
-/// side's command ring: it needs no lock on the [`Rack`], so the editor's
-/// keyboard is not held up by a load.
+/// Plays events on every part from any thread straight into the audio command ring.
 #[derive(Clone)]
 pub struct Player(Arc<Channels>);
 
 impl Player {
-    /// Plays `event` on every part at the next block; false when the ring
-    /// is full.
     pub fn play(&self, event: Event) -> bool {
         self.0.commands.send(Command::Play(event)).is_ok()
     }
 
-    /// Ends every note; false when the ring is full.
     pub fn panic(&self) -> bool {
         self.0.commands.send(Command::Panic).is_ok()
     }
@@ -186,36 +262,54 @@ pub struct Rack {
     rate: u32,
     store: Store,
     parts: Vec<Option<Part>>,
-    /// Commands the ring refused, sent again on the next [`Rack::tick`].
-    pending: std::collections::VecDeque<Command>,
-    /// Counts installs, so a capture of a replaced engine is not taken for
-    /// its successor's.
+    pending: VecDeque<Command>,
     generation: u64,
-    /// Where scripts' array saves go ([`files`]); none writes nothing.
     saves: Option<PathBuf>,
-    /// Script file requests waiting for the player to pick ([`picks`]).
-    picks: std::collections::VecDeque<picks::Parked>,
-    /// Whether anyone looks at the parts' interfaces.
+    picks: VecDeque<picks::Parked>,
     interfaces: Interfaces,
-    /// Snapshot recalls whose plans are being made ([`native`]).
     native: Vec<native::Native>,
-    /// The instruments the player has, by the catalog generation they are
-    /// of: a snapshot kept apart from its library binds to one by name.
-    known: (u64, Vec<PathBuf>),
-    /// Library folders the player moved ([`crate::relink`]), and the folders
-    /// to look for them in.
+    snapshot_bases: Vec<Option<Arc<contra_format_kontakt::SnapshotBase>>>,
+    lua_runtime: Vec<requests::PartLuaRuntime>,
+    known: (u64, Arc<Vec<PathBuf>>),
+    multi: Option<PathBuf>,
     moved: Vec<(PathBuf, PathBuf)>,
     roots: Vec<PathBuf>,
-    /// Folders found for missing samples, waiting for a yes.
+    pub(crate) libraries: Vec<(String, PathBuf, bool)>,
+    pub(crate) awaiting: Vec<(crate::state::SavedPart, Vec<crate::state::SavedId>)>,
     offers: Vec<crate::relink::Offer>,
-    /// What loading said, for the report ([`Rack::take_notices`]).
-    notices: Vec<String>,
-    /// Purged groups whose heads are being read off the control thread:
-    /// each is sent back when its reads are in.
+    pub(crate) notices: Vec<String>,
     woken: (
         mpsc::Sender<requests::Woken>,
         mpsc::Receiver<requests::Woken>,
     ),
+    loads: loader::Loads,
+    looks_sent: u64,
+    captures_sent: u64,
+}
+
+/// An instrument read and prepared, ready to install ([`Rack::build_part`]).
+pub(crate) struct Built {
+    loaded: crate::instrument::Loaded,
+    saved: Vec<Vec<String>>,
+    source: Option<PathBuf>,
+    slots: Vec<usize>,
+    waves: crate::ui::Waves,
+}
+
+fn check_part(part: usize) -> Result<(), crate::Error> {
+    if part >= MAX_PARTS {
+        Err(crate::Error::PartOutOfRange {
+            part,
+            max: MAX_PARTS,
+        })
+    } else {
+        Ok(())
+    }
+}
+
+fn epoch_advanced(cells: &[AtomicU64; MAX_PARTS], part: usize, seen: u64) -> bool {
+    let audio = cells.get(part).map_or(0, |e| e.load(Ordering::Acquire));
+    audio != 0 && audio != seen
 }
 
 impl Rack {
@@ -227,7 +321,6 @@ impl Rack {
             retired: Ring::new(64),
             captured: Ring::new(2 * MAX_PARTS),
             recalled: Ring::new(2 * MAX_PARTS),
-            // An engine queues at most 16 at once.
             requests: Ring::new(16 * MAX_PARTS),
             units: Ring::new(16 * MAX_PARTS),
             sounds: Ring::new(256),
@@ -239,6 +332,9 @@ impl Rack {
             typed: Ring::new(16),
             meters: MeterCells::default(),
             stats: StatCells::default(),
+            ui_epochs: std::array::from_fn(|_| AtomicU64::new(0)),
+            persist_epochs: std::array::from_fn(|_| AtomicU64::new(0)),
+            wake_tick: AtomicBool::new(false),
         });
         let audio = RackAudio::new(Arc::clone(&channels), store.client(), rate, max_block);
         let rack = Self {
@@ -247,14 +343,24 @@ impl Rack {
             store,
             parts: (0..MAX_PARTS).map(|_| None).collect(),
             saves: None,
-            picks: std::collections::VecDeque::new(),
-            pending: std::collections::VecDeque::new(),
+            picks: VecDeque::new(),
+            pending: VecDeque::new(),
             interfaces: Interfaces::Shown,
             generation: 0,
             native: Vec::new(),
-            known: (0, Vec::new()),
+            snapshot_bases: (0..MAX_PARTS).map(|_| None).collect(),
+            lua_runtime: (0..MAX_PARTS)
+                .map(|_| requests::PartLuaRuntime::default())
+                .collect(),
+            known: (0, Arc::default()),
+            loads: loader::Loads::default(),
+            looks_sent: 0,
+            captures_sent: 0,
+            multi: None,
             moved: Vec::new(),
             roots: Vec::new(),
+            libraries: Vec::new(),
+            awaiting: Vec::new(),
             offers: Vec::new(),
             notices: Vec::new(),
             woken: mpsc::channel(),
@@ -262,7 +368,16 @@ impl Rack {
         (rack, audio)
     }
 
-    /// A [`Player`] for this rack.
+    #[inline]
+    fn part(&self, part: usize) -> Option<&Part> {
+        self.parts.get(part).and_then(Option::as_ref)
+    }
+
+    #[inline]
+    fn part_mut(&mut self, part: usize) -> Option<&mut Part> {
+        self.parts.get_mut(part).and_then(Option::as_mut)
+    }
+
     #[must_use]
     pub fn player(&self) -> Player {
         Player(Arc::clone(&self.channels))
@@ -287,58 +402,195 @@ impl Rack {
         &self.parts
     }
 
-    /// The first part with nothing loaded.
     #[must_use]
-    pub fn free(&self) -> Option<usize> {
-        self.parts.iter().position(Option::is_none)
+    pub fn part_generation(&self, part: usize) -> Option<u64> {
+        self.part(part).map(|p| p.script.generation)
     }
 
-    /// Reads, prepares and starts the instrument at `path` (its `on init`
-    /// runs here, off the audio thread), then hands it to `part`.
+    #[must_use]
+    pub fn looks_sent(&self) -> u64 {
+        self.looks_sent
+    }
+
+    #[must_use]
+    pub fn captures_sent(&self) -> u64 {
+        self.captures_sent
+    }
+
+    #[must_use]
+    pub fn channels(&self) -> &Channels {
+        &self.channels
+    }
+
+    /// The first part with nothing loaded and nothing loading.
+    #[must_use]
+    pub fn free(&self) -> Option<usize> {
+        let loading = |n: usize| self.running().any(|p| p.part == n);
+        self.parts
+            .iter()
+            .enumerate()
+            .find_map(|(n, p)| (p.is_none() && !loading(n)).then_some(n))
+    }
+
+    /// Reads, prepares and starts the instrument at `path`, then hands it to `part`.
     ///
     /// # Errors
-    /// When the file is not an instrument this can read, or `part` is past
-    /// the rack.
-    pub fn load(&mut self, part: usize, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    /// When the file is not readable or `part` is past the rack.
+    pub fn load(&mut self, part: usize, path: &Path) -> Result<(), crate::Error> {
+        check_part(part)?;
+        let path = &crate::relink::resolve(&self.libraries, path, &[]);
         if let Some(progress) = self.store.progress() {
             progress.begin();
         }
-        // A preset of the instrument the part plays recalls into it,
-        // without reading the instrument.
         if let Some(done) = self.load_preset(part, path) {
             return done;
         }
-        let instrument = crate::instrument::read_saved(path, &[], &self.known.1)?;
-        self.load_ir(part, instrument, Some(path.to_owned()))
+        if contra_format_kontakt::is_multi(path) {
+            return self.load_multi(part, path);
+        }
+        let mut job = loader::Job::new(part, path.to_owned());
+        let own = self.snapshot_bases.get(part).cloned().flatten();
+        job.bases = own
+            .into_iter()
+            .chain(self.snapshot_bases.iter().flatten().cloned())
+            .collect();
+        self.post(job)
     }
 
-    /// Takes the instruments of `browser`'s catalog as the ones a snapshot
-    /// may bind to ([`crate::instrument::preset`]), when it changed.
+    /// Returns a cached open Kontakt [`SnapshotBase`] matching `base`.
+    pub(super) fn snapshot_base_for(
+        &self,
+        part: usize,
+        base: &Path,
+    ) -> Option<Arc<contra_format_kontakt::SnapshotBase>> {
+        self.snapshot_bases
+            .get(part)
+            .and_then(Option::as_ref)
+            .into_iter()
+            .chain(self.snapshot_bases.iter().flatten())
+            .find(|b| b.path() == base)
+            .map(Arc::clone)
+    }
+
+    fn load_multi(&mut self, part: usize, path: &Path) -> Result<(), crate::Error> {
+        let mut loaded =
+            contra_format_kontakt::multi_load(path, None, &contra_library::kontakt::candidates())?;
+        if loaded.slots.is_empty() {
+            return Err(crate::Error::Multi(loaded.failed.join("; ")));
+        }
+        if loaded.slots.iter().any(|s| s.sounds) {
+            for s in loaded.slots.iter().filter(|s| !s.sounds) {
+                loaded.failed.push(format!(
+                    "slot {} ({}): sounds nothing itself and no part is on its channel, so its notes reach nothing",
+                    s.index + 1,
+                    s.instrument.name
+                ));
+            }
+            loaded.slots.retain(|s| s.sounds);
+        }
+        if let ([slot], Some(name)) = (loaded.slots.as_mut_slice(), path.file_stem()) {
+            slot.instrument.name = name.to_string_lossy().into_owned();
+        }
+        self.install_multi_scripts(Some(path), loaded.scripts);
+        self.notices.extend(
+            loaded
+                .failed
+                .iter()
+                .map(|f| format!("{}: {f}", path.display())),
+        );
+        for (at, slot) in (part..MAX_PARTS).zip(loaded.slots) {
+            let mut instrument = slot.instrument;
+            let own = path.join(slot.index.to_string());
+            instrument.source_path = Some(own.clone());
+            self.load_ir(at, instrument, Some(own))?;
+            let channel = u8::try_from(slot.channel)
+                .ok()
+                .filter(|&c| c <= 64)
+                .unwrap_or(0);
+            let output = u8::try_from(usize::from(slot.output).min(OUTPUTS - 1)).unwrap_or(0);
+            if let Some(mix) = self.part(at).map(|p| p.mix) {
+                self.set_mix(
+                    at,
+                    Mix {
+                        channel,
+                        output,
+                        ..mix
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn multi(&self) -> Option<&Path> {
+        self.multi.as_deref()
+    }
+
+    /// Sets the multi whose multi script runs in front of the rack's parts.
+    pub fn set_multi(&mut self, path: Option<&Path>) {
+        if self.multi.as_deref() == path {
+            return;
+        }
+        let scripts = match path.map(contra_format_kontakt::multi_scripts) {
+            Some(Ok(scripts)) => scripts,
+            Some(Err(e)) => {
+                self.notices.push(format!("multi script: {e}"));
+                Vec::new()
+            }
+            None => Vec::new(),
+        };
+        self.install_multi_scripts(path, scripts);
+    }
+
+    fn install_multi_scripts(&mut self, path: Option<&Path>, scripts: Vec<ir::Script>) {
+        self.multi = path.map(Path::to_owned);
+        let engine = (!scripts.is_empty()).then(|| {
+            let instrument = ir::Instrument {
+                name: "Multi script".into(),
+                scripts,
+                ..ir::Instrument::DEFAULT
+            };
+            let loaded = crate::instrument::build(instrument, self.rate, &mut self.store);
+            self.notices.extend(
+                loaded
+                    .diagnostics
+                    .iter()
+                    .filter(|d| d.impact == ir::Impact::Broken)
+                    .map(|d| format!("multi script: {}: {}", d.feature, d.detail)),
+            );
+            let mut engine = Engine::new(Arc::new(loaded.plan), self.store.client(), self.rate);
+            requests::init_tables(&mut engine, &self.store.client());
+            Box::new(engine)
+        });
+        self.send(Command::Multi(engine));
+    }
+
+    /// Updates known catalog instruments, libraries, and relink folders from `browser`.
     pub fn know(&mut self, browser: &crate::browser::Browser) {
-        if self.known.0 != browser.generation {
-            self.known = (browser.generation, browser.instruments());
+        let changed = self.known.0 != browser.generation;
+        if changed {
+            self.known = (browser.generation, browser.instruments().into());
+            self.libraries = browser.identities();
         }
         self.moved.clone_from(&browser.prefs.moved);
         contra_format::set_moved(&self.moved);
-        self.roots = browser.prefs.roots.iter().map(|r| r.path.clone()).collect();
+        self.roots = browser.roots().into_iter().map(|r| r.path).collect();
+        if changed && !self.awaiting.is_empty() {
+            self.load_pending();
+        }
     }
 
-    /// What loads said since the last call, in plain text.
     pub fn take_notices(&mut self) -> Vec<String> {
         std::mem::take(&mut self.notices)
     }
 
-    /// The folder offered by report line `line`, taken: the part it is for,
-    /// its instrument, and the old and new folders.
     pub fn take_offer(&mut self, line: &str) -> Option<crate::relink::Offer> {
         let n = self.offers.iter().position(|o| o.line == line)?;
         Some(self.offers.remove(n))
     }
 
-    /// [`Rack::load`], with each instrument script's saved values replaced
-    /// by `scripts` (as [`Rack::saved_scripts`] gave them) and the effect
-    /// types and responses its scripts loaded put back in their slots before
-    /// `on init`.
+    /// Loads `path` with saved script values and recalled slot types/responses.
     ///
     /// # Errors
     /// As [`Rack::load`].
@@ -347,25 +599,38 @@ impl Rack {
         part: usize,
         path: &Path,
         scripts: &[Vec<String>],
-        slot_types: &[(ir::RackAt, u8, u16)],
-        slot_responses: &[(ir::RackAt, u8, String)],
-    ) -> Result<(), Box<dyn std::error::Error>> {
+        slots: &crate::state::LiveSlots,
+    ) -> Result<(), crate::Error> {
+        self.load_saved_with_overrides(part, path, scripts, slots, BTreeMap::new())
+    }
+
+    /// [`Rack::load_saved`] translating with load-time options `overrides`
+    /// (a drum kit's swaps), which the part keeps.
+    pub(crate) fn load_saved_with_overrides(
+        &mut self,
+        part: usize,
+        path: &Path,
+        scripts: &[Vec<String>],
+        slots: &crate::state::LiveSlots,
+        overrides: BTreeMap<String, String>,
+    ) -> Result<(), crate::Error> {
+        let path = &crate::relink::resolve(&self.libraries, path, &[]);
         if let Some(progress) = self.store.progress() {
             progress.begin();
         }
-        let mut instrument = crate::instrument::read_saved(path, scripts, &self.known.1)?;
+        let mut instrument =
+            crate::instrument::read_saved_with_options(path, scripts, &self.known.1, &overrides)?;
         for (script, saved) in instrument.scripts.iter_mut().zip(scripts) {
             script.saved.clone_from(saved);
         }
-        let path = Some(path.to_owned());
-        self.load_built(part, instrument, path, slot_types, slot_responses)
+        instrument.recalled = false;
+        self.load_built_with_overrides(part, instrument, Some(path.to_owned()), slots, overrides)
     }
 
-    /// By instrument script, the saved values that bring `part`'s scripts
-    /// back as they are now (as of the last [`Rack::tick`]).
+    /// Saved script values for `part` as of the last [`Rack::tick`].
     #[must_use]
     pub fn saved_scripts(&self, part: usize) -> Vec<Vec<String>> {
-        let Some(Some(p)) = self.parts.get(part) else {
+        let Some(p) = self.part(part) else {
             return Vec::new();
         };
         let s = &p.script;
@@ -373,6 +638,28 @@ impl Rack {
             Some(capture) => crate::persist::saved(&s.loaded, &s.vars, capture),
             None => s.loaded.clone(),
         }
+    }
+
+    /// Saves `part` as a Kontakt snapshot at `to`.
+    ///
+    /// # Errors
+    /// When `part` did not load a Kontakt snapshot, or the save fails.
+    pub fn save_snapshot(&self, part: usize, to: &Path) -> Result<(), crate::Error> {
+        let p = self.part(part);
+        let from = p
+            .and_then(|p| p.path.as_deref())
+            .filter(|p| {
+                p.extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("nksn"))
+            })
+            .ok_or(crate::Error::NotSnapshotPart)?;
+        let slots = p.map_or(&[][..], |p| &p.script.slots);
+        let held: Vec<(usize, Vec<String>)> = slots
+            .iter()
+            .copied()
+            .zip(self.saved_scripts(part))
+            .collect();
+        Ok(contra_format_kontakt::save_snapshot(from, to, &held)?)
     }
 
     /// [`Rack::load`] for an instrument already read into the IR.
@@ -384,8 +671,8 @@ impl Rack {
         part: usize,
         instrument: ir::Instrument,
         path: Option<PathBuf>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        self.load_built(part, instrument, path, &[], &[])
+    ) -> Result<(), crate::Error> {
+        self.load_built(part, instrument, path, &crate::state::LiveSlots::default())
     }
 
     fn load_built(
@@ -393,39 +680,139 @@ impl Rack {
         part: usize,
         instrument: ir::Instrument,
         path: Option<PathBuf>,
-        slot_types: &[(ir::RackAt, u8, u16)],
-        slot_responses: &[(ir::RackAt, u8, String)],
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        if part >= MAX_PARTS {
-            return Err(format!("part {part} is past the rack's {MAX_PARTS}").into());
+        slots: &crate::state::LiveSlots,
+    ) -> Result<(), crate::Error> {
+        self.load_built_with_overrides(part, instrument, path, slots, BTreeMap::new())
+    }
+
+    fn load_built_with_overrides(
+        &mut self,
+        part: usize,
+        instrument: ir::Instrument,
+        path: Option<PathBuf>,
+        slots: &crate::state::LiveSlots,
+        overrides: BTreeMap<String, String>,
+    ) -> Result<(), crate::Error> {
+        check_part(part)?;
+        let built = Self::build_part(
+            instrument,
+            self.rate,
+            &mut self.store,
+            &self.moved,
+            self.saves.as_deref(),
+        );
+        self.install_built(part, built, path, slots, overrides)
+    }
+
+    /// Re-translates `part` with load-time option `option = value` (G6 `Binding::Rebuild`),
+    /// preserving all mixer edits, effect slots, and stream-store resident samples.
+    ///
+    /// # Errors
+    /// When `part` is out of range, has no source file, or re-translation fails.
+    pub fn rebuild_option(
+        &mut self,
+        part: usize,
+        option: String,
+        value: String,
+    ) -> Result<(), crate::Error> {
+        check_part(part)?;
+        let (path, scripts, slots, mut overrides) = {
+            let Some(p) = self.part(part) else {
+                return Ok(());
+            };
+            let Some(path) = p.path.clone().or_else(|| p.source.clone()) else {
+                return Ok(());
+            };
+            (
+                path,
+                self.saved_scripts(part),
+                p.slots(),
+                p.load_overrides.clone(),
+            )
+        };
+        overrides.insert(option, value);
+        let resolved = crate::relink::resolve(&self.libraries, &path, &[]);
+        let mut instrument = crate::instrument::read_saved_with_options(
+            &resolved,
+            &scripts,
+            &self.known.1,
+            &overrides,
+        )?;
+        for (script, saved) in instrument.scripts.iter_mut().zip(&scripts) {
+            script.saved.clone_from(saved);
         }
-        let mut instrument = instrument;
-        crate::relink::apply(&self.moved, &mut instrument);
+        instrument.recalled = false;
+        self.load_built_with_overrides(part, instrument, Some(resolved), &slots, overrides)?;
+        if let Some(p) = self.part_mut(part) {
+            p.modified = true;
+        }
+        Ok(())
+    }
+
+    /// Reads `instrument`'s samples into `store` and compiles its scripts.
+    pub(crate) fn build_part(
+        mut instrument: ir::Instrument,
+        rate: u32,
+        store: &mut Store,
+        moved: &[(PathBuf, PathBuf)],
+        saves: Option<&Path>,
+    ) -> Built {
+        crate::relink::apply(moved, &mut instrument);
+        let own = picks::script_files(saves, instrument.source_path.as_deref());
+        for s in instrument
+            .scripts
+            .iter_mut()
+            .filter(|s| s.dialect == ir::Dialect::Lua)
+        {
+            s.data.extend(own.iter().cloned());
+        }
         let saved = instrument.scripts.iter().map(|s| s.saved.clone()).collect();
         let source = instrument.source_path.clone();
         let slots = instrument.scripts.iter().map(|s| s.slot).collect();
         let waves = crate::ui::Waves::of(&instrument);
-        let mut loaded = crate::instrument::build(instrument, self.rate, &mut self.store);
-        // The translated program is gone: its pages go back to the system
-        // instead of staying resident as the allocator's free lists.
+        let mut loaded = crate::instrument::build(instrument, rate, store);
         trim::release_freed_memory();
-        // A store set to defer heads read them here, behind the part.
-        if let Some(heads) = self.store.take_heads() {
+        if let Some(heads) = store.take_heads() {
             let lanes = std::thread::available_parallelism().map_or(4, |n| n.get() * 3);
-            // A failed spawn leaves the heads to stream on demand.
             let _ = std::thread::Builder::new()
                 .name("contra-heads".into())
                 .spawn(move || heads.load(lanes));
         }
-        if let Some(progress) = self.store.progress() {
-            progress.stage(contra_protocol::LoadStage::Interface);
+        if let Some(progress) = store.progress() {
+            progress.set_stage(contra_protocol::LoadStage::Interface as u8);
         }
-        let saves = self.saves.clone();
         for s in loaded.plan.scripts.iter_mut().filter(|s| s.files.is_some()) {
             s.files = Some(Arc::new(DiskFiles {
-                saves: saves.clone(),
+                saves: saves.map(Path::to_owned),
+                rc: s.rc_folder,
             }));
         }
+        Built {
+            loaded,
+            saved,
+            source,
+            slots,
+            waves,
+        }
+    }
+
+    /// Hands a [`Built`] instrument to `part`.
+    fn install_built(
+        &mut self,
+        part: usize,
+        built: Built,
+        path: Option<PathBuf>,
+        edits: &crate::state::LiveSlots,
+        overrides: BTreeMap<String, String>,
+    ) -> Result<(), crate::Error> {
+        check_part(part)?;
+        let Built {
+            mut loaded,
+            saved,
+            source,
+            slots,
+            waves,
+        } = built;
         self.offers.retain(|o| o.part != part);
         for (summary, first) in crate::relink::missing(&loaded.diagnostics) {
             self.notices
@@ -438,36 +825,46 @@ impl Rack {
                     to.display()
                 );
                 self.notices.push(line.clone());
-                let path = path.clone().unwrap_or_default();
                 self.offers.push(crate::relink::Offer {
                     line,
                     part,
-                    path,
+                    path: path.clone().unwrap_or_default(),
                     from,
                     to,
                 });
             }
         }
-        let (slot_types, slot_responses) =
-            recall::put_slots(&mut loaded.plan, slot_types, slot_responses, self.rate);
-        let plan = Arc::new(loaded.plan);
-        let mut engine = Engine::new(plan, self.store.client(), self.rate);
+        let crate::state::LiveSlots {
+            types: slot_types,
+            responses: slot_responses,
+            mixer: edits,
+        } = recall::put_slots(&mut loaded.plan, edits, self.rate);
+        let mut engine = Engine::new(Arc::new(loaded.plan), self.store.client(), self.rate);
         requests::init_tables(&mut engine, &self.store.client());
-        // Its library's resources are found near the instrument file.
         let near = source.as_deref().or(path.as_deref());
-        let view =
-            crate::view::View::of(&loaded.faces, &engine, near).map(|view| view.with_waves(waves));
+        let view = crate::view::View::of(&loaded.faces, &loaded.pages, &engine, near)
+            .map(|view| view.with_waves(waves))
+            .or_else(|| {
+                let preset = near.filter(|p| contra_format_toontrack::format::is_preset(p))?;
+                let tree = crate::ui::toontrack::interface(preset, &overrides)?;
+                Some(crate::view::View::direct(tree))
+            });
         let sounds = crate::sound::Sounds::new(self.rate, engine.group_sounds());
+        let mixer = crate::mixer::Mixer::with_edits(engine.plan(), edits);
+        let lua_runtimes = std::mem::take(&mut loaded.lua_runtimes);
+        let lua_slot_samples = std::mem::take(&mut loaded.lua_slot_samples);
         let part_info = Part {
             source,
             recall: engine.recall_law(),
             view,
             sounds,
+            mixer,
             slot_types,
             slot_responses,
+            load_overrides: overrides,
             modified: false,
             named: named::Named::default(),
-            // With the zone edits its `on init` made.
+            editor_state: crate::edit::PartEditorState::default(),
             plan: Some(Arc::clone(engine.plan())),
             delays: None,
             path,
@@ -477,6 +874,7 @@ impl Rack {
             mix: self.mix_of(part),
             solo: false,
             mute: false,
+            note_length: false,
             script: ScriptState {
                 vars: loaded.persist,
                 loaded: saved,
@@ -485,27 +883,53 @@ impl Rack {
             },
         };
         self.install(part, Box::new(engine), part_info);
+        if let Some(rt) = self.lua_runtime.get_mut(part) {
+            rt.attach(lua_runtimes, lua_slot_samples);
+        }
         Ok(())
     }
 
     /// Hands a built engine to `part`; `info` is what the rack keeps of it.
-    pub fn install(&mut self, part: usize, engine: Box<Engine>, info: Part) {
+    pub fn install(&mut self, part: usize, mut engine: Box<Engine>, mut info: Part) {
         let Some(slot) = self.parts.get_mut(part) else {
             return;
         };
+        if let Some(loaded) = info.path.as_deref() {
+            for cached in &mut self.snapshot_bases {
+                if cached.as_deref().is_some_and(|b| b.path() == loaded) {
+                    *cached = None;
+                }
+            }
+        }
+        if let Some(cached) = self.snapshot_bases.get_mut(part)
+            && cached
+                .as_deref()
+                .is_some_and(|b| info.source.as_deref() != Some(b.path()))
+        {
+            *cached = None;
+        }
+        if let Some(rt) = self.lua_runtime.get_mut(part) {
+            rt.reset();
+        }
         self.generation += 1;
-        let mut info = info;
         info.script.generation = self.generation;
-        let (solo, mute, mix) = slot.as_ref().map_or((info.solo, info.mute, info.mix), |p| {
-            (p.solo, p.mute, p.mix)
-        });
+        info.script.mark_dirty();
+        (info.script.ui_epoch_seen, info.script.persist_epoch_seen) = (0, 0);
+        let (solo, mute, mix, note_length) = slot
+            .as_ref()
+            .map_or((info.solo, info.mute, info.mix, info.note_length), |p| {
+                (p.solo, p.mute, p.mix, p.note_length)
+            });
+        engine.set_note_length(note_length);
         *slot = Some(Part {
             solo,
             mute,
             mix,
+            note_length,
             ..info
         });
         let generation = self.generation;
+        let muted = slot.as_ref().map_or_else(Vec::new, |p| p.mixer.muted());
         self.send(Command::Install {
             part,
             engine,
@@ -515,35 +939,73 @@ impl Rack {
             },
             generation,
         });
+        // A fresh engine plays every bus: the mixer's mutes and solos again.
+        for (bus, muted) in muted {
+            self.send(Command::BusMute {
+                part,
+                generation,
+                ui_seq: 0,
+                bus,
+                muted,
+            });
+        }
         self.resend_mix();
     }
 
     pub fn remove(&mut self, part: usize) {
+        self.supersede(Some(part));
         if let Some(slot) = self.parts.get_mut(part) {
+            let generation = slot.as_ref().map(|p| p.script.generation);
             *slot = None;
-            self.send(Command::Remove(part));
+            if let Some(base) = self.snapshot_bases.get_mut(part) {
+                *base = None;
+            }
+            if let Some(rt) = self.lua_runtime.get_mut(part) {
+                rt.reset();
+            }
+            if let Some(generation) = generation {
+                self.send(Command::Remove { part, generation });
+            }
             self.resend_mix();
         }
     }
 
-    /// Sets a part's channel, output, gain and pan; `silent` is the rack's.
     pub fn set_mix(&mut self, part: usize, mix: Mix) {
-        if let Some(Some(p)) = self.parts.get_mut(part) {
+        if let Some(p) = self.part_mut(part) {
             p.mix = mix;
             self.resend_mix();
         }
     }
 
     pub fn set_solo_mute(&mut self, part: usize, solo: bool, mute: bool) {
-        if let Some(Some(p)) = self.parts.get_mut(part) {
-            p.solo = solo;
-            p.mute = mute;
+        if let Some(p) = self.part_mut(part) {
+            (p.solo, p.mute) = (solo, mute);
             self.resend_mix();
         }
     }
 
-    /// The user moved `widget` of `part`'s interface to `value`: the
-    /// control's script gets it and runs its callback at the next block.
+    /// Switches play-only-for-note-length (forced 0-release) live on `part`.
+    pub fn set_note_length(&mut self, part: usize, on: bool) {
+        if let Some(p) = self.part_mut(part) {
+            p.note_length = on;
+            let generation = p.script.generation;
+            self.send(Command::NoteLength {
+                part,
+                generation,
+                on,
+            });
+        }
+    }
+
+    /// Attaches a direct, script-free [`contra_ui_model::Interface`] to `part`.
+    pub fn set_interface(&mut self, part: usize, tree: contra_ui_model::Interface) {
+        if let Some(p) = self.part_mut(part) {
+            let mut view = crate::view::View::direct(tree);
+            view.revision = p.view.as_ref().map_or(1, |prev| prev.revision + 1);
+            p.view = Some(view);
+        }
+    }
+
     pub fn control(
         &mut self,
         part: usize,
@@ -552,31 +1014,74 @@ impl Rack {
         value: f64,
         keys: UiModifiers,
     ) {
-        let Some(Some(p)) = self.parts.get_mut(part) else {
+        self.control_with_seq(part, widget, cell, value, keys, 0);
+    }
+
+    /// Like [`Self::control`], stamping `ui_seq` for audio ACK tracking.
+    pub fn control_with_seq(
+        &mut self,
+        part: usize,
+        widget: usize,
+        cell: Option<u32>,
+        value: f64,
+        keys: UiModifiers,
+        ui_seq: u64,
+    ) {
+        let Some(p) = self.part_mut(part) else {
             return;
         };
+        let generation = p.script.generation;
         let Some(view) = p.view.as_mut() else {
             return;
         };
+        if cell.is_some()
+            && view
+                .tree()
+                .widgets
+                .get(widget)
+                .is_some_and(|w| matches!(w.binding, contra_ui_model::Binding::Param(_)))
+        {
+            return;
+        }
         p.named.touch();
-        if let Some(set) = view.tap(widget, value) {
-            let vars = &p.script.vars;
-            p.modified |= set.iter().any(|&(slot, id, _)| saves(vars, slot, id));
+        p.script.mark_dirty();
+        if let Some((scope, addr, physical)) = view.apply_param_value(widget, value) {
+            view.applied_seq = view.applied_seq.max(ui_seq);
+            p.modified = true;
+            self.set_param_with_seq(part, scope, addr, physical, ui_seq);
+        } else if let Some(set) = view.tap(widget, value) {
+            p.modified |= set
+                .iter()
+                .any(|&(slot, id, _)| saves(&p.script.vars, slot, id));
             for (slot, id, value) in set {
-                let cell = 0;
                 self.send(Command::Control {
                     part,
+                    generation,
+                    ui_seq,
                     slot,
                     id,
-                    cell,
+                    cell: 0,
                     value,
                     keys,
                 });
             }
+        } else if let Some((slot, n)) = view.widget(widget) {
+            p.modified = true;
+            self.send(Command::Widget {
+                part,
+                generation,
+                ui_seq,
+                slot,
+                n,
+                value,
+                cell,
+            });
         } else if let Some((slot, id, value)) = view.control(widget, value) {
             p.modified |= saves(&p.script.vars, slot, id);
             self.send(Command::Control {
                 part,
+                generation,
+                ui_seq,
                 slot,
                 id,
                 cell: cell.unwrap_or(0),
@@ -586,37 +1091,95 @@ impl Rack {
         }
     }
 
-    /// The user typed `text` into text edit `widget` of `part`'s interface:
-    /// its variable reads it, then its callbacks run.
     pub fn control_text(&mut self, part: usize, widget: usize, text: &str) {
-        let Some(Some(p)) = self.parts.get_mut(part) else {
+        self.control_text_with_seq(part, widget, text, 0);
+    }
+
+    pub fn control_text_with_seq(&mut self, part: usize, widget: usize, text: &str, ui_seq: u64) {
+        let Some(p) = self.part_mut(part) else {
             return;
         };
+        let generation = p.script.generation;
         p.modified = true;
         p.named.touch();
+        p.script.mark_dirty();
         let Some(view) = p.view.as_ref() else {
             return;
         };
         let Some((slot, id, _)) = view.control(widget, 0.) else {
             return;
         };
-        let name = view.tree().widgets.get(widget).map(|w| w.name.as_str());
-        let face = p.faces.get(usize::from(slot)).and_then(Option::as_ref);
-        let Some(cell) = face.zip(name).and_then(|(f, name)| f.text_cell(name)) else {
+        let w = view.tree().widgets.get(widget);
+        let picker =
+            w.is_some_and(|w| matches!(w.kind, contra_ui_model::Kind::FileSelector { .. }));
+        let cell = p
+            .faces
+            .get(usize::from(slot))
+            .and_then(Option::as_ref)
+            .zip(w)
+            .and_then(|(f, w)| f.text_cell(&w.name));
+        if cell.is_none() && !picker {
             return;
-        };
-        let text = Box::new(contra_engine::Text::from_str_cut(text).0);
+        }
         self.send(Command::ControlText {
             part,
+            generation,
+            ui_seq,
             slot,
             id,
             cell,
-            text,
+            text: Box::new(contra_engine::Text::from_str_cut(text).0),
         });
     }
 
-    /// The user set `param` of `part`'s group `group` (every group when
-    /// `None`) to `value`, in the Sound tab's units: the next notes play it.
+    pub fn control_drop(
+        &mut self,
+        part: usize,
+        widget: usize,
+        (drop, over): (bool, bool),
+        items: &[(u8, String)],
+    ) {
+        let Some(p) = self.part_mut(part) else {
+            return;
+        };
+        let generation = p.script.generation;
+        let Some((slot, id, _)) = p.view.as_ref().and_then(|v| v.control(widget, 0.)) else {
+            return;
+        };
+        let mut fits = Vec::with_capacity(items.len());
+        for (kind, path) in items {
+            match contra_engine::Text::from_str_cut(path) {
+                (text, false) => fits.push((*kind, Box::new(text))),
+                (_, true) => p.diagnostics.push(ir::Diagnostic {
+                    impact: ir::Impact::Cosmetic,
+                    feature: "dropped file".into(),
+                    detail: format!("path too long for a script, left out: {path}"),
+                }),
+            }
+        }
+        if fits.is_empty() && !items.is_empty() {
+            return;
+        }
+        p.script.mark_dirty();
+        for (i, (kind, text)) in fits.into_iter().enumerate() {
+            self.send(Command::DropItem {
+                part,
+                generation,
+                kind,
+                first: i == 0,
+                text,
+            });
+        }
+        self.send(Command::ControlDrop {
+            part,
+            generation,
+            slot,
+            id,
+            drop,
+            over,
+        });
+    }
+
     pub fn set_sound(
         &mut self,
         part: usize,
@@ -624,9 +1187,10 @@ impl Rack {
         param: crate::sound::Param,
         value: f64,
     ) {
-        let Some(Some(p)) = self.parts.get_mut(part) else {
+        let Some(p) = self.part_mut(part) else {
             return;
         };
+        let generation = p.script.generation;
         let groups = group.map_or(0..p.sounds.len(), |g| g..g + 1);
         let edits: Vec<_> = groups
             .filter_map(|g| Some((g, p.sounds.set(g, param, value)?)))
@@ -634,11 +1198,288 @@ impl Rack {
         for (group, (envelope, insert)) in edits {
             self.send(Command::Sound {
                 part,
+                generation,
                 group,
                 envelope,
                 insert: Box::new(insert),
             });
         }
+    }
+
+    pub fn set_param(&mut self, part: usize, scope: ir::Scope, addr: ir::ParamAddr, value: f32) {
+        self.set_param_with_seq(part, scope, addr, value, 0);
+    }
+
+    pub fn set_param_with_seq(
+        &mut self,
+        part: usize,
+        scope: ir::Scope,
+        addr: ir::ParamAddr,
+        value: f32,
+        ui_seq: u64,
+    ) {
+        let Some(generation) = self.part_generation(part) else {
+            return;
+        };
+        if let Some(Some(p)) = self.parts.get_mut(part)
+            && p.mixer.note_param(scope, addr, value)
+        {
+            p.modified = true;
+        }
+        self.send(Command::SetParam {
+            part,
+            generation,
+            ui_seq,
+            scope,
+            addr,
+            value,
+        });
+    }
+
+    pub fn set_bus_mute(&mut self, part: usize, bus: u16, muted: bool) {
+        self.set_bus_mute_with_seq(part, bus, muted, 0);
+    }
+
+    pub fn set_bus_mute_with_seq(&mut self, part: usize, bus: u16, muted: bool, ui_seq: u64) {
+        let Some(generation) = self.part_generation(part) else {
+            return;
+        };
+        let updates = self
+            .parts
+            .get_mut(part)
+            .and_then(Option::as_mut)
+            .map_or_else(Vec::new, |p| {
+                p.modified = true;
+                p.mixer.set_mute(bus, muted)
+            });
+        for (bus, effective_mute) in updates {
+            self.send(Command::BusMute {
+                part,
+                generation,
+                ui_seq,
+                bus,
+                muted: effective_mute,
+            });
+        }
+    }
+
+    pub fn set_bus_solo(&mut self, part: usize, bus: u16, solo: bool) {
+        self.set_bus_solo_with_seq(part, bus, solo, 0);
+    }
+
+    pub fn set_bus_solo_with_seq(&mut self, part: usize, bus: u16, solo: bool, ui_seq: u64) {
+        let Some(generation) = self.part_generation(part) else {
+            return;
+        };
+        let updates = self
+            .parts
+            .get_mut(part)
+            .and_then(Option::as_mut)
+            .map_or_else(Vec::new, |p| {
+                p.modified = true;
+                p.mixer.set_solo(bus, solo)
+            });
+        for (bus, effective_mute) in updates {
+            self.send(Command::BusMute {
+                part,
+                generation,
+                ui_seq,
+                bus,
+                muted: effective_mute,
+            });
+        }
+    }
+
+    /// A mixer's in-place edit of slot `slot` of `rack` (bypass, or an
+    /// instrument send level): no script, so every format's racks take it.
+    pub fn edit_slot(
+        &mut self,
+        part: usize,
+        rack: contra_protocol::mixer::MixerRack,
+        slot: u8,
+        edit: contra_protocol::mixer::SlotEdit,
+        ui_seq: u64,
+    ) {
+        let (Some(generation), Some(at)) =
+            (self.part_generation(part), crate::mixer::rack_at(rack))
+        else {
+            return;
+        };
+        if let Some(Some(p)) = self.parts.get_mut(part) {
+            p.mixer.edit_slot(rack, slot, edit);
+            p.modified = true;
+        }
+        if let ir::RackAt::Group(g) = at {
+            self.rebuild_group(part, g, None);
+            return;
+        }
+        self.send(Command::SlotEdit {
+            part,
+            generation,
+            ui_seq,
+            at,
+            slot,
+            edit,
+        });
+    }
+
+    /// Replaces slot `slot` of `rack` with neutral kind `ty` (an index into
+    /// [`crate::kinds::all`], as [`contra_protocol::mixer::SlotChoice::ty`]
+    /// gives it), or empties it (`None`). The same kinds serve every format.
+    /// The unit is built here, off the audio thread, and swapped in between
+    /// blocks; the swap is saved with the part as a mixer edit.
+    pub fn swap_slot(
+        &mut self,
+        part: usize,
+        rack: contra_protocol::mixer::MixerRack,
+        slot: u8,
+        ty: Option<u16>,
+    ) {
+        let (Some(generation), Some(at)) =
+            (self.part_generation(part), crate::mixer::rack_at(rack))
+        else {
+            return;
+        };
+        let kind = match ty {
+            Some(ty) => match crate::kinds::all().get(usize::from(ty)) {
+                Some(k) => Some(k.name),
+                None => return,
+            },
+            None => None,
+        };
+        let effect = kind.and_then(|k| crate::kinds::unit(k, at));
+        let rate = self.rate;
+        let Some(Some(p)) = self.parts.get_mut(part) else {
+            return;
+        };
+        let appends = (p.plan.as_deref()).is_some_and(|plan| crate::mixer::appends(plan, at, slot));
+        if appends && kind.is_none() {
+            return;
+        }
+        p.mixer.swap_slot(rack, slot, kind.map(str::to_owned));
+        p.modified = true;
+        if appends {
+            self.append_slot(part, at);
+            return;
+        }
+        // What a script loaded into the slot goes with what it held.
+        p.slot_types.retain(|&(a, s, _)| (a, s) != (at, slot));
+        p.slot_responses.retain(|&(a, s, _)| (a, s) != (at, slot));
+        if let ir::RackAt::Group(g) = at {
+            self.rebuild_group(part, g, Some((slot, effect)));
+            return;
+        }
+        let plan = p.plan.clone();
+        let request = EffectRequest {
+            at,
+            slot,
+            ty: None,
+            effect,
+            response: None,
+            script: 0,
+            id: 0,
+            epoch: 0,
+        };
+        let unit = Prepared::new(request, plan.as_deref(), rate);
+        self.send(Command::Effect {
+            part,
+            generation,
+            unit: Box::new(Some(unit)),
+        });
+    }
+
+    /// Plays IR bus `bus` on stem `output` (0 the main) while the part plays.
+    /// The graph its plan lowers to is built here, off the audio thread, and
+    /// swapped in with the plan; the engine fades the bus out and back in
+    /// around the swap. The route is saved with the part as a mixer edit. A
+    /// patch whose own graph routes its buses keeps it (no stems offered).
+    pub fn route_bus(&mut self, part: usize, bus: u16, output: u8) {
+        let Some(generation) = self.part_generation(part) else {
+            return;
+        };
+        let rate = self.rate;
+        let Some(Some(p)) = self.parts.get_mut(part) else {
+            return;
+        };
+        if output >= p.mixer.model().stems {
+            return;
+        }
+        let Some(mut plan) = p.plan.as_deref().cloned() else {
+            return;
+        };
+        let b = usize::from(bus);
+        if plan.buses.get(b).is_none_or(|x| x.output == output) {
+            return;
+        }
+        p.mixer.route(bus, output);
+        p.modified = true;
+        crate::mixer::put(&mut plan, p.mixer.edits());
+        let racks =
+            contra_engine::PreparedRacks::build(&plan, rate, false, &[], &[]).route(&plan, rate, b);
+        let plan = Arc::new(plan);
+        p.plan = Some(Arc::clone(&plan));
+        self.send_plan_swap(part, generation, plan, Box::default(), Some(racks));
+    }
+
+    /// The player added an effect past the end of rack `at`: the engine's
+    /// racks have a fixed slot count, so the rack is built again here, off
+    /// the audio thread, from the part's plan with the mixer's edits put in
+    /// (which grow it, [`crate::mixer::put`]), and swapped in between blocks
+    /// with the plan.
+    fn append_slot(&mut self, part: usize, at: ir::RackAt) {
+        let Some(generation) = self.part_generation(part) else {
+            return;
+        };
+        let rate = self.rate;
+        let Some(Some(p)) = self.parts.get_mut(part) else {
+            return;
+        };
+        let Some(mut plan) = p.plan.as_deref().cloned() else {
+            return;
+        };
+        crate::mixer::put(&mut plan, p.mixer.edits());
+        let build = |program, buses: &[usize]| {
+            contra_engine::PreparedRacks::build(&plan, rate, program, buses, &[])
+        };
+        let racks = match at {
+            ir::RackAt::Inserts => build(true, &[]),
+            ir::RackAt::MainBus => build(false, &[0]),
+            ir::RackAt::Bus(b) => build(false, &[usize::from(b) + 1]),
+            ir::RackAt::Group(_) | ir::RackAt::Main | ir::RackAt::Sends => return,
+        };
+        let plan = Arc::new(plan);
+        // The model shows the new slot and room for one more.
+        p.mixer.refresh(&plan);
+        p.plan = Some(Arc::clone(&plan));
+        self.send_plan_swap(part, generation, plan, Box::default(), Some(racks));
+    }
+
+    /// Group `g`'s chain is run by every voice of it, so it has no slot to
+    /// edit in place: its racks are built again here, off the audio thread,
+    /// from the part's plan with the mixer's edits put in (and slot `slot`
+    /// holding `effect` for a swap), and swapped in between blocks with the
+    /// plan, as a script's plan edit is.
+    fn rebuild_group(&mut self, part: usize, g: u32, swap: Option<(u8, Option<ir::Effect>)>) {
+        let (Some(generation), Ok(group)) = (self.part_generation(part), usize::try_from(g)) else {
+            return;
+        };
+        let rate = self.rate;
+        let Some(Some(p)) = self.parts.get_mut(part) else {
+            return;
+        };
+        let Some(mut plan) = p.plan.as_deref().cloned() else {
+            return;
+        };
+        if let Some((slot, effect)) = swap
+            && let Some(s) = plan.slot_mut(ir::RackAt::Group(g), slot)
+        {
+            *s = effect;
+        }
+        crate::mixer::put(&mut plan, p.mixer.edits());
+        let racks = contra_engine::PreparedRacks::build(&plan, rate, false, &[], &[group]);
+        let plan = Arc::new(plan);
+        p.plan = Some(Arc::clone(&plan));
+        self.send_plan_swap(part, generation, plan, Box::default(), Some(racks));
     }
 
     pub fn set_master(&mut self, gain: f32) {
@@ -653,16 +1494,20 @@ impl Rack {
         self.send(Command::Panic);
     }
 
-    /// Plays `event` on every part at the next block, whatever its channel.
     pub fn play(&mut self, event: Event) {
         self.send(Command::Play(event));
     }
 
-    /// Moves control `id` of `part`'s script `slot` to `value`, as the user
-    /// turning it: its callbacks run on the audio thread.
     pub fn set_control(&mut self, part: usize, slot: u8, id: i32, value: i64) {
+        let Some(p) = self.part_mut(part) else {
+            return;
+        };
+        let generation = p.script.generation;
+        p.script.mark_dirty();
         self.send(Command::Control {
             part,
+            generation,
+            ui_seq: 0,
             slot,
             id,
             cell: 0,
@@ -671,19 +1516,20 @@ impl Rack {
         });
     }
 
-    /// Puts scripts' array saves under `root` (the plugin's is
-    /// [`user_saves`]); a later load of a saved path reads it first.
     pub fn set_saves(&mut self, root: PathBuf) {
         self.saves = Some(root);
     }
 
-    /// Whether the next ticks keep the parts' interfaces current.
     pub fn show_interfaces(&mut self, interfaces: Interfaces) {
+        if self.interfaces != Interfaces::Shown && interfaces == Interfaces::Shown {
+            for p in self.parts.iter_mut().flatten() {
+                p.script.look_needed = true;
+            }
+        }
         self.interfaces = interfaces;
     }
 
     /// Frees what the audio thread let go of and resends refused commands.
-    /// Call it from the control thread now and then.
     pub fn tick(&mut self) {
         let mut dropped = false;
         while self.channels.retired.recv().is_some() {
@@ -692,31 +1538,34 @@ impl Rack {
         if dropped {
             trim::release_freed_memory();
         }
-        while self.channels.units.recv().is_some() {}
-        while self.channels.sounds.recv().is_some() {}
-        while self.channels.typed.recv().is_some() {}
+        macro_rules! drain_drop {
+            ($($ring:expr),+ $(,)?) => {
+                $(while $ring.recv().is_some() {})+
+            };
+        }
+        drain_drop!(
+            self.channels.units,
+            self.channels.sounds,
+            self.channels.typed
+        );
         while let Some(recalling) = self.channels.recalled.recv() {
             self.recalled(*recalling);
         }
         self.files();
-        // Effect types and zone edits scripts asked for, built here.
         self.native_ready();
         self.script_requests();
-        // The interfaces catch up with what their scripts changed, and ask
-        // again: the editor shows each at most one tick late.
         while let Some(frame) = self.channels.looks.recv() {
-            let Some(Some(p)) = self.parts.get_mut(frame.part) else {
+            let Some(p) = self.part_mut(frame.part) else {
                 continue;
             };
             let Some(view) = p.view.as_mut() else {
                 continue;
             };
             if p.script.generation == frame.generation {
+                p.script.ui_epoch_seen = p.script.ui_epoch_seen.max(frame.ui_epoch);
                 view.refresh(&p.faces, p.path.as_deref(), frame);
                 p.named.look(view.tree());
             } else if view.frame.is_none() {
-                // A recall kept this view and moved its generation on: the
-                // frame goes back unread, or the view could never ask again.
                 view.frame = Some(frame);
             }
         }
@@ -728,35 +1577,57 @@ impl Rack {
             let Some(Some(p)) = self.parts.get_mut(n) else {
                 continue;
             };
+            let needed = p.script.look_needed
+                || epoch_advanced(&self.channels.ui_epochs, n, p.script.ui_epoch_seen);
+            if !needed {
+                continue;
+            }
             let Some(mut frame) = p.view.as_mut().and_then(|v| v.frame.take()) else {
                 continue;
             };
+            p.script.look_needed = false;
             (frame.part, frame.generation) = (n, p.script.generation);
+            self.looks_sent += 1;
             self.send(Command::Look(frame));
         }
-        while let Some(c) = self.channels.captured.recv() {
+        while let Some(mut c) = self.channels.captured.recv() {
             if let Some(Some(p)) = self.parts.get_mut(c.part)
                 && p.script.generation == c.generation
             {
+                p.script.persist_epoch_seen = p.script.persist_epoch_seen.max(c.persist_epoch);
+                let failed = picks::write_script_files(
+                    self.saves.as_deref(),
+                    p.source.as_deref(),
+                    c.take_files(),
+                );
+                p.diagnostics
+                    .extend(failed.into_iter().map(|detail| ir::Diagnostic {
+                        impact: ir::Impact::Cosmetic,
+                        feature: "preset".into(),
+                        detail,
+                    }));
                 p.script.asked = false;
                 crate::persist::landed(c, &mut p.script.latest, &mut p.script.spare);
             }
         }
-        // Ask again for every part with persistent values: what a save
-        // writes is at most one tick old.
         for n in 0..self.parts.len() {
             let Some(Some(p)) = self.parts.get_mut(n) else {
                 continue;
             };
             let s = &mut p.script;
-            let nothing = |v: &crate::persist::Vars| v.vars.is_empty();
-            if s.asked || s.vars.iter().all(nothing) {
+            let needed = s.capture_needed
+                || epoch_advanced(&self.channels.persist_epochs, n, s.persist_epoch_seen);
+            let nothing =
+                |v: &crate::persist::Vars| v.vars.is_empty() && v.widgets.is_empty() && !v.state;
+            if !needed || s.asked || s.vars.iter().all(nothing) {
                 continue;
             }
+            s.capture_needed = false;
             s.asked = true;
             let spare = s.spare.take().filter(|c| c.generation == s.generation);
             let mut c = spare.unwrap_or_else(|| Capture::new(n, s.generation, &s.vars));
             c.after(s.latest.as_deref());
+            self.captures_sent += 1;
             self.send(Command::Capture(c));
         }
         while let Some(c) = self.pending.pop_front() {
@@ -765,75 +1636,12 @@ impl Rack {
                 break;
             }
         }
-    }
-
-    /// The highest levels the audio thread published since the last read.
-    #[must_use]
-    pub fn meters(&self) -> Meters {
-        self.channels.meters.take()
-    }
-
-    /// The stats the audio thread published last, if any since the last read.
-    #[must_use]
-    pub fn stats(&self) -> Option<Stats> {
-        self.channels.stats.take()
-    }
-
-    fn mix_of(&self, part: usize) -> Mix {
-        self.parts
-            .get(part)
-            .and_then(|p| p.as_ref().map(|p| p.mix))
-            // A new part plays on the main output: a host often has only
-            // that one active.
-            .unwrap_or(Mix::DEFAULT)
-    }
-
-    fn silent(&self, part: usize) -> bool {
-        let soloed = self.parts.iter().flatten().any(|p| p.solo);
-        self.parts
-            .get(part)
-            .and_then(Option::as_ref)
-            .is_some_and(|p| p.mute || (soloed && !p.solo))
-    }
-
-    fn resend_mix(&mut self) {
-        for part in 0..MAX_PARTS {
-            if let Some(Some(p)) = self.parts.get(part) {
-                let mix = Mix {
-                    silent: self.silent(part),
-                    ..p.mix
-                };
-                self.send(Command::Mix(part, mix));
-            }
-        }
-    }
-
-    /// What host macro `n` moves on the audio side at its frame; None
-    /// leaves it to the control tick.
-    pub fn set_macro(&mut self, n: usize, target: Option<MacroTarget>) {
-        self.send(Command::Macro { n, target });
-    }
-
-    fn send(&mut self, command: Command) {
-        if !self.pending.is_empty() {
-            self.pending.push_back(command);
-            return;
-        }
-        if let Err(c) = self.channels.commands.send(command) {
-            self.pending.push_back(c);
-        }
+        self.flush_lua_replies();
     }
 }
 
-/// A preset of the part saves control `id` of script `slot`: its value is
-/// persistent, and not the instrument's alone (a page tab, a view's
-/// settings), so moving it changes what plays as that preset.
-fn saves(vars: &[crate::persist::Vars], slot: u8, id: i32) -> bool {
-    let of = vars.get(usize::from(slot)).map(|v| v.vars.as_slice());
-    of.unwrap_or_default()
-        .iter()
-        .any(|v| v.control == Some(id) && !v.instrument)
-}
+mod extra;
+use extra::*;
 
 #[cfg(test)]
 mod tests {
@@ -858,5 +1666,64 @@ mod tests {
         assert!(!super::saves(&vars, 0, 2), "a page tab");
         assert!(!super::saves(&vars, 0, 3), "not persistent");
         assert!(!super::saves(&vars, 1, 1), "no such script");
+    }
+
+    fn rack() -> super::Rack {
+        let store = contra_stream::Store::new(contra_stream::StoreConfig::DEFAULT).unwrap();
+        super::Rack::new(48_000, store, 64).0
+    }
+
+    #[test]
+    fn a_multi_past_the_rack_is_refused_before_it_changes_anything() {
+        let mut rack = rack();
+        let err = rack
+            .load(super::MAX_PARTS, std::path::Path::new("missing.nkm"))
+            .unwrap_err();
+        assert!(
+            matches!(err, crate::Error::PartOutOfRange { .. }),
+            "got {err}"
+        );
+        assert!(rack.multi().is_none());
+    }
+
+    /// `set_multi` could not read the multi but kept its path; the load that
+    /// later reads it still installs its scripts.
+    #[test]
+    fn a_multi_read_afresh_installs_its_scripts_at_the_path_already_held() {
+        let mut rack = rack();
+        let path = std::path::Path::new("later.nkm");
+        rack.set_multi(Some(path));
+        assert_eq!(rack.multi(), Some(path));
+        rack.take_notices();
+        let script = super::ir::Script {
+            name: "m".into(),
+            slot: 0,
+            source: "on init\n this is not ksp\nend on".into(),
+            saved: Vec::new(),
+            data: Vec::new(),
+            links: Vec::new(),
+            container: None,
+            player: false,
+        };
+        rack.install_multi_scripts(Some(path), vec![script]);
+        let notices = rack.take_notices();
+        assert!(
+            notices.iter().any(|n| n.starts_with("multi script:")),
+            "the scripts were built: {notices:?}"
+        );
+    }
+
+    /// Loading a base `.nki` itself drops every part's decoded copy of it.
+    #[test]
+    fn reloading_a_base_nki_drops_the_snapshot_bases_decoded_from_it() {
+        let nki = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/data/kontakt-envelope/case0.nki");
+        let base = contra_format_kontakt::open_snapshot_base(&nki).unwrap();
+        let mut rack = rack();
+        rack.snapshot_bases[1] = Some(std::sync::Arc::new(base));
+        assert!(rack.snapshot_base_for(1, &nki).is_some());
+        rack.load(0, &nki).unwrap();
+        assert!(rack.snapshot_base_for(1, &nki).is_none());
+        assert!(rack.snapshot_base_for(0, &nki).is_none());
     }
 }

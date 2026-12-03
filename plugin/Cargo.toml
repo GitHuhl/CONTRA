@@ -1,38 +1,51 @@
 [package]
 name = "contra-plugin"
-version = "3.0.0-dev"
+version = "0.6.30"
 edition.workspace = true
 license = "Apache-2.0"
-description = "CONTRA v3: the plugin shell over contra-host and contra-ui (CLAP, VST3)"
+description = "CONTRA: the plugin shell and standalone app over contra-host and contra-ui (CLAP, VST3; a Linux standalone app on request)"
 publish = false
 
 [lib]
 crate-type = ["cdylib", "staticlib", "rlib"]
 
+# CONTRA as an app of its own: `cargo run -p contra-plugin --features standalone --bin contra-standalone`.
+[[bin]]
+name = "contra-standalone"
+path = "src/main.rs"
+required-features = ["standalone"]
+
 [lints]
 workspace = true
 
 [features]
+# Counting allocator for the real-time tests: `cargo test --features rt-paranoid`.
+# Luau then allocates from the system heap through the counting allocator,
+# instead of installing contra-lua's own arena allocator (two can't link).
+rt-paranoid = ["moose/rt-paranoid", "contra-host/heap-profile"]
 default = ["clap", "vst3"]
-clap = ["dep:moose-clap", "dep:clap-sys"]
-vst3 = ["dep:moose-vst3"]
+clap = ["dep:moose-clap", "dep:clap-sys", "moose/clap"]
+vst3 = ["dep:moose-vst3", "moose/vst3"]
+standalone = ["dep:moose-standalone"]
 
 [dependencies]
-contra-align = {path = "../crates/app/align"}
-contra-host = {path = "../crates/app/host", features = ["align"]}
-contra-protocol = {path = "../crates/model/protocol"}
-contra-ui = {path = "../crates/app/ui"}
-contra-ui-model = {path = "../crates/model/ui-model"}
+contra-align = { path = "../crates/app/align" }
+contra-host = { path = "../crates/app/host", features = ["align"] }
+contra-protocol = { path = "../crates/model/protocol" }
+contra-ui = { path = "../crates/app/ui" }
+contra-ui-model = { path = "../crates/model/ui-model" }
 dirs = "5"
-contra-library = {path = "../crates/app/library"}
-moose = {workspace = true, features = ["mui"]}
-moose-clap = {workspace = true, features = ["mpe-input"], optional = true}
-moose-vst3 = {workspace = true, optional = true}
-clap-sys = {version = "0.5", optional = true}
-mui-native-dialog = {workspace = true, features = ["xdg-portal"]}
+contra-library = { path = "../crates/app/library" }
+moose = { workspace = true, features = ["morf"] }
+moose-clap = { workspace = true, features = ["mpe-input"], optional = true }
+moose-vst3 = { workspace = true, optional = true }
+clap-sys = { version = "0.5", optional = true }
+moose-standalone = { workspace = true, features = ["gui"], optional = true }
+
+morf-native-dialog = { workspace = true, features = ["xdg-portal"] }
 
 [dev-dependencies]
-moose-test = {workspace = true}
-contra-engine = {path = "../crates/engine/engine"}
-contra-ksp = {path = "../crates/script/ksp"}
-contra-stream = {path = "../crates/engine/stream"}
+moose-test = { workspace = true }
+contra-engine = { path = "../crates/engine/engine" }
+contra-ksp = { path = "../crates/script/ksp" }
+contra-stream = { path = "../crates/engine/stream" }

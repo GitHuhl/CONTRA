@@ -1,157 +1,4 @@
-//! What a group modulation moves and by how much.
-
-use crate::EffectParam;
-
-/// What a [`crate::Mod`] does.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum ModKind {
-    /// The group's [`Group::envelope`](crate::Group::envelope), shaping its level.
-    Envelope,
-    /// `source` scales the level along `curve`; `intensity` is −1..=1 and live.
-    /// A bipolar source (an LFO, pitch bend) enters as `(x + 1)/2`: it swings the level
-    /// down from unity and back. The route's gain follows as a one-pole with
-    /// time constant `tau_ms` (0: at once), so a controller ride glides.
-    Volume {
-        source: Source,
-        intensity: f32,
-        curve: Curve,
-        tau_ms: f32,
-    },
-    /// `source × depth × semitones` added to the pitch: `semitones` is the
-    /// route's range, `depth` (−1..=1) its live intensity. The semitones
-    /// follow as a one-pole with time constant `tau_ms` (0: at once).
-    Pitch {
-        source: Source,
-        semitones: f32,
-        depth: f32,
-        tau_ms: f32,
-    },
-    /// `source × amount` added to the pan (−1..=1).
-    Pan { source: Source, amount: f32 },
-    /// Moves the cutoff of the [`Filter`](crate::Filter) in group insert slot `insert` by
-    /// `source × depth × Filter::octaves` octaves; that filter runs per voice.
-    Cutoff {
-        source: Source,
-        insert: u8,
-        depth: f32,
-    },
-    /// Moves the resonance of the [`Filter`](crate::Filter) in group insert slot `insert` by
-    /// `source × depth × Filter::q_octaves` octaves of Q; that filter runs per voice.
-    /// On a [ladder](crate::Filter::ladder) it scales the resonance `1 − k/2` by
-    /// [`Curve::Signed`](crate::Curve::Signed) at `depth` instead, a bipolar
-    /// source read as `(x + 1)/2`.
-    Resonance {
-        source: Source,
-        insert: u8,
-        depth: f32,
-    },
-    /// Moves the gain of band `band` of the [`Eq`] in group insert slot
-    /// `insert` by `source × depth_db` dB, clamped to `±limit_db`, per voice;
-    /// `span_db` is the depth at the intensity knob's full travel.
-    ///
-    /// [`Eq`]: crate::EffectKind::Eq
-    EqGain {
-        source: Source,
-        insert: u8,
-        band: u8,
-        depth_db: f32,
-        limit_db: f32,
-        span_db: f32,
-    },
-    /// `source × depth` of the zone's [`Zone::start_mod`](crate::Zone::start_mod) frames added to
-    /// where its voices start, read at note-on.
-    SampleStart { source: Source, depth: f32 },
-    /// Scales the attack `t` of the [`Group::envelope`](crate::Group::envelope)
-    /// (`envelope` none) or of the group's breakpoint envelope `envelope`
-    /// (its first segment) at note-on by
-    /// `m = 1 − (1 − x)·|intensity|` (`x` read at note-on, `1 − x` for a
-    /// negative intensity): `t·m` when `floor_ms` is 0, else as a knob linear
-    /// in `ln(t + floor_ms)`, `floor_ms·((t + floor_ms)/floor_ms)^(m³) − floor_ms`.
-    Attack {
-        source: Source,
-        intensity: f32,
-        floor_ms: f32,
-        envelope: Option<u8>,
-    },
-    /// As [`ModKind::Attack`], on the amplitude envelope's release time.
-    Release {
-        source: Source,
-        intensity: f32,
-        floor_ms: f32,
-    },
-    /// Adds `source × depth` cycles (`depth` −1..=1) to the start phase of
-    /// the group's LFO `lfo`, `source` read at note-on.
-    LfoPhase { source: Source, lfo: u8, depth: f32 },
-    /// Moves the rate of the group's LFO `lfo` along its knob by
-    /// `source × depth` (knob units, `source` read at note-on): the rate
-    /// scales by `2^(source × depth × octaves)`, held within `range_hz`.
-    LfoRate {
-        source: Source,
-        lfo: u8,
-        depth: f32,
-        octaves: f32,
-        range_hz: [f32; 2],
-    },
-    /// Adds `source × depth × (hi − lo)` Hz to the rate of the group's
-    /// free-running (Hz) LFO `lfo`, `source` live: the LFO's phase integrates
-    /// the moving rate, held within `range_hz` `[lo, hi]`.
-    LfoHz {
-        source: Source,
-        lfo: u8,
-        depth: f32,
-        range_hz: [f32; 2],
-    },
-    /// Moves the rate of the group's tempo-synced LFO `lfo` along the
-    /// note-value ladder ([`NOTE_LADDER`]) by `source × depth × 29` places
-    /// (rounded, held on the ladder), `source` live: the phase integrates the
-    /// moving rate.
-    LfoDivision { source: Source, lfo: u8, depth: f32 },
-    /// Scales every route of the group's timed source `of` (an LFO or an
-    /// envelope) by `1 − (1 − x)·depth`, `x` the live `source`, a bipolar one
-    /// as `(x + 1)/2`.
-    Intensity {
-        source: Source,
-        of: Source,
-        depth: f32,
-    },
-    /// Moves the zone's loops by `source × depth` of the sample's frames,
-    /// read at note-on: start and end together, or the end only (`length`).
-    LoopShift {
-        source: Source,
-        length: bool,
-        depth: f32,
-    },
-    /// Adds `source × depth` to the voice's wavetable `value` (0..=1), live;
-    /// the sum is held within 0..=1, not wrapped.
-    Wavetable {
-        source: Source,
-        value: crate::TableValue,
-        depth: f32,
-    },
-    /// Scales cell `row` (a sample channel), `side` (0 left, 1 right) of
-    /// the [`Zone::mix`](crate::Zone::mix) of the group's zone `zone` (its
-    /// index in [`Group::zones`](crate::Group::zones)) by the live `source`,
-    /// 0..=1: a channel matrix that crossfades variants.
-    Mix {
-        source: Source,
-        zone: u16,
-        row: u8,
-        side: u8,
-    },
-    /// Adds `source × depth` (knob × `span`) to `param` of the per-voice
-    /// effect in group slot `insert`; `unipolar` reads an LFO as 0..=1.
-    EffectParam {
-        source: Source,
-        insert: u8,
-        param: EffectParam,
-        depth: f32,
-        span: f32,
-        unipolar: bool,
-    },
-    /// Scales the level of send `send` (its index in
-    /// [`Bus::sends`](crate::Bus::sends)) by the live `source`; a bus route.
-    Send { source: Source, send: u8 },
-}
+//! The sources a modulation route reads, and the laws it moves by.
 
 /// A sum of live sources, as a macro knob and what moves it:
 /// `base + Σ amount × input × Π factors`. [`Source::Blend`] reads it.
@@ -191,7 +38,8 @@ impl Factor {
 }
 
 /// A source through a transfer table: `table` holds the outputs for evenly
-/// spaced inputs 0..=1, read with linear interpolation; an LFO enters as
+/// spaced inputs 0..=1, read with linear interpolation (or held, `stepped`);
+/// an LFO enters as
 /// `(x + 1)/2`. Its source is never itself shaped.
 ///
 /// The output is used as is, in the domain the route that reads it consumes
@@ -205,6 +53,9 @@ pub struct Transfer {
     /// `1 − e^−1` of a step in this long. Read for an LFO source, from the
     /// LFO's own past, so it needs no state and follows the tempo.
     pub smooth_s: f32,
+    /// Each point holds until the next: `x` reads point `⌊(len − 1)·x⌋`,
+    /// never between two, so a 14-bit source steps where a 7-bit one would.
+    pub stepped: bool,
 }
 
 /// Taps of [`Transfer::smoothed`] over five time constants.
@@ -241,6 +92,9 @@ impl Transfer {
         };
         let at = x.clamp(0.0, 1.0) * last as f32;
         let i = (at as usize).min(last);
+        if self.stepped {
+            return self.table.get(i).copied().unwrap_or(x);
+        }
         let (a, b) = (
             self.table.get(i).copied().unwrap_or(x),
             self.table
@@ -253,13 +107,26 @@ impl Transfer {
     }
 }
 
+/// How a modulation route scales an envelope stage's duration `t` (ms) by
+/// `m = 1 − (1 − x)·|intensity|` (`x` on 0..=1, inverted as `1 − x` when
+/// `intensity < 0`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TimeScale {
+    /// Linear duration scaling: `t · m^power`.
+    Linear { power: u8 },
+    /// Logarithmic knob scaling in `ln(t + floor_ms)`:
+    /// `floor_ms · ((t + floor_ms) / floor_ms)^(m^power) − floor_ms`.
+    LogKnob { floor_ms: f32, power: u8 },
+}
+
 /// How a volume modulation turns its source into gain.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Curve {
+pub enum GainCurve {
     /// Linear in dB: `intensity ×` this many dB down at source 0.
     Decibels(f32),
-    /// `(1 − (1 − x) × intensity)^power`: the source pulls the gain down from
-    /// unity by its depth; power 1 is linear in amplitude.
+    /// `(1 − (1 − x') × |intensity|)^power`, where `x' = 1 − x` when
+    /// `intensity < 0`: the source pulls the gain down from unity by its
+    /// depth, never boosting above unity; power 1 is linear in amplitude.
     Depth { power: u8 },
     /// [`Self::Depth`] at power 1 on `x²`; a negative intensity reads `1 − x²`.
     Squared,
@@ -271,16 +138,19 @@ pub enum Curve {
     Signed,
 }
 
-impl Curve {
+impl GainCurve {
     /// Linear gain for source value `x` (0..=1) at `intensity`.
     #[must_use]
     pub fn gain(self, intensity: f32, x: f32) -> f32 {
         let x = x.clamp(0.0, 1.0);
         match self {
             Self::Decibels(range) => 10f32.powf(-range * intensity * (1.0 - x) / 20.0),
-            Self::Depth { power } => (1.0 - (1.0 - x) * intensity)
-                .max(0.0)
-                .powi(i32::from(power)),
+            Self::Depth { power } => {
+                let x = if intensity < 0.0 { 1.0 - x } else { x };
+                (1.0 - (1.0 - x) * intensity.abs())
+                    .max(0.0)
+                    .powi(i32::from(power))
+            }
             Self::Squared => {
                 let x = if intensity < 0.0 { 1.0 - x * x } else { x * x };
                 (1.0 - (1.0 - x) * intensity.abs()).max(0.0)
@@ -316,33 +186,14 @@ impl Exp2 {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::Exp2;
-
-    #[test]
-    fn the_quadratic_power_of_two_plays_a_two_semitone_bend_flat() {
-        let law = Exp2::Quadratic { c: 0.33971 };
-        let semitones = |st: f64| 12.0 * law.of(st / 12.0).log2();
-        // Kontakt on a ±2 st route: full bend up and down, a quarter each way.
-        for (st, heard) in [(2.0, 1.954), (-2.0, -1.958), (0.5, 0.480), (-0.5, -0.485)] {
-            assert!(
-                (semitones(st) - heard).abs() < 0.001,
-                "{st}: {}",
-                semitones(st)
-            );
-        }
-        assert_eq!(law.of(1.0), 2.0);
-        assert_eq!(Exp2::Exact.of(-1.0), 0.5);
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Wave {
     Sine,
     Triangle,
-    /// Falling.
+    /// Falling: `1 − 2p`.
     Saw,
+    /// Rising: `2p − 1`.
+    Ramp,
     /// High for `width` of the cycle.
     Square {
         width: f32,
@@ -376,10 +227,44 @@ pub enum Attractor {
     Rossler { a: f32, b: f32, c: f32 },
 }
 
+/// Per-note expression dimension (CLAP note expression / MPE / VST3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NoteExpr {
+    /// Per-note pressure (falls back to channel aftertouch), `0..=1`.
+    Pressure,
+    /// Per-note brightness / MPE timbre (falls back to CC 74), `0..=1`.
+    Brightness,
+    /// Per-note vibrato depth (falls back to CC 1), `0..=1`.
+    Vibrato,
+    /// Per-note expression (falls back to CC 11), `0..=1`.
+    Expression,
+    /// Per-note pitch expression, normalized `semitones / 12.0` clamped to `-1..=1`.
+    Tune,
+    /// Per-note gain multiplier (`0..=4`, unity at 1.0).
+    Gain,
+    /// Per-note stereo pan (`-1..=1`).
+    Pan,
+}
+
+/// An audio-rate envelope follower modulator in physical units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EnvelopeFollower {
+    /// Attack time constant in milliseconds.
+    pub attack_ms: f32,
+    /// Release time constant in milliseconds.
+    pub release_ms: f32,
+    /// Adaptive baseline smoothing time in milliseconds (`0` disables adaption).
+    pub adaption_ms: f32,
+    /// Input gain boost in dB.
+    pub gain_db: f32,
+}
+
 /// A per-note modulation source, 0..=1 unless noted.
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Source {
     Velocity,
+    /// Note-off release velocity, 0..=1 (0.5 when a note-off carried none).
+    ReleaseVelocity,
     Controller(u8),
     /// Controller `cc`, reading `start` (0..=127) until its first message
     /// on the channel arrives.
@@ -393,6 +278,15 @@ pub enum Source {
     /// aftertouch on its key) once it has one, else its channel's (an MPE
     /// member channel's is its one note's).
     Pressure,
+    /// A per-note expression dimension (CLAP/VST3/MPE), falling back to the
+    /// matching channel controller when no per-note value was sent.
+    NoteExpr(NoteExpr),
+    /// A MIDI 2.0 per-note controller (RPNC when `registered`, assignable APNC
+    /// otherwise), normalized `0..=1`; reads `0.0` until sent for the note.
+    PerNoteCc {
+        registered: bool,
+        index: u8,
+    },
     /// The note's key over 127.
     Key,
     /// The group's [`Group::envelopes`](crate::Group::envelopes) entry.
@@ -406,9 +300,16 @@ pub enum Source {
     /// Always 1.
     #[default]
     Constant,
-    /// The value a script sent this note for "from script" modulator `id`,
-    /// −1..=1; 0 until sent.
+    /// The value a script sent this note for script modulator `id`,
+    /// 0..=1 for unipolar targets; 0 until sent.
     Script(u16),
+    /// The value a script sent this note for script modulator `id` on a
+    /// bipolar route, −1..=1 (center 0 maps to 0.5 on unit/shaper domains);
+    /// 0 until sent.
+    ScriptBipolar(u16),
+    /// Macro `n` of a scripted program, −1..=1 as its script sets it: the
+    /// script writes it on script channel [`Source::MACRO_CHANNELS`]` + n`.
+    Macro(u16),
     /// 1 at note-on, falling linearly to 0 after `span_ms` held; frozen at
     /// key-up, so a release sample is quieter the longer its key was held.
     HeldTime {
@@ -418,15 +319,109 @@ pub enum Source {
     Random {
         bipolar: bool,
     },
+    /// The playing zone's [`Zone::envelopes`](crate::Zone::envelopes) entry
+    /// matching this slot, bipolar −1..=1; zones without one skip the route.
+    ZoneEnvelope(u8),
+    /// The group's [`Group::followers`](crate::Group::followers) entry,
+    /// tracking audio amplitude in `0..=1`.
+    EnvelopeFollower(u8),
 }
 
 impl Source {
-    /// The controller it reads, if any.
+    /// The first script channel a [`Source::Macro`] is sent on, above every
+    /// "from script" modulator id.
+    pub const MACRO_CHANNELS: u16 = 0x8000;
+
+    /// The controller it reads, if any: a note expression's fallback CC too.
     #[must_use]
     pub fn controller(self) -> Option<u8> {
         match self {
             Self::Controller(cc) | Self::ControllerFrom { cc, .. } => Some(cc),
+            Self::NoteExpr(NoteExpr::Brightness) => Some(74),
+            Self::NoteExpr(NoteExpr::Vibrato) => Some(1),
+            Self::NoteExpr(NoteExpr::Expression) => Some(11),
             _ => None,
+        }
+    }
+
+    /// Whether it reads the same for the whole of a note (what the note
+    /// started with), so a route can read it once at note-on.
+    #[must_use]
+    pub fn fixed_for_note(self) -> bool {
+        matches!(
+            self,
+            Self::Velocity
+                | Self::ReleaseVelocity
+                | Self::Key
+                | Self::Constant
+                | Self::Random { .. }
+        )
+    }
+
+    /// Whether this source produces a bipolar value in `−1..=1` that maps
+    /// onto `0..=1` via `(x + 1) / 2` for unit targets and shaper tables.
+    #[must_use]
+    pub fn is_bipolar(self) -> bool {
+        matches!(
+            self,
+            Self::Lfo(_)
+                | Self::PitchBend
+                | Self::NoteExpr(NoteExpr::Tune | NoteExpr::Pan)
+                | Self::Random { bipolar: true }
+                | Self::ZoneEnvelope(_)
+                | Self::ScriptBipolar(_)
+        )
+    }
+
+    /// The script channel it reads (a script modulator or a macro), if any.
+    #[must_use]
+    pub fn script_channel(self) -> Option<u16> {
+        match self {
+            Self::Script(id) | Self::ScriptBipolar(id) => Some(id),
+            Self::Macro(n) => Some(Self::MACRO_CHANNELS.saturating_add(n)),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Exp2;
+
+    #[test]
+    fn the_quadratic_power_of_two_plays_a_two_semitone_bend_flat() {
+        let law = Exp2::Quadratic { c: 0.33971 };
+        let semitones = |st: f64| 12.0 * law.of(st / 12.0).log2();
+        // Kontakt on a ±2 st route: full bend up and down, a quarter each way.
+        for (st, heard) in [(2.0, 1.954), (-2.0, -1.958), (0.5, 0.480), (-0.5, -0.485)] {
+            assert!(
+                (semitones(st) - heard).abs() < 0.001,
+                "{st}: {}",
+                semitones(st)
+            );
+        }
+        assert_eq!(law.of(1.0), 2.0);
+        assert_eq!(Exp2::Exact.of(-1.0), 0.5);
+    }
+
+    #[test]
+    fn curve_depth_negative_intensity_inverts_source_without_boosting() {
+        use super::GainCurve as Curve;
+        for power in [1u8, 3] {
+            let c = Curve::Depth { power };
+            // Positive depth: x=1 -> 1.0, x=0 -> (1 - d)^power.
+            assert!((c.gain(0.5, 1.0) - 1.0).abs() < 1e-6);
+            assert!((c.gain(0.5, 0.0) - 0.5f32.powi(i32::from(power))).abs() < 1e-6);
+            // Negative depth inverts x -> 1 - x and scales by |d|:
+            // x=0 -> 1.0, x=1 -> (1 - |d|)^power, never > 1.0.
+            assert!((c.gain(-0.5, 0.0) - 1.0).abs() < 1e-6);
+            assert!((c.gain(-0.5, 1.0) - 0.5f32.powi(i32::from(power))).abs() < 1e-6);
+            assert!((c.gain(-1.0, 1.0) - 0.0).abs() < 1e-6);
+            assert!((c.gain(-1.0, 0.0) - 1.0).abs() < 1e-6);
+            for k in 0..=10 {
+                let x = k as f32 / 10.0;
+                assert!(c.gain(-1.0, x) <= 1.0 + 1e-6);
+            }
         }
     }
 }

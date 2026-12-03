@@ -286,6 +286,7 @@ fn an_ncw_head_stays_compressed_and_plays_exactly() {
         frames,
         rate: 48_000,
         keystream: None,
+        raw: None,
     };
     let (source, fmt) = contra_stream::open(&sample).unwrap();
     let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
@@ -347,6 +348,7 @@ fn the_samples_of_one_file_open_it_once() {
         frames,
         rate: 48_000,
         keystream: None,
+        raw: None,
     };
     let handles = || {
         (std::fs::read_dir("/proc/self/fd").unwrap().flatten())
@@ -375,26 +377,40 @@ fn the_samples_of_one_file_open_it_once() {
 
 #[test]
 fn load_progress_counts_pinned_bytes_for_new_and_reused_pages() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    #[derive(Default)]
+    struct AtomicObserver {
+        total: AtomicU64,
+        done: AtomicU64,
+    }
+    impl contra_stream::LoadObserver for AtomicObserver {
+        fn begin(&self) {
+            self.total.store(0, Ordering::Relaxed);
+            self.done.store(0, Ordering::Relaxed);
+        }
+        fn sample_total(&self, bytes: u64) {
+            self.total.store(bytes, Ordering::Relaxed);
+        }
+        fn samples(&self, bytes: u64) {
+            self.done.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
     let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
-    let progress = Arc::new(contra_protocol::LoadProgress::default());
-    store.set_progress(Arc::clone(&progress));
+    let progress = Arc::new(AtomicObserver::default());
+    store.set_progress(Arc::clone(&progress) as Arc<dyn contra_stream::LoadObserver>);
     let (key, source) = ramp(2 * PAGE_FRAMES);
-    progress.begin();
-    progress.stage(contra_protocol::LoadStage::Samples);
+    contra_stream::LoadObserver::begin(progress.as_ref());
     let first = store
         .load(&key, source.clone(), 2 * PAGE_FRAMES, &[0..2 * PAGE_FRAMES])
         .unwrap();
-    let loaded = progress.snapshot();
-    assert_eq!(loaded.bytes, store.pinned_bytes());
-    assert_eq!(loaded.percent, 85);
-    progress.begin();
-    progress.stage(contra_protocol::LoadStage::Samples);
+    let loaded = progress.done.load(Ordering::Relaxed);
+    assert_eq!(loaded, store.pinned_bytes());
+    assert_eq!(progress.total.load(Ordering::Relaxed), loaded);
+    contra_stream::LoadObserver::begin(progress.as_ref());
     let second = store
         .load(&key, source, 2 * PAGE_FRAMES, &[0..2 * PAGE_FRAMES])
         .unwrap();
-    let reused = progress.snapshot();
-    assert_eq!(reused.bytes, loaded.bytes);
-    assert_eq!(reused.percent, 85);
+    assert_eq!(progress.done.load(Ordering::Relaxed), loaded);
     drop((first, second));
 }
 
@@ -472,4 +488,23 @@ fn stores_that_share_pages_in_the_process_pin_one_copy_of_an_instrument() {
     assert!(second.is_pinned(0));
     assert_eq!(b.client().stats().bytes_read, 0);
     drop((first, second));
+}
+
+/// A sample a loader handle loads streams through the owner's I/O thread,
+/// and dropping the handle leaves that thread serving.
+#[test]
+fn a_loader_handle_loads_into_the_store_and_its_drop_keeps_the_io_thread() {
+    let store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let client = store.client();
+    let (key, source) = ramp(8 * PAGE_FRAMES);
+    let mut loader = store.loader();
+    let sample = loader.load(&key, source, 8 * PAGE_FRAMES, &[]).unwrap();
+    drop(loader);
+    let first = 5 * PAGE_FRAMES + 100;
+    sample.prefetch(&client, first, 300, 0, 1.0, false);
+    let mut out = vec![[0.0; 2]; 300];
+    assert!(eventually(
+        || sample.read(&client, first, &mut out).missing == 0
+    ));
+    assert_eq!(out[0][0], value(first));
 }

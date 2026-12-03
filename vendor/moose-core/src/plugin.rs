@@ -2,7 +2,7 @@ use crate::buffer::AudioBuffer;
 use crate::bus::BusLayout;
 use crate::config::AudioConfig;
 use crate::events::EventList;
-use crate::info::PluginInfo;
+use crate::info::{HostIdentity, PluginInfo};
 use crate::process::{ProcessContext, ProcessStatus};
 use moose_params::sample::Sample;
 
@@ -28,14 +28,30 @@ pub enum PreparationError {
 }
 /// Offaudio activation request, distinct from a bounded audio-thread reset.
 /// Keeps the exact maximum and its provenance; never substitutes scratch size.
+/// Build it with [`Self::new`] (fields may be added).
+#[non_exhaustive]
 pub struct PreparationConfig {
     pub audio: AudioConfig,
     pub frame_bound: PreparationFrameBound,
+    /// The wrapper and host application driving this activation. Set by
+    /// every format wrapper and by the static and hot-reload shells; `None`
+    /// only for callers outside a wrapper (offline drivers, test harnesses).
+    pub host: Option<HostIdentity>,
 }
 impl PreparationConfig {
     #[must_use]
     pub fn new(audio: AudioConfig, frame_bound: PreparationFrameBound) -> Self {
-        Self { audio, frame_bound }
+        Self {
+            audio,
+            frame_bound,
+            host: None,
+        }
+    }
+    /// Attach the host identity (set by format wrappers).
+    #[must_use]
+    pub fn with_host(mut self, host: HostIdentity) -> Self {
+        self.host = Some(host);
+        self
     }
     /// # Errors
     /// Returns `InvalidGeometry` for a nonpositive or nonfinite sample rate or zero block size.
@@ -55,22 +71,25 @@ impl PreparationConfig {
 ///
 /// `PluginRuntime` is the surface every format wrapper (CLAP, VST3,
 /// VST2, LV2, AU, AAX) consumes. The `moose::plugin!` macro generates
-/// an `impl PluginRuntime for __HotShellWrapper` from the user's
-/// `moose_plugin::PluginLogic` impl, bridging the user-facing trait
-/// into this GUI-free format-wrapper surface so `moose-core` doesn't
-/// pull in `moose-gui` types.
+/// an `impl PluginRuntime` for its shell wrapper from the user's
+/// `moose::Plugin` impl (via `moose_plugin::PluginLogicCore`), bridging
+/// the user-facing trait into this GUI-free format-wrapper surface so
+/// `moose-core` doesn't pull in `moose-gui` types.
 ///
 /// What plugin authors implement instead:
 ///
 /// ```ignore
-/// impl moose::prelude::PluginLogic for MyPlugin {
-///     type Params = MyPluginParams;
-///     fn reset(&mut self, config: &AudioConfig) { /* ... */ }
-///     fn process(&mut self, /* ... */) -> ProcessStatus { /* ... */ }
+/// impl moose::prelude::Plugin for MyPlugin {
+///     type Shared = MyPluginParams;
+///     type MainThread = ();
+///     type Processor = MyProcessor;
+///     fn main_thread(_shared: &Arc<MyPluginParams>) {}
+///     fn activate(/* ... */) -> Result<MyProcessor, PreparationError> { /* ... */ }
+///     fn process(/* ... */) -> ProcessStatus { /* ... */ }
 ///     fn editor(params: Arc<MyPluginParams>) -> Box<dyn Editor> { /* ... */ }
 /// }
 ///
-/// moose::plugin! { logic: MyPlugin, params: MyPluginParams }
+/// moose::plugin! { plugin: MyPlugin, params: MyPluginParams }
 /// ```
 ///
 /// The macro-emitted `impl PluginRuntime` routes each method directly
@@ -161,10 +180,11 @@ pub trait PluginRuntime: Send + 'static {
     /// Called once after construction. Not real-time safe.
     fn init(&mut self) {}
 
-    /// Called when sample rate, max block size, or processing mode
-    /// changes. Reset filters, delay lines, etc., and size any
-    /// mode-dependent buffers off `config.process_mode`. Not real-time
-    /// safe.
+    /// Clear DSP state (filters, delay lines, voices) back to silence.
+    /// May run on the audio thread (CLAP `reset`, VST3
+    /// `setProcessing(false)`, AU `AudioUnitReset`): must not allocate,
+    /// lock or block. Size buffers in [`Self::prepare`]. Wrappers run it
+    /// in an `rt-paranoid` section.
     fn reset(&mut self, config: &AudioConfig);
 
     /// Fallible OFFAUDIO activation. Native adapters call this before marking
@@ -176,7 +196,9 @@ pub trait PluginRuntime: Send + 'static {
         false
     }
 
-    /// Prepare the runtime before activation.
+    /// Prepare for a sample rate, max block size and processing mode
+    /// before activation, on the host's main thread. May allocate: size
+    /// buffers here. Default: validate, then [`Self::reset`].
     ///
     /// # Errors
     /// Returns an error when the configuration or runtime cannot be prepared.
@@ -196,26 +218,40 @@ pub trait PluginRuntime: Send + 'static {
 
     /// Save extra state beyond parameter values. Empty `Vec` means
     /// "no extra state": matches the user-facing
-    /// `moose_plugin::PluginLogic::save_state` shape so the wrapper
+    /// `moose_plugin::PluginLogicCore::save_state` shape so the wrapper
     /// bridge is a passthrough rather than an `Option<Vec<u8>>` to
     /// `Vec<u8>` translation.
     ///
-    /// The legacy custom-state serializer. [`Self::snapshot_into`] (whose
-    /// user-facing default delegates here) is the path every format now
-    /// uses: CLAP / VST3 / AU read the lock-free snapshot slot the shell
-    /// publishes from the audio thread, and LV2 serializes live through
-    /// `snapshot_into` off its non-realtime save thread - so a host save
-    /// never stalls audio. Overriding only the user-facing `save_state`
-    /// still round-trips, it just runs on the audio thread for the RT
-    /// slot, which is why `snapshot_into` is the preferred path.
+    /// Serialized on demand when the host saves: on the host thread while
+    /// the wrapper isn't processing, else once at the end of the next block
+    /// (see `moose_core::wrapper::custom_state_for_save`). Never runs per
+    /// block unless the plugin opts in through [`Self::snapshot_into`].
     fn save_state(&self) -> Vec<u8> {
         Vec::new()
+    }
+
+    /// Save extra state with host-reported [`StateContext`](crate::state::StateContext).
+    ///
+    /// Called strictly on the host/main thread when the wrapper owns the plugin
+    /// (never on the audio thread). Return `Some(bytes)` to supply a
+    /// context-specific payload (including `Some(Vec::new())` to intentionally
+    /// omit custom state for a context such as `StateContext::Preset`). Default
+    /// returns `None`, falling through to the off-thread contextual snapshot
+    /// lane ([`crate::snapshot::SnapshotPublisher::publish_for_context`]), the
+    /// ordinary snapshot lane, [`Self::snapshot_into`], and [`Self::save_state`].
+    ///
+    /// Plugins that also need context-specific payloads while audio processing
+    /// is actively running should publish them off-thread via
+    /// [`crate::snapshot::SnapshotPublisher::publish_for_context`] so the audio
+    /// thread never allocates or runs state serialization.
+    fn save_state_with_context(&self, _context: crate::state::StateContext) -> Option<Vec<u8>> {
+        None
     }
 
     /// Serialize the plugin's custom state into `buf` (cleared on entry) -
     /// the real-time path CLAP / VST3 / AU publish to the lock-free slot.
     /// Returns whether the plugin publishes snapshots at all (see
-    /// `moose_plugin::PluginLogic::snapshot_into`), whose default delegates
+    /// `moose_plugin::PluginLogicCore::snapshot_into`), whose default delegates
     /// to `save_state`, so this covers legacy `save_state`-only plugins
     /// too. Exposed so non-realtime save paths (LV2, the standalone host)
     /// can compute live state here instead of reading the version-gated
@@ -226,7 +262,7 @@ pub trait PluginRuntime: Send + 'static {
     }
 
     /// Restore extra state. Matches the user-facing
-    /// `moose_plugin::PluginLogic::load_state` `Result` shape so the
+    /// `moose_plugin::PluginLogicCore::load_state` `Result` shape so the
     /// wrapper bridge is a passthrough.
     ///
     /// **Concurrency contract.** Called on the audio thread between
@@ -237,10 +273,29 @@ pub trait PluginRuntime: Send + 'static {
     /// # Errors
     ///
     /// Returns `Err` when the macro-generated impl forwards a
-    /// `PluginLogic::load_state` failure (malformed bytes, version
+    /// `PluginLogicCore::load_state` failure (malformed bytes, version
     /// skew between session file and plugin build, etc).
     fn load_state(&mut self, _data: &[u8]) -> Result<(), crate::state::StateLoadError> {
         Ok(())
+    }
+
+    /// Restore extra state with host-reported [`StateContext`](crate::state::StateContext).
+    ///
+    /// Default delegates to [`Self::load_state`] when `data` is non-empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` when the plugin rejects the state payload.
+    fn load_state_with_context(
+        &mut self,
+        data: &[u8],
+        _context: crate::state::StateContext,
+    ) -> Result<(), crate::state::StateLoadError> {
+        if data.is_empty() {
+            Ok(())
+        } else {
+            self.load_state(data)
+        }
     }
 
     /// Refresh the lock-free snapshot slot from the current state.
@@ -278,6 +333,139 @@ pub trait PluginRuntime: Send + 'static {
         None
     }
 
+    /// Plugin-defined state schema version. `0` (default) preserves legacy
+    /// OAST v1 envelopes; returning `>= 1` writes OAST v2 envelopes carrying
+    /// this schema version and stable string parameter IDs.
+    #[must_use]
+    fn state_schema_version() -> u32
+    where
+        Self: Sized,
+    {
+        0
+    }
+
+    /// Composable `v -> v + 1` migration chain upgrading older state envelopes
+    /// up to [`Self::state_schema_version`] on the host thread before applying
+    /// parameters or custom state.
+    #[must_use]
+    fn state_migrations() -> crate::state::StateMigrationChain
+    where
+        Self: Sized,
+    {
+        crate::state::StateMigrationChain::new(Self::state_schema_version())
+    }
+
+    /// Check custom state bytes before a load is applied or queued.
+    ///
+    /// Runs on the host thread inside the wrapper's state callback, before
+    /// [`Self::load_state`]. While the plugin is processing, a load is queued
+    /// for the audio thread and the host may get its answer before
+    /// `load_state` runs; rejecting bad bytes here is the only way that load
+    /// can still fail. Receiverless for the same reason as
+    /// [`Self::migrate_state`]: it can't alias the audio thread's `&mut self`.
+    ///
+    /// Default: accept everything, leaving the verdict to `load_state`.
+    ///
+    /// # Errors
+    ///
+    /// The state is not one this plugin can load; the whole load fails and
+    /// params stay as they were.
+    fn validate_state(_data: &[u8]) -> Result<(), crate::state::StateLoadError>
+    where
+        Self: Sized,
+    {
+        Ok(())
+    }
+
+    /// Context-aware variant of [`Self::validate_state`]. Default delegates to
+    /// [`Self::validate_state`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` when `data` is invalid for `context`.
+    fn validate_state_with_context(
+        data: &[u8],
+        _context: crate::state::StateContext,
+    ) -> Result<(), crate::state::StateLoadError>
+    where
+        Self: Sized,
+    {
+        Self::validate_state(data)
+    }
+
+    /// Decode custom state bytes off the audio thread into a typed,
+    /// ready-to-swap [`DecodedState`](crate::state::DecodedState).
+    ///
+    /// Opt-in zero-allocation RT swap hook. When this returns `Ok(Some(decoded))`,
+    /// the wrapper skips [`Self::load_state`] and instead hands `&mut decoded` to
+    /// [`Self::apply_decoded_state`] inside an `RtSection` on the audio thread
+    /// (retiring whatever old state was swapped into `decoded` back to the host
+    /// thread to drop). Returning `Ok(None)` (the default) preserves the
+    /// backwards-compatible [`Self::load_state`] path.
+    ///
+    /// Runs synchronously on the host thread, so returning `Err` rejects the
+    /// load and rolls back parameters immediately even while audio is running.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` when `data` cannot be decoded into valid plugin state.
+    fn decode_state(
+        _data: &[u8],
+    ) -> Result<Option<crate::state::DecodedState>, crate::state::StateLoadError>
+    where
+        Self: Sized,
+    {
+        Ok(None)
+    }
+
+    /// Context-aware variant of [`Self::decode_state`]. Default delegates to
+    /// [`Self::decode_state`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` when `data` cannot be decoded for `context`.
+    fn decode_state_with_context(
+        data: &[u8],
+        _context: crate::state::StateContext,
+    ) -> Result<Option<crate::state::DecodedState>, crate::state::StateLoadError>
+    where
+        Self: Sized,
+    {
+        Self::decode_state(data)
+    }
+
+    /// Swap a state decoded by [`Self::decode_state`] into the live processor.
+    ///
+    /// Called on the audio thread inside an `RtSection` (or on the host thread
+    /// while stopped): **must not allocate, deallocate, lock, or block**. Use
+    /// [`DecodedState::swap_with`](crate::state::DecodedState::swap_with) to
+    /// exchange the new state with the current state in place; the old state
+    /// stays inside `decoded` and is dropped off the audio thread.
+    fn apply_decoded_state(&mut self, _decoded: &mut crate::state::DecodedState) {}
+
+    /// Context-aware variant of [`Self::apply_decoded_state`]. Default
+    /// delegates to [`Self::apply_decoded_state`].
+    fn apply_decoded_state_with_context(
+        &mut self,
+        decoded: &mut crate::state::DecodedState,
+        _context: crate::state::StateContext,
+    ) {
+        self.apply_decoded_state(decoded);
+    }
+
+    /// Swap a persisted-state payload decoded off-thread by
+    /// `PluginExport::decode_persist_state` into the live processor inside an
+    /// `RtSection` (zero allocations, zero deallocations, zero locks).
+    ///
+    /// Use [`DecodedState::swap_with`](crate::state::DecodedState::swap_with) so
+    /// the displaced value stays in `decoded` and drops off the audio thread.
+    fn apply_decoded_persist(
+        &mut self,
+        _decoded: &mut crate::state::DecodedState,
+        _context: crate::state::StateContext,
+    ) {
+    }
+
     /// Processing latency in samples. Host uses this for delay compensation.
     /// Return 0 if the plugin adds no latency (default).
     fn latency(&self) -> u32 {
@@ -285,6 +473,9 @@ pub trait PluginRuntime: Send + 'static {
     }
 
     /// Tail time in samples. Return `u32::MAX` for infinite tail.
+    /// AU v2 and AU v3 report this sentinel as 10 seconds. For a longer
+    /// AU tail, return a finite sample count; AU converts it to seconds
+    /// using the current sample rate.
     /// Return 0 for no tail (default).
     fn tail(&self) -> u32 {
         0

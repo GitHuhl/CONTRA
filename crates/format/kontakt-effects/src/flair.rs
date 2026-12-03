@@ -145,58 +145,75 @@ pub fn flair(p: [f32; 15]) -> ir::EffectKind {
     })
 }
 
-/// A Flair's knobs as a script moves them: every move rebuilds it from all.
-pub fn model() -> ir::KnobModel {
-    ir::KnobModel {
-        knobs: (0..15).map(ir::SlotKnob::Knob).collect(),
-        saved: INIT.into(),
-        build: |p| Some(flair(p.try_into().ok()?)),
+/// Decode a saved `BParFXFlair` (`0x5c`, v0x51, 66 bytes) into [`INIT`]'s
+/// knob order (`Kontakt 8.exe` [ref] ([ref] = 97.0`),
+/// and `.rdata` parameter table [ref]..[ref]):
+/// 10 floats (`amount`, `pitch_norm`, `rate`, `width`, `mix`, `voices`,
+/// `feedback`, `damping`, `detune`, `offset`), 1 bool (`invert_phase`),
+/// 3 `i32`s (`mode` 0..=2, `scan_mode` 0..=2, `chord` 0..=23), then 3 sync
+/// floats + 1 sync bool.
+#[must_use]
+pub fn saved(version: u16, public: &[u8]) -> Option<[f32; 15]> {
+    if version != 0x51 || public.len() < 66 {
+        return None;
     }
+    let mut cur = crate::module::Cursor::new(public);
+    let [
+        amount,
+        pitch_norm,
+        rate,
+        width,
+        mix,
+        voices,
+        feedback,
+        damping,
+        detune,
+        offset,
+    ] = cur.f32_array()?;
+    let pitch = (97.0 * pitch_norm.clamp(0.0, 1.0)).trunc().clamp(0.0, 96.0);
+    let invert = crate::module::bool_f(cur.bool()?);
+    let mode = cur.i32()?;
+    let scan_mode = cur.i32()?;
+    let chord = cur.i32()?;
+    if !(0..=2).contains(&mode) || !(0..=2).contains(&scan_mode) || !(0..=23).contains(&chord) {
+        return None;
+    }
+    let unit = crate::module::bool_f(cur.f32()? > 1e-9);
+    Some([
+        mode as f32,
+        chord as f32,
+        invert,
+        rate,
+        unit,
+        feedback,
+        amount,
+        width,
+        pitch,
+        damping,
+        voices,
+        detune,
+        mix,
+        offset,
+        scan_mode as f32,
+    ])
 }
 
-/// What `$EFFECT_TYPE_FLAIR` (42) loads, as Morphology Evolved, Conflux
-/// and Shreddage load it: [`INIT`], every knob through [`model`].
-pub fn slot_type() -> ir::SlotType {
-    let effect = ir::Effect {
-        kind: flair(INIT),
-        bypass: false,
-        output: 1.0,
-        dry: 0.0,
-    };
-    ir::SlotType {
-        id: 42,
-        subtype: false,
-        reads: 0,
-        kind: 42,
-        effect: Some(effect),
-        laws: [].into(),
-        model: Some(model()),
-    }
-}
-
-/// The KSP names of [`model`]'s knobs but the unit (see the module docs): a
-/// straight 0..1 for the continuous ones; mode, chord, pitch (a note) and
-/// the switches are raw.
-pub fn rows() -> [(&'static str, ir::KnobTarget, ir::Law); 14] {
-    use ir::KnobTarget::Slot;
-    use ir::SlotKnob::Knob;
-    let unit = || ir::Law::Linear { lo: 0.0, hi: 1.0 };
-    let raw = || ir::Law::Linear { lo: 0.0, hi: 1e6 };
-    [
-        ("$ENGINE_PAR_FLAIR_MODE", Slot(Knob(0)), raw()),
-        ("$ENGINE_PAR_FLAIR_CHORD", Slot(Knob(1)), raw()),
-        ("$ENGINE_PAR_FLAIR_INVERT_PHASE", Slot(Knob(2)), raw()),
-        ("$ENGINE_PAR_FLAIR_RATE", Slot(Knob(3)), unit()),
-        ("$ENGINE_PAR_FLAIR_FEEDBACK", Slot(Knob(5)), unit()),
-        ("$ENGINE_PAR_FLAIR_AMOUNT", Slot(Knob(6)), unit()),
-        ("$ENGINE_PAR_FLAIR_WIDTH", Slot(Knob(7)), unit()),
-        ("$ENGINE_PAR_FLAIR_PITCH", Slot(Knob(8)), raw()),
-        ("$ENGINE_PAR_FLAIR_DAMPING", Slot(Knob(9)), unit()),
-        ("$ENGINE_PAR_FLAIR_VOICES", Slot(Knob(10)), unit()),
-        ("$ENGINE_PAR_FLAIR_DETUNE", Slot(Knob(11)), unit()),
-        ("$ENGINE_PAR_FLAIR_MIX", Slot(Knob(12)), unit()),
-        ("$ENGINE_PAR_FLAIR_OFFSET", Slot(Knob(13)), unit()),
-        ("$ENGINE_PAR_FLAIR_SCANMODE", Slot(Knob(14)), raw()),
+crate::define_array_effect! {
+    n: 15,
+    id: crate::module::ids::FLAIR,
+    module_id: 0x5c,
+    versions: (0, u32::MAX),
+    name: "Flair",
+    script_type: 42,
+    mix: crate::module::MixMode::OwnMix,
+    build: flair,
+    prefix: "FLAIR_",
+    rows: [
+        0 => MODE : raw,         1 => CHORD : raw,         2 => INVERT_PHASE : raw,
+        3 => RATE : unit,        5 => FEEDBACK : unit,     6 => AMOUNT : unit,
+        7 => WIDTH : unit,       8 => PITCH : raw,         9 => DAMPING : unit,
+        10 => VOICES : unit,    11 => DETUNE : unit,      12 => MIX : unit,
+        13 => OFFSET : unit,    14 => SCANMODE : raw,
     ]
 }
 
@@ -228,6 +245,40 @@ mod tests {
         assert_eq!(
             (c.mode, c.polarity, c.mix),
             (ir::CombMode::Standard, ir::Polarity::Normal, 0.5)
+        );
+    }
+
+    #[test]
+    fn saved_decodes_v51_flair_record() {
+        let mut public = Vec::new();
+        // amount, pitch (0.5 -> trunc(48.5) = 48), rate, width, mix, voices, feedback, damping, detune, offset
+        for v in [1.0f32, 0.5, 0.360_584, 0.25, 0.5, 0.5, 0.4, 0.1, 0.2, 0.3] {
+            public.extend(v.to_le_bytes());
+        }
+        public.push(1); // invert_phase
+        public.extend(1i32.to_le_bytes()); // mode = ThruZero
+        public.extend(2i32.to_le_bytes()); // scan_mode = SawDown
+        public.extend(3i32.to_le_bytes()); // chord = 3
+        for v in [-1.0f32, 0.0, 0.0] {
+            public.extend(v.to_le_bytes());
+        }
+        public.push(0);
+        let decoded = saved(0x51, &public).unwrap();
+        assert_eq!(decoded[0], 1.0); // mode
+        assert_eq!(decoded[1], 3.0); // chord
+        assert_eq!(decoded[2], 1.0); // invert
+        assert_eq!(decoded[8], 48.0); // pitch
+        assert_eq!(decoded[14], 2.0); // scan_mode
+        let ir::EffectKind::CombBank(c) = flair(decoded) else {
+            panic!("comb bank");
+        };
+        assert_eq!(
+            (c.mode, c.scan_shape, c.polarity),
+            (
+                ir::CombMode::ThruZero,
+                ir::ScanShape::SawDown,
+                ir::Polarity::Inverted
+            )
         );
     }
 }

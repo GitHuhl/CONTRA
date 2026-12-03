@@ -1,15 +1,13 @@
-//! A part's mapping, as v2 showed it: its groups with a filter, its zones
-//! on a key × velocity grid in their group's colour, the zones under the
-//! cell last picked, and the picked zone's root, tune, volume and pan. A
-//! pick auditions; picking the same cell again cycles the zones under it.
+//! A part's mapping: filterable groups, key × velocity zone grid, stacked
+//! zones under the clicked cell, and picked-zone detail with audition.
 
-use mui::prelude::*;
+use morf::prelude::*;
 
 use super::rack::pan_text;
 use super::{Action, Part, View, Zone};
 use crate::keyboard::note_name;
 use crate::kit::{self, button, field, list_row, section};
-use crate::theme::{SPACE, TEXT, TIGHT, hairline, lift, part_color, secondary};
+use crate::theme::{HAIR, SPACE, TEXT, TIGHT, hairline, lift, part_color, secondary};
 
 pub(super) fn view(ui: &mut Ui, p: &Part, n: usize, v: &mut View, out: &mut Vec<Action>) -> El {
     if p.zones.is_empty() {
@@ -78,21 +76,20 @@ fn groups(ui: &mut Ui, p: &Part, n: usize, v: &mut View) -> El {
         rows.push(r.el);
     }
     col(rows)
-        .gap(1)
+        .gap(HAIR)
         .w(TEXT * 13.)
         .h(TEXT * 22.)
         .shrink(0)
         .scroll()
+        .id(format!("part-{n}-groups"))
 }
 
-/// The keys the grid spans: the shown zones', whole octaves.
 fn span(zones: &[&Zone]) -> (u8, u8) {
     let lo = zones.iter().map(|z| z.keys.0).min().unwrap_or(36);
     let hi = zones.iter().map(|z| z.keys.1).max().unwrap_or(96);
     (lo - lo % 12, (hi - hi % 12 + 11).min(127))
 }
 
-/// The zones of `zones` (by index into the part's) that hold `cell`.
 fn holding(p: &Part, zones: &[usize], (key, vel): (u8, u8)) -> Vec<usize> {
     zones
         .iter()
@@ -129,7 +126,6 @@ fn grid(
         let key = lo + ((at.x / size.width * keys).floor().clamp(0., keys - 1.)) as u8;
         let vel = (127. - (at.y / size.height * 127.).floor()).clamp(1., 127.) as u8;
         let hits = holding(p, shown, (key, vel));
-        // The same cell again: the next zone under it.
         let next = match (v.mapping_cell == Some((key, vel)), v.mapping_zone) {
             (true, Some(z)) => hits.iter().position(|&h| h == z).map_or(0, |i| i + 1),
             _ => 0,
@@ -162,12 +158,11 @@ fn grid(
             let x = s.width * o as f64 / octaves as f64;
             draw.push(Draw::fill(rect(x, 0., x + 1., s.height), hairline()));
         }
-        // The picked zone last, so its outline is on top.
-        let order = cells
+        for &(x0, x1, y0, y1, c, picked) in cells
             .iter()
             .filter(|c| !c.5)
-            .chain(cells.iter().filter(|c| c.5));
-        for &(x0, x1, y0, y1, c, picked) in order {
+            .chain(cells.iter().filter(|c| c.5))
+        {
             let r = rect(x0 * s.width, y0 * s.height, x1 * s.width, y1 * s.height);
             draw.push(Draw::fill(r.clone(), Fill::from(c.with_alpha(0.35))));
             let edge = if picked {
@@ -186,10 +181,14 @@ fn grid(
     .named("Zones")
     .tip("Click a cell to audition · again to cycle the zones under it")
     .id(id);
-    let groups = p.groups.len();
     col![
         row![
-            caption(format!("{} zones · {groups} groups", p.zones.len())).fill(secondary()),
+            caption(format!(
+                "{} zones · {} groups",
+                p.zones.len(),
+                p.groups.len()
+            ))
+            .fill(secondary()),
             spacer(),
             caption(format!("{}–{}", note_name(lo), note_name(hi))).fill(secondary()),
         ],
@@ -214,13 +213,12 @@ fn under(ui: &mut Ui, p: &Part, n: usize, v: &mut View) -> El {
         return spacer().h(0);
     };
     let all: Vec<usize> = (0..p.zones.len()).collect();
-    let hits = holding(p, &all, cell);
     let mut rows = vec![section(&format!(
         "Zones under {} · velocity {}",
         note_name(cell.0),
         cell.1
     ))];
-    for z in hits {
+    for z in holding(p, &all, cell) {
         let Some(zone) = p.zones.get(z) else { continue };
         let at = format!(
             "{}–{} / {}–{}",
@@ -241,7 +239,7 @@ fn under(ui: &mut Ui, p: &Part, n: usize, v: &mut View) -> El {
         }
         rows.push(r.el);
     }
-    col(rows).gap(1).w(Len::Pct(100.))
+    col(rows).gap(HAIR).w(Len::Pct(100.))
 }
 
 fn detail(ui: &mut Ui, p: &Part, n: usize, v: &View, out: &mut Vec<Action>) -> El {
@@ -268,7 +266,7 @@ fn detail(ui: &mut Ui, p: &Part, n: usize, v: &View, out: &mut Vec<Action>) -> E
                 .tip(zone.sample.clone()),
             caption(line).fill(secondary()),
         ]
-        .gap(1)
+        .gap(HAIR)
         .align(Align::Start)
         .grow(1)
         .min_w(0),

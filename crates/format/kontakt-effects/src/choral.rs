@@ -178,7 +178,7 @@ pub fn choral(p: [f32; 10]) -> ir::EffectKind {
     let first = at(&table.delay, 0) * span;
     let shelf = (1.0 - f).max(0.2);
     ir::EffectKind::Ensemble(ir::Ensemble {
-        voices: table,
+        voices: ir::Shared::Borrowed(table),
         span,
         hz: 7.4 * rate.powi(3) + 0.25,
         sweep: 0.5 * (ratio - 1.0),
@@ -203,53 +203,52 @@ pub fn choral(p: [f32; 10]) -> ir::EffectKind {
     })
 }
 
-/// A Choral's knobs as a script moves them: every move rebuilds it from all.
-pub fn model() -> ir::KnobModel {
-    ir::KnobModel {
-        knobs: (0..10).map(ir::SlotKnob::Knob).collect(),
-        saved: INIT.into(),
-        build: |p| Some(choral(p.try_into().ok()?)),
+/// Decode a saved `BParFXChoral` (`0x5d`, v0x51, 34 bytes) into [`INIT`]'s
+/// knob order (`Kontakt 8.exe` [ref] & `fx_other.tsv:65-73`):
+/// 7 floats (`amount`, `rate`, `delay`, `voices`, `width`, `feedback`, `mix`),
+/// 2 bools (`invert_phase`, `scatter`), 1 `i32` (`mode` in `0..=3`).
+#[must_use]
+pub fn saved(version: u16, public: &[u8]) -> Option<[f32; 10]> {
+    if version != 0x51 || public.len() < 34 {
+        return None;
     }
+    let mut cur = crate::module::Cursor::new(public);
+    let [amount, rate, delay, voices, width, feedback, mix] = cur.f32_array()?;
+    let invert = crate::module::bool_f(cur.bool()?);
+    let scatter = crate::module::bool_f(cur.bool()?);
+    let mode = cur.i32()?;
+    if !(0..=3).contains(&mode) {
+        return None;
+    }
+    Some([
+        rate,
+        mode as f32,
+        amount,
+        voices,
+        delay,
+        width,
+        feedback,
+        scatter,
+        invert,
+        mix,
+    ])
 }
 
-/// What `$EFFECT_TYPE_CHORAL` (43) loads, as Morphology Evolved, Conflux
-/// and Shreddage load it: [`INIT`], every knob through [`model`].
-pub fn slot_type() -> ir::SlotType {
-    let effect = ir::Effect {
-        kind: choral(INIT),
-        bypass: false,
-        output: 1.0,
-        dry: 0.0,
-    };
-    ir::SlotType {
-        id: 43,
-        subtype: false,
-        reads: 0,
-        kind: 43,
-        effect: Some(effect),
-        laws: [].into(),
-        model: Some(model()),
-    }
-}
-
-/// The KSP names of [`model`]'s knobs: a straight 0..1 for the continuous
-/// ones; mode (0..3) and the switches are set as raw values.
-pub fn rows() -> [(&'static str, ir::KnobTarget, ir::Law); 10] {
-    use ir::KnobTarget::Slot;
-    use ir::SlotKnob::Knob;
-    let unit = || ir::Law::Linear { lo: 0.0, hi: 1.0 };
-    let raw = || ir::Law::Linear { lo: 0.0, hi: 1e6 };
-    [
-        ("$ENGINE_PAR_CHORAL_RATE", Slot(Knob(0)), unit()),
-        ("$ENGINE_PAR_CHORAL_MODE", Slot(Knob(1)), raw()),
-        ("$ENGINE_PAR_CHORAL_AMOUNT", Slot(Knob(2)), unit()),
-        ("$ENGINE_PAR_CHORAL_VOICES", Slot(Knob(3)), unit()),
-        ("$ENGINE_PAR_CHORAL_DELAY", Slot(Knob(4)), unit()),
-        ("$ENGINE_PAR_CHORAL_WIDTH", Slot(Knob(5)), unit()),
-        ("$ENGINE_PAR_CHORAL_FEEDBACK", Slot(Knob(6)), unit()),
-        ("$ENGINE_PAR_CHORAL_SCATTER", Slot(Knob(7)), raw()),
-        ("$ENGINE_PAR_CHORAL_INVERT_PHASE", Slot(Knob(8)), raw()),
-        ("$ENGINE_PAR_CHORAL_MIX", Slot(Knob(9)), unit()),
+crate::define_array_effect! {
+    n: 10,
+    id: crate::module::ids::CHORAL,
+    module_id: 0x5d,
+    versions: (0, u32::MAX),
+    name: "Choral",
+    script_type: 43,
+    mix: crate::module::MixMode::OwnMix,
+    build: choral,
+    prefix: "CHORAL_",
+    rows: [
+        0 => RATE : unit,         1 => MODE : raw,          2 => AMOUNT : unit,
+        3 => VOICES : unit,       4 => DELAY : unit,        5 => WIDTH : unit,
+        6 => FEEDBACK : unit,     7 => SCATTER : raw,       8 => INVERT_PHASE : raw,
+        9 => MIX : unit,
     ]
 }
 
@@ -268,5 +267,26 @@ mod tests {
         assert!((e.hz - 0.25).abs() < 1e-6 && (e.voices.start[1] - 0.5).abs() < 1e-6);
         assert_eq!(e.levels[2..], [0.0; 5]);
         assert_eq!(e.scatter, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn saved_decodes_v51_choral_record() {
+        let mut public = Vec::new();
+        // amount, rate, delay, voices, width, feedback, mix
+        for v in [0.6f32, 0.25, 0.4, 0.5, 0.75, 0.2, 0.8] {
+            public.extend(v.to_le_bytes());
+        }
+        public.extend([1u8, 1]); // invert, scatter
+        public.extend(2i32.to_le_bytes()); // mode = 2
+        let decoded = saved(0x51, &public).unwrap();
+        assert_eq!(
+            decoded,
+            [0.25, 2.0, 0.6, 0.5, 0.4, 0.75, 0.2, 1.0, 1.0, 0.8]
+        );
+        let ir::EffectKind::Ensemble(e) = choral(decoded) else {
+            panic!("ensemble");
+        };
+        assert_eq!(e.polarity, ir::Polarity::Inverted);
+        assert!(saved(0x50, &public).is_none());
     }
 }

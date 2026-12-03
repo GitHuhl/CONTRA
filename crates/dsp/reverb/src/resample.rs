@@ -1,7 +1,7 @@
-//! An integer-ratio resampler pair (Kontakt's class `0x141ee5da0`, quality
-//! 2): a 16-tap Kaiser-windowed sinc (β 8, `0x141ee7340`) in `n − 1` phase
-//! rows (`0x141ee6e00`), 8 low-rate frames of latency per stage. A network
-//! runs between a pair above 48 kHz (wrapper `0x141aa15c7`).
+//! An integer-ratio resampler pair (reference resampler [ref], quality
+//! 2): a 16-tap Kaiser-windowed sinc (β 8, [ref]) in `n − 1` phase
+//! rows, 8 low-rate frames of latency per stage. A network
+//! runs between a pair above 48 kHz (wrapper [ref]).
 
 /// The most host frames [`Pair::process`] takes at once.
 pub(crate) const BLOCK: usize = 64;
@@ -177,7 +177,7 @@ impl Pair {
 mod tests {
     use super::*;
 
-    /// Native rows (`0x141ee6e00`): phase ½ for n = 2, phase ¼ for n = 4.
+    /// Native rows: phase ½ for n = 2, phase ¼ for n = 4.
     #[test]
     fn kaiser_rows_match_native_bits() {
         let half: [u32; 8] = [

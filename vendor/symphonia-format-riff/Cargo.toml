@@ -44,10 +44,7 @@ repository = "https://github.com/pdeljanov/Symphonia"
 
 [features]
 aiff = []
-default = [
-    "aiff",
-    "wav",
-]
+default = ["aiff", "wav"]
 wav = []
 
 [lib]

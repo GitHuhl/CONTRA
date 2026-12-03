@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use contra_engine::{Engine, Plan, Saved, ZoneEdit, ZoneFacts};
+use contra_engine::{Engine, Plan, Saved, SavedZoneDesc, ZoneEdit};
 use contra_stream::{Store, StoreConfig};
 
 /// An engine running `source` over one zone (id 0, group 0) in two groups;
@@ -27,18 +27,28 @@ fn engine(source: &str) -> (Engine, u32, i32) {
         contra_engine::Group::standard(),
         contra_engine::Group::standard(),
     ];
-    plan.zone_facts = vec![ZoneFacts {
-        id: 0,
-        name: "z".into(),
-        group: 0,
-        keys: 0..=127,
-        velocities: 1..=127,
-        root: 60,
-        start: 0,
-        end: 0,
-        start_range: 0,
-        rate: 48_000,
-    }];
+    plan.push_saved_zone(
+        SavedZoneDesc {
+            id: 0,
+            group: 0,
+            keys: 0..=127,
+            velocities: 1..=127,
+            root: 60,
+            start: 0,
+            end: 0,
+            start_mod: 0,
+            sample_rate: 48_000,
+            volume_db: 0.0,
+            pan: 0.0,
+            tune_semitones: 0.0,
+            key_fade: (0, 0),
+            velocity_fade: (0, 0),
+            sample_idx: None,
+            custom_name: Some("z"),
+            loops: &[],
+        },
+        None,
+    );
     plan.scripts = vec![contra_host::script::plan(&script, &[], &[])];
     let store = Store::new(StoreConfig::DEFAULT).unwrap();
     (
@@ -52,9 +62,7 @@ fn engine(source: &str) -> (Engine, u32, i32) {
 /// host does.
 fn swap(e: &mut Engine, edits: &[ZoneEdit]) {
     let mut plan = Plan::clone(e.plan());
-    let done: Vec<_> = (edits.iter())
-        .map(|x| (*x, plan.edit_zone(x.zone, x.par, x.value)))
-        .collect();
+    let done: Vec<_> = (edits.iter()).map(|x| (*x, x.apply(&mut plan))).collect();
     e.swap_plan(&mut Arc::new(plan), &done);
 }
 
@@ -68,7 +76,7 @@ fn drained(e: &mut Engine) -> Vec<ZoneEdit> {
 }
 
 fn group(e: &Engine) -> u32 {
-    e.plan().zone_facts[0].group
+    e.plan().zone_group(0).unwrap()
 }
 
 /// A recall that keeps the scripts runs `persistence_changed` as a load

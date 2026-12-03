@@ -9,6 +9,7 @@ fn diagonal(g: f32) -> [[f32; 2]; 2] {
 
 fn echo() -> Settings {
     Settings {
+        direct: 0.0,
         ms: 10.0,
         depth_ms: 0.0,
         second_head: false,
@@ -18,6 +19,10 @@ fn echo() -> Settings {
         damping_hz: f32::INFINITY,
         low_cut_hz: 0.0,
         steep_low_cut: false,
+        body: std::borrow::Cow::Borrowed(&[]),
+        triangle_s: None,
+        shape: std::borrow::Cow::Borrowed(&[]),
+        noise: [0.0; 2],
         high_shelf: None,
         spread_ms: 0.0,
         lfo_hz: 0.0,
@@ -55,13 +60,13 @@ fn cross_feedback_ping_pongs_and_the_cuts_round_the_repeats() {
     let mut s = echo();
     (s.input, s.feedback) = ([[1.0, 0.0], [0.0, 0.0]], [[0.0, 0.5], [0.5, 0.0]]);
     let mut io = impulse(1000);
-    ModDelay::new(s, RATE, 10.0).process(&mut io);
+    ModDelay::new(s.clone(), RATE, 10.0).process(&mut io);
     assert!((io[480][0] - 1.0).abs() < 1e-6 && io[480][1] == 0.0);
     assert!((io[960][1] - 0.5).abs() < 1e-6 && io[960][0] == 0.0);
 
     s.damping_hz = 2000.0;
     let mut io = impulse(600);
-    ModDelay::new(s, RATE, 10.0).process(&mut io);
+    ModDelay::new(s.clone(), RATE, 10.0).process(&mut io);
     let tail: f32 = io[480..].iter().map(|f| f[0]).sum();
     assert!(
         io[480][0] < 0.5 && (tail - 1.0).abs() < 0.01,
@@ -70,7 +75,7 @@ fn cross_feedback_ping_pongs_and_the_cuts_round_the_repeats() {
 
     s.low_cut_hz = 50.0;
     let mut io = impulse(48_000);
-    ModDelay::new(s, RATE, 10.0).process(&mut io);
+    ModDelay::new(s.clone(), RATE, 10.0).process(&mut io);
     let tail: f32 = io.iter().map(|f| f[0]).sum();
     assert!(tail.abs() < 0.01, "a high-pass takes DC out: {tail}");
 }
@@ -81,7 +86,7 @@ fn the_spread_splits_the_lines_and_the_shelf_cuts_only_the_highs() {
     s.feedback = diagonal(0.0);
     s.spread_ms = 1.0;
     let mut io = impulse(1000);
-    ModDelay::new(s, RATE, 10.0).process(&mut io);
+    ModDelay::new(s.clone(), RATE, 10.0).process(&mut io);
     assert!((io[432][0] - 1.0).abs() < 1e-6 && (io[528][1] - 1.0).abs() < 1e-6);
 
     s.spread_ms = 0.0;
@@ -91,7 +96,7 @@ fn the_spread_splits_the_lines_and_the_shelf_cuts_only_the_highs() {
         slope: 0.75,
     });
     let mut io = impulse(4000);
-    ModDelay::new(s, RATE, 10.0).process(&mut io);
+    ModDelay::new(s.clone(), RATE, 10.0).process(&mut io);
     let dc: f32 = io.iter().map(|f| f[0]).sum();
     let nyquist: f32 = io
         .iter()
@@ -149,6 +154,7 @@ fn legacy_chorus_and_flanger_land_near_the_native_vectors() {
         }
     };
     let chorus = Settings {
+        direct: 0.0,
         ms: 0.0,
         depth_ms: 0.0,
         second_head: true,
@@ -158,13 +164,17 @@ fn legacy_chorus_and_flanger_land_near_the_native_vectors() {
         damping_hz: 22_885.0,
         low_cut_hz: 0.0,
         steep_low_cut: false,
+        body: std::borrow::Cow::Borrowed(&[]),
+        triangle_s: None,
+        shape: std::borrow::Cow::Borrowed(&[]),
+        noise: [0.0; 2],
         high_shelf: None,
         spread_ms: 0.0,
         lfo_hz: 1.5,
         phase: 0.3 * 0.25,
     };
     let mut y = stimulus(2000);
-    ModDelay::new(chorus, RATE, 0.0).process(&mut y);
+    ModDelay::new(chorus.clone(), RATE, 0.0).process(&mut y);
     near(
         &y,
         &[
@@ -176,6 +186,7 @@ fn legacy_chorus_and_flanger_land_near_the_native_vectors() {
         0.08,
     );
     let flanger = Settings {
+        direct: 0.0,
         ms: 2.5,
         depth_ms: 0.7 * 50.0 / 48.0,
         second_head: false,
@@ -185,6 +196,10 @@ fn legacy_chorus_and_flanger_land_near_the_native_vectors() {
         damping_hz: f32::INFINITY,
         low_cut_hz: 0.0,
         steep_low_cut: false,
+        body: std::borrow::Cow::Borrowed(&[]),
+        triangle_s: None,
+        shape: std::borrow::Cow::Borrowed(&[]),
+        noise: [0.0; 2],
         high_shelf: None,
         spread_ms: 0.0,
         lfo_hz: 0.8,
@@ -266,12 +281,18 @@ fn an_idled_chorus_plays_on_in_step_with_one_that_ran() {
     let mut s = echo();
     (s.ms, s.depth_ms, s.lfo_hz, s.phase, s.second_head) = (12.0, 4.0, 0.7, 0.25, true);
     s.feedback = diagonal(0.2);
-    let (mut ran, mut idled) = (ModDelay::new(s, RATE, 12.0), ModDelay::new(s, RATE, 12.0));
+    let (mut ran, mut idled) = (
+        ModDelay::new(s.clone(), RATE, 12.0),
+        ModDelay::new(s.clone(), RATE, 12.0),
+    );
     for d in [&mut ran, &mut idled] {
         let mut io = impulse(RATE as usize);
         d.process(&mut io);
         // A new time while silent: the head glides there unheard.
-        d.set(Settings { ms: 7.0, ..s });
+        d.set(Settings {
+            ms: 7.0,
+            ..s.clone()
+        });
     }
     let quiet = 30_011;
     let mut silence = vec![[0.0; 2]; quiet];
@@ -315,6 +336,10 @@ fn reference_render() -> Vec<[f32; 2]> {
         feedback: diagonal(0.6),
         low_cut_hz: 120.0,
         steep_low_cut: true,
+        body: std::borrow::Cow::Borrowed(&[]),
+        triangle_s: None,
+        shape: std::borrow::Cow::Borrowed(&[]),
+        noise: [0.0; 2],
         lfo_hz: 0.7,
         phase: 0.4,
         ..echo()
@@ -338,7 +363,7 @@ fn reference_render() -> Vec<[f32; 2]> {
         ..echo()
     };
     let mut delays = [
-        ModDelay::new(chorus, RATE, 50.0),
+        ModDelay::new(chorus.clone(), RATE, 50.0),
         ModDelay::new(flanger, RATE, 50.0),
         ModDelay::new(long, RATE, 300.0),
     ];
@@ -359,7 +384,7 @@ fn reference_render() -> Vec<[f32; 2]> {
             delays[0].set(Settings {
                 ms: 11.0,
                 lfo_hz: 2.1,
-                ..chorus
+                ..chorus.clone()
             });
         }
         for d in &mut delays {
@@ -411,5 +436,36 @@ fn delay_speed() {
     eprintln!(
         "delay: {ns:.1} ns per effect frame, {:.1} us per 512-frame block",
         ns * 0.512
+    );
+}
+
+#[test]
+fn the_line_bends_what_it_writes_and_its_noise_rides_on_sound() {
+    static HALF: [f32; 3] = [-0.5, 0.0, 0.5];
+    let s = Settings {
+        feedback: diagonal(0.0),
+        shape: std::borrow::Cow::Borrowed(&HALF),
+        noise: [0.01, 1.0],
+        ..echo()
+    };
+    let mut d = ModDelay::new(s.clone(), RATE, 50.0);
+    let mut silent = vec![[0.0; 2]; 4800];
+    d.process(&mut silent);
+    assert!(silent.iter().all(|f| *f == [0.0; 2]));
+    let mut tone: Vec<_> = (0..9600)
+        .map(|i| [0.8 * (i as f32 * 0.13).sin(); 2])
+        .collect();
+    let input = tone.clone();
+    d.process(&mut tone);
+    // 480 frames on: the input at half, plus a little noise.
+    let late = &tone[2400..9000];
+    let (mut err, mut peak) = (0f32, 0f32);
+    for (y, x) in late.iter().zip(&input[1920..]) {
+        err = err.max((y[0] - 0.5 * x[0]).abs());
+        peak = peak.max(y[0].abs());
+    }
+    assert!(
+        (peak - 0.4).abs() < 0.03 && err > 1e-4 && err < 0.05,
+        "{peak} {err}"
     );
 }

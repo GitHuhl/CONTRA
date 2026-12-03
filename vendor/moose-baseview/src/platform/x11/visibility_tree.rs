@@ -112,20 +112,6 @@ impl AncestorVisibilityState {
         Ok(this)
     }
 
-    /// The X server reports our window viewable: so are it and all its
-    /// ancestors, whatever events the tracking missed (CONTRA).
-    pub fn mark_viewable(&self) {
-        match self {
-            Self::Parented { ancestry, own_window_viewable, .. } => {
-                for a in ancestry.inner.borrow().iter() {
-                    a.mapped.set(true);
-                }
-                own_window_viewable.set(true);
-            }
-            Self::Floating { own_window_viewable, .. } => own_window_viewable.set(true),
-        }
-    }
-
     pub fn own_window_is_viewable(&self) -> bool {
         match self {
             Self::Parented { own_window_viewable, .. } => own_window_viewable.get(),
@@ -137,6 +123,20 @@ impl AncestorVisibilityState {
         match self {
             Self::Parented { ancestry, .. } => ancestry.parent_id(),
             _ => None,
+        }
+    }
+
+    /// The X server reports our window viewable: so are it and all its
+    /// ancestors, whatever events the tracking missed (CONTRA).
+    pub fn mark_viewable(&self) {
+        match self {
+            Self::Parented { ancestry, own_window_viewable, .. } => {
+                for a in ancestry.inner.borrow().iter() {
+                    a.mapped.set(true);
+                }
+                own_window_viewable.set(true);
+            }
+            Self::Floating { own_window_viewable, .. } => own_window_viewable.set(true),
         }
     }
 

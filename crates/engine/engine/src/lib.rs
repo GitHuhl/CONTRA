@@ -12,23 +12,31 @@ mod admit;
 mod buses;
 mod callbacks;
 mod controls;
+mod detect;
 
 mod filters;
 mod fx_types;
+mod glide;
 mod impulse_knobs;
 mod inspect;
 mod knobs;
 mod midi;
+mod midi_in;
+mod midi_object;
 mod modulators;
+mod mono;
 mod par_display;
+mod param_addr;
 mod params;
 mod pgs;
 mod racks;
 mod recall;
 mod refresh;
 mod reshaped;
+mod route_tags;
 mod runtime;
 mod script_files;
+mod zone_commands;
 
 mod script;
 mod start;
@@ -40,8 +48,8 @@ mod voice_gain;
 mod voice_groups;
 mod voice_rack;
 mod zone_edits;
-mod zone_index;
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use contra_ledger::{group_masks, ledger, queue};
@@ -53,42 +61,47 @@ use contra_stream::StreamClient;
 use contra_time::Frames;
 use contra_voice::{KeyUp, Scratch, Voice, VoiceStart};
 
-pub use contra_effects::response;
-pub use contra_effects::stem;
-pub use contra_events::{Event, HostNote, HostPattern, NoteExpression};
-pub use contra_ir as ir;
-pub use contra_plan::{
-    EnginePar, EnginePars, Recall, Saved, ZoneFacts, ZoneRules, files, zone_name,
-};
-pub use contra_script_ui::FIRST_FONT;
-pub use contra_script_ui::{ControlLook, Key, KeyRange, MenuItem, Page};
-pub use contra_time::SampleTime;
-pub use contra_vm::{Action, Faults, Op, Program, Text, Vm};
-pub use contra_voice::{Ahdsr, Loop, Region, RenderMode};
 pub use fx_types::{EffectRequest, Prepared};
 pub use inspect::{
     BusRouteObservation, EqRouteObservation, RouteObservation, SharedEffectObservation,
     VoiceEffectObservation, VoiceObservation,
 };
+pub use contra_effects::response;
+pub use contra_effects::stem;
+pub use contra_events::{Event, HostNote, HostPattern, NoteExpression};
+pub use contra_ir as ir;
+pub use contra_plan::{
+    EnginePar, EnginePars, LoopPar, Recall, Saved, SavedZoneDesc, UserZone, ZoneRules, ZoneTable,
+    files, midi_file, user_loops, zone_name,
+};
+pub use contra_script_ui::{ControlLook, Key, KeyRange, MenuItem, Page};
+pub use contra_script_ui::{ENTRY, FIRST_FONT};
+pub use contra_time::SampleTime;
+pub use contra_vm::{Action, Faults, Foreign, Op, Program, Text, Vm, WidgetLook};
+pub use contra_voice::{Ahdsr, Envelope, Loop, Region, RenderMode};
 pub use ledger::NoteRef;
 pub use pgs::PgsBudget;
 pub use plan::{
-    Atom, Bus, Control, Crossfade, Dormant, Group, Level, Plan, ReleaseZones, Response, RoundRobin,
-    RrCounter, SustainPedal, Trigger, Zone,
+    Atom, Bus, Control, Crossfade, Dormant, Group, Level, ModSync, Plan, ReleaseZones, Response,
+    RoundRobin, RrCounter, SustainPedal, Trigger, Zone, compute_mod_mask, mod_bits,
 };
 pub use queue::Timed;
-pub use script::{Callbacks, CcLink, Controls, LookPars, ScriptPlan};
+pub use racks::PreparedRacks;
+pub use script::{
+    Callbacks, CcLink, Controls, KnobModPlan, LookPars, ParLaw, ParRead, ParWrite, ScriptPlan,
+};
 #[cfg(feature = "trace")]
 pub use trace::{RouteUnit, RouteValue, TraceEvent, VoiceEvent};
 pub use transport::Play;
-pub use zone_edits::{Unpurge, ZoneEdit};
+pub use zone_commands::detect_sample;
+pub use zone_edits::{Edit, Unpurge, ZoneEdit};
 
-use buses::BusState;
-use contra_behaviour::Behaviour;
+use buses::{BusState, Reroute};
 use group_masks::GroupMasks;
+use contra_behaviour::Behaviour;
 use ledger::{Ledger, Note, Origin, Releases};
 use queue::{EventQueue, Work};
-use script::{Kind, Running};
+use script::{CallbackContext, CallbackFrame, Kind, Running};
 
 use contra_effects::MAX_SPAN;
 use contra_effects::matrix as effects;
@@ -100,6 +113,10 @@ const BLOCK_SCRIPT_TURNS: u64 = 12;
 
 /// A voice ended early outside a voice group fades this long, a cut that never clicks.
 const FADE_SECONDS: f64 = 0.010;
+
+/// Short linear fade-out when note-length (forced 0-release) mode ends a
+/// voice on note-off: instantaneous to the ear, click-free on low drums.
+pub const NOTE_LENGTH_FADE_SECONDS: f64 = 0.010;
 
 /// Counters since the engine was created. Each names a refusal or a loss.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -126,6 +143,10 @@ pub struct Stats {
     pub script_resumes: u64,
     /// Script loop turns run, a measure of the work a script did.
     pub script_turns: u64,
+    /// Controllers (and aftertouch) a script kept from the instrument, and
+    /// those it kept and set its own value for instead.
+    pub controllers_ignored: u64,
+    pub controllers_replaced: u64,
 }
 
 struct Slot {
@@ -140,16 +161,27 @@ struct Slot {
     rack: Vec<voice_rack::Unit>,
     /// The delay lines its combs run on, sized at build.
     comb_lines: Vec<[f32; 2]>,
-    /// Its lagging pitch routes' semitones: where they are, where they go.
-    bend: [f32; 2],
+    /// Its lagging pitch routes' semitones, each where it is and where it
+    /// goes ([`voice_gain::Bend`]).
+    bend: [[f32; 2]; contra_voice::LAGS],
     /// Its group's pan, gliding the same way.
     pan: [f32; 2],
-    /// Cycles its LFOs' live rate routes added ([`modulators::Age::warp`]).
-    warp: [f32; modulators::WARPS],
+    /// Cycles its LFOs' live rate routes added ([`modulators::Age::warp`]),
+    /// one per LFO of the group with the most (chaos too; stretch: one per
+    /// envelope of the group with the most).
+    warp: Box<[f32]>,
+    /// Phase offsets in cycles latched at note-on ([`modulators::Age::lfo_phase`]).
+    lfo_phase: Box<[f32]>,
     /// Its chaotic LFOs' states ([`modulators::Chaos`]).
-    chaos: [modulators::Chaos; modulators::WARPS],
-    /// Its envelopes' attack stretch, fixed at note-on ([`modulators::Age::stretch`]).
-    stretch: [f32; modulators::WARPS],
+    chaos: Box<[modulators::Chaos]>,
+    /// Its envelopes' stage stretches ([`modulators::Age::stretch`]).
+    stretch: Box<[modulators::EnvScale]>,
+    /// Unmodulated amplitude release at voice start.
+    release_base: u32,
+    /// Its portamento, while it slides ([`glide::Slide`]).
+    slide: Option<glide::Slide>,
+    /// Starting sample frame (or reverse distance from zone end) for zone envelopes.
+    start_frame: f64,
     #[cfg(feature = "trace")]
     pending_trace_cc: std::cell::Cell<u128>,
 }
@@ -170,9 +202,12 @@ pub struct Engine {
     /// Responses scripts loaded while loading (`load_ir_sample`): name,
     /// how prepared, the response. Convolution indices past the plan's.
     loaded: Vec<(String, ir::Impulse, Response)>,
-    init_impulses: Vec<impulse_knobs::InitImpulse>,
+    /// Each convolution slot's last asked-for response (impulse_knobs.rs).
+    wanted: Vec<impulse_knobs::Wanted>,
     /// Effects scripts asked to load since the host last drained them.
     requests: Vec<fx_types::EffectRequest>,
+    /// Bumped on every [`Self::recall`] so stale in-flight effect/response loads are rejected.
+    recall_epoch: u64,
     /// `set_zone_par` calls waiting for the host (zone_edits.rs).
     zone_edits: Vec<ZoneEdit>,
     /// `purge_group(g, 1)` of dormant groups waiting for the host (zone_edits.rs).
@@ -191,26 +226,41 @@ pub struct Engine {
     /// The host keys held down (bit = key) as of this ledger version.
     keys_down: (u64, u128),
     /// Each zone's key range, packed: a note's start scans these, not the zones.
-    zone_index: Arc<zone_index::ZoneIndex>,
+    zone_index: Arc<plan::ZoneIndex>,
+    /// A zone edit landed in the plan at once, not yet in `zone_index`.
+    zones_edited: bool,
+    /// When `true`, every note stops at note-off over [`NOTE_LENGTH_FADE_SECONDS`]
+    /// (overriding one-shot, long envelope releases, and release triggers).
+    note_length: bool,
     stream: StreamClient,
     queue: EventQueue,
     notes: Ledger,
     behaviour: Behaviour,
     voices: Vec<Slot>,
+    /// One past the last slot that may be playing: slots start lowest free
+    /// first, so the per-span loops stop here (`render_span` lowers it).
+    live_end: usize,
     /// The buffers every voice renders through, in turn.
     voice_scratch: Scratch,
     buses: Vec<BusState>,
-    /// Sustain pedal down, per MIDI channel.
-    pedal: [bool; 16],
+    /// Sustain pedal down, per port and channel.
+    pedal: [bool; contra_behaviour::CHANNELS],
+    /// Sostenuto pedal (CC 66) down, per port and channel.
+    sostenuto: [bool; contra_behaviour::CHANNELS],
     /// Scratch for ledger queries, capacity = note table size.
     hits: Vec<NoteRef>,
     ended: Vec<HostNote>,
     stats: Stats,
     /// Each script slot's state; taken out while its callback runs.
     vms: Box<[Option<contra_vm::Vm>]>,
+    /// Typed callback context per active coroutine slot, preserved across `wait(...)`.
+    co_frames: Box<[Box<[Option<CallbackFrame>]>]>,
     running: Running,
     /// Notes through every script slot, starting once the callback returns.
     pending: Vec<NoteRef>,
+    /// Script controls a script's `set_controller` moved through their MIDI
+    /// links (slot, UI id, value), drained FIFO once the callback turn finishes.
+    linked: VecDeque<(u8, i32, i64)>,
     /// Notes a callback played, still to pass the slots after it.
     forward: Vec<NoteRef>,
     pgs: pgs::Pgs,
@@ -222,12 +272,29 @@ pub struct Engine {
     masks: GroupMasks,
     /// Scratch for script event targets (an action may run inside a ledger query).
     targets_scratch: Vec<NoteRef>,
+    /// A voice's next warps while its current ones are read (one per LFO,
+    /// as [`Slot::warp`]), and its envelopes' stretches while they are
+    /// worked out at note-on and note-off (as [`Slot::stretch`]).
+    warp_scratch: Box<[f32]>,
+    lfo_phase_scratch: Box<[f32]>,
+    stretch_scratch: Box<[modulators::EnvScale]>,
     /// Notes a running callback changed; their voices refresh when it ends.
     refresh_later: Vec<NoteRef>,
-    /// Latest controller values on any channel, as scripts read them.
-    cc_values: [u8; 130],
+    /// Latest controller values per port and MIDI channel (64 channels × 130 entries),
+    /// as scripts read them (`%CC`).
+    cc_values: Box<[[u8; 130]; contra_behaviour::CHANNELS]>,
+    /// Which address a data entry LSB answers per port and MIDI channel:
+    /// RPN (`false`) or NRPN (`true`), whichever pair arrived last; none before one did.
+    rpn_nrpn: [Option<bool>; contra_behaviour::CHANNELS],
+    /// Monotonic MIDI-queue event id (`1..=0xFFFF`, disjoint from `NoteRef` ids)
+    /// assigned to each incoming `on midi_in` message.
+    next_midi_id: u16,
     /// Each key's last polyphonic aftertouch (`%POLY_AT`).
     poly_at: [u8; 128],
+    /// Time Machine Pro voice limits: standard, high quality.
+    voice_limits: [i32; 2],
+    /// What `set_midi` made in the running `on midi_in`: count and messages.
+    midi_made: (usize, [[u8; 4]; midi_in::MADE]),
     /// Where `$KSP_TIMER` counts from (`reset_ksp_timer`).
     timer_at: SampleTime,
     last_message: Text,
@@ -240,6 +307,8 @@ pub struct Engine {
     /// While `on init` runs at load, the cells `read_persistent_var`
     /// reloaded, by slot (texts flagged): the end-of-init restore skips them.
     reloaded: Vec<(u8, std::ops::Range<u32>, bool)>,
+    /// The MIDI object (`mf_*`).
+    midi: midi_object::Object,
     /// Array files scripts asked to load or save, for the control side.
     files: Vec<contra_plan::files::FileRequest>,
     /// The editor's answers to picks (`PickFile`): slot, async id, and the
@@ -252,6 +321,7 @@ pub struct Engine {
     unanswered_pars: Box<[([i32; 4], u32)]>,
     called: Box<[u32]>,
     memo: modulators::Memo,
+    evaluation: voice_gain::Evaluation,
     /// The instrument's level, pan and tune (a script's group -1); level and
     /// pan move [`Self::output`], after every effect.
     instrument: Level,
@@ -262,20 +332,55 @@ pub struct Engine {
     output: contra_dsp::core::Fader,
     /// The instrument insert rack, on the final mix.
     rack: racks::Rack,
+    /// Reads the routes onto script knobs ([`contra_plan::KnobModPlan`]).
+    knobs: racks::Rack,
+    /// The loaded and last [scale, add] sums for each routed knob.
+    knob_reads: Box<[[[f32; 2]; 2]]>,
+    /// Pre-allocated scratch for `follow_knobs` (zero audio-thread allocations).
+    knob_read_scratch: Box<[f32]>,
+    knob_moved_scratch: Vec<(u8, i32, f64, f64)>,
     /// One single-slot rack per send slot, its input, then the main rack.
     sends: Box<[racks::Rack]>,
     taps: Box<[Box<[[f32; 2]]>]>,
     main: racks::Rack,
     ids: callbacks::Ids,
+    /// Seconds since the Unix epoch when the engine was made: the clock
+    /// `$NI_DATE_*` and `$NI_TIME_*` read, advanced by the frames rendered.
+    // ponytail: UTC, read once off the audio thread; local time needs the host's offset.
+    wall_start: i64,
     ui: contra_script_ui::Store,
     /// The picture names scripts asked a font id for, by script slot, in
     /// the order asked.
     /// The plan's groups as scripts have changed them.
     groups: Box<[Group]>,
+    /// Pre-allocated per-group envelope followers, indexed by `[group][idx]`.
+    followers: Box<[Box<[contra_dsp::dynamics::EnvelopeFollower]>]>,
+    /// True if any group has at least one envelope follower.
+    has_followers: bool,
+    /// Pre-allocated scratch buffer for tapping voice audio into group followers.
+    follower_scratch: Box<[[f32; 2]]>,
+    /// Pre-allocated 4-voice scratch buffers for SIMD LP2/LP4 batching (zero RT stack memset).
+    lp_batch_bufs: Vec<[[f32; 2]; MAX_SPAN as usize]>,
+    /// Each portamento scope's latest note ([`glide`]).
+    glides: [glide::Latest; glide::SCOPES],
+    /// The last two notes to arrive (played keys and script notes) and their keys, newest first
+    /// ([`ir::Glide::from_heard`]).
+    heard: [Option<(NoteRef, u8)>; 2],
+    /// Each mono voice group's line ([`mono`]), by voice group.
+    lines: Box<[mono::Line]>,
+    /// While set, notes start only their zones in this voice group (a
+    /// line's older key coming back).
+    only_voice_group: Option<u32>,
+    /// The plan's voice groups as scripts left them (`set_voice_line`).
+    voice_groups: Box<[ir::VoiceGroup]>,
+    /// A stamp per ledger slot: the notes a note-counting voice group
+    /// has seen in its current count (voice_groups.rs). Sized at build.
+    note_seen: Box<[u32]>,
+    note_stamp: u32,
     /// What each group's routes reshape, by group.
     reshaped: Box<[reshaped::Reshaped]>,
-    /// The routes each script `#key` names.
-    route_names: ir::RouteNames,
+    /// The routes each script `#key` tag names.
+    route_tags: route_tags::RouteTags,
     /// The group whose route amounts the running callback moved, and whether
     /// others too: its voices refresh once, when it returns or waits.
     routes_moved: Option<(usize, bool)>,
@@ -283,20 +388,73 @@ pub struct Engine {
     /// group's, so `set_zone_par` moving it needs no rebuild).
     chains: Vec<filters::Chain>,
     group_chain: Box<[Option<u16>]>,
+    /// Per group on a shared chain, the private chain it takes once a write
+    /// moves its inserts (filters.rs).
+    group_private: Box<[Option<u16>]>,
+    /// Per group, whether its inserts were written since the last span.
+    group_moved: Box<[bool]>,
+    groups_moved: bool,
     /// Per group, the inserts that run on each voice.
     voice_units: Box<[Arc<[voice_rack::Unit]>]>,
     /// Per group, the first slot its summed voices run (group_racks.rs).
     group_split: Box<[Option<usize>]>,
     /// One voice's audio on its way through its filter.
     scratch: Box<[[f32; 2]]>,
+    /// The compiled [`ir::AudioGraph`] every span routes through: the plan's
+    /// own, or its buses lowered ([`contra_racks::graph::lower`]).
+    graph: contra_racks::graph::GraphRuntime,
+    /// Validation/compilation error captured if `plan.graph` failed to compile (e.g. a cycle).
+    graph_error: Option<String>,
+    /// A bus moving to another stem, or the graph the last move replaced.
+    reroute: Option<Box<Reroute>>,
+    /// Per-group stereo sum buffers feeding [`Self::graph`]'s group inputs
+    /// (empty when it has none).
+    group_mix: Box<[Box<[[f32; 2]]>]>,
+    /// Per-group high-water dirty length for `group_mix` (0 = guaranteed zero).
+    group_mix_dirty_len: Box<[usize]>,
+    /// Pre-allocated list of group indices written in the current span.
+    dirty_groups: Vec<usize>,
+    /// Per-bus high-water dirty length for `buses[b].mix` (0 = guaranteed zero).
+    bus_dirty_len: Box<[usize]>,
+    /// Pre-allocated list of bus indices written in the current span.
+    dirty_buses: Vec<usize>,
+    /// True during a span when any voice redirected its output to a bus in graph mode.
+    graph_redirected: bool,
+    /// When enabled, `process_multi` accumulates per-stage timings into `stage_ns`.
+    stage_timing: bool,
+    /// Per-block stage timings in nanoseconds:
+    /// `[0]` Script/Events, `[1]` Mod/Control, `[2]` Voice Render,
+    /// `[3]` Voice Filters, `[4]` Groups/Chains, `[5]` Bus/Master FX.
+    pub stage_ns: [u64; 6],
 }
 
 impl Engine {
     /// Allocates every pool the plan asks for, plus as many voices again so
     /// every stolen voice can fade. Not real-time.
+    ///
+    /// If `plan.graph` is present and fails to compile (for example, contains a
+    /// cycle), the error is recorded and queryable via [`Self::graph_error`]
+    /// rather than silently dropped; use [`Self::try_new`] to fail fast.
     #[must_use]
     pub fn new(plan: Arc<Plan>, stream: StreamClient, rate: u32) -> Self {
         Self::new_inner(plan, stream, rate, None)
+    }
+
+    /// Like [`Self::new`], but returns an error if `plan.graph` fails to
+    /// compile (for example, due to a routing cycle).
+    pub fn try_new(plan: Arc<Plan>, stream: StreamClient, rate: u32) -> Result<Self, String> {
+        let engine = Self::new_inner(plan, stream, rate, None);
+        if let Some(err) = engine.graph_error {
+            return Err(err);
+        }
+        Ok(engine)
+    }
+
+    /// Returns the graph compilation error if `plan.graph` could not be compiled
+    /// (for example, a cycle in [`ir::AudioGraph`]).
+    #[must_use]
+    pub fn graph_error(&self) -> Option<&str> {
+        self.graph_error.as_deref()
     }
 
     /// Create an engine with bounded tracing enabled before its init callbacks.
@@ -313,7 +471,24 @@ impl Engine {
         _trace_capacity: Option<usize>,
     ) -> Self {
         let out = plan.output;
-        let shared: Box<[Group]> = plan.groups.clone().into();
+        let mut shared: Box<[Group]> = plan.groups.clone().into();
+        // Pre-reserve envelope breakpoints (max 31 stages) and stepped tables
+        // (max 32 steps + sentinel) at engine construction so live script edits
+        // never allocate on the audio thread.
+        for g in &mut shared {
+            g.refresh_mod_mask();
+            for e in &mut g.envelopes {
+                if e.points.capacity() < 32 {
+                    e.points.reserve(32 - e.points.len());
+                }
+            }
+            for s in &mut g.shapers {
+                if s.stepped && s.table.capacity() < 33 {
+                    s.table.reserve(33 - s.table.len());
+                }
+            }
+        }
+        let voice_groups: Box<[ir::VoiceGroup]> = plan.voice_groups.clone().into();
         let rack = racks::Rack::new(&plan.inserts, rate, &[]);
         let sends: Box<[racks::Rack]> = plan
             .sends
@@ -324,31 +499,46 @@ impl Engine {
             .map(|_| vec![[0.0; 2]; MAX_SPAN as usize].into())
             .collect();
         let main = racks::Rack::new(&plan.main, rate, &[]);
+        let knobs = racks::Rack::reader(&plan.knob_blends, &plan.knob_lfos, rate);
+        let knob_reads = vec![[[0.0; 2]; 2]; plan.knob_mods.len()].into();
+        let knob_read_scratch = vec![0.0; plan.knob_mods.len()].into();
+        let knob_moved_scratch = Vec::with_capacity(plan.knob_mods.len());
         // A voice that ends early (stolen, choked or faded by a script)
         // fades for FADE_SECONDS in a spare slot. A chord on a full pool
         // steals one voice per note at once, up to the whole limit, so with
         // a spare per voice no fade is cut short (a click) unless more than
         // the limit are fading at once (tests/playability.rs).
         let pool = 2 * plan.voices + 1;
+        let lfos = plan.groups.iter().map(|g| g.lfos.len()).max().unwrap_or(0);
+        let envelopes = plan.groups.iter().map(|g| g.envelopes.len());
+        let envelopes = envelopes.max().unwrap_or(0);
         let voices = (0..pool)
-            .map(|_| Slot {
-                voice: Voice::allocate(),
-                note: None,
-                zone: 0,
-                started: SampleTime(0),
-                factor: 1.0,
-                rack: Vec::new(),
-                comb_lines: Vec::new(),
-                bend: [0.0; 2],
-                pan: [0.0; 2],
-                warp: [0.0; modulators::WARPS],
-                chaos: [modulators::CHAOS_START; modulators::WARPS],
-                stretch: [1.0; modulators::WARPS],
-                #[cfg(feature = "trace")]
-                pending_trace_cc: std::cell::Cell::new(0),
+            .map(|_| {
+                let mut voice = Voice::allocate();
+                voice.set_sample_rate(rate);
+                Slot {
+                    voice,
+                    note: None,
+                    zone: 0,
+                    started: SampleTime(0),
+                    factor: 1.0,
+                    rack: Vec::new(),
+                    comb_lines: Vec::new(),
+                    bend: [[0.0; 2]; contra_voice::LAGS],
+                    pan: [0.0; 2],
+                    warp: vec![0.0; lfos].into(),
+                    lfo_phase: vec![0.0; lfos].into(),
+                    chaos: vec![modulators::CHAOS_START; lfos].into(),
+                    stretch: vec![modulators::EnvScale::UNITY; envelopes].into(),
+                    release_base: 0,
+                    slide: None,
+                    start_frame: 0.0,
+                    #[cfg(feature = "trace")]
+                    pending_trace_cc: std::cell::Cell::new(0),
+                }
             })
             .collect();
-        let buses = plan.buses.iter().map(|b| BusState::new(b, rate)).collect();
+        let buses = BusState::all(&plan, rate);
         let notes = Ledger::new(plan.notes);
         let capacity = notes.capacity();
         // `$NUM_GROUPS` counts every group, those without zones too (measured).
@@ -363,12 +553,87 @@ impl Engine {
         let vms = plan
             .scripts
             .iter()
-            .map(|s| Some(contra_vm::Vm::new(&s.program, s.coroutines)))
+            .map(|s| {
+                Some(contra_vm::Vm::new(
+                    &s.program,
+                    s.coroutines,
+                    s.foreign.as_ref(),
+                ))
+            })
             .collect();
+        let co_frames: Box<[Box<[Option<CallbackFrame>]>]> = plan
+            .scripts
+            .iter()
+            .map(|s| {
+                let cap = if s.foreign.is_some() {
+                    contra_vm::TASKS
+                } else {
+                    s.coroutines.max(1)
+                };
+                vec![None; cap].into_boxed_slice()
+            })
+            .collect();
+        let linked_cap = 64usize.max(
+            plan.scripts
+                .iter()
+                .map(|s| s.links.len())
+                .sum::<usize>()
+                .saturating_mul(4),
+        );
         let timers = vec![[None; 2]; plan.scripts.len()].into();
-        let ui = contra_script_ui::Store::new(plan.scripts.iter().map(|s| s.controls.cells.len()));
-        let zone_index = Arc::new(zone_index::ZoneIndex::new(&plan.zones));
+        let ui = contra_script_ui::Store::new(
+            (plan.scripts.iter()).map(|s| (s.controls.cells.len(), s.controls.entries.as_slice())),
+        );
+        let zone_index = Arc::new(plan::ZoneIndex::new(&plan.zones));
         let release_zones = plan.zones.iter().any(|z| z.trigger == Trigger::Release);
+        // A plan without a graph of its own routes its buses: the lowered
+        // graph, which a cyclic one also falls back to.
+        use contra_racks::graph::GraphRuntime;
+        let span = MAX_SPAN as usize;
+        let compile = |g: &ir::AudioGraph| GraphRuntime::new(g, rate, span, &plan.impulses);
+        let lowered = || GraphRuntime::lowered(&plan, rate, span, &plan.impulses);
+        let (graph, graph_error) = match plan.graph.as_ref().map(compile) {
+            Some(Ok(rt)) => (rt, None),
+            Some(Err(node)) => (
+                lowered(),
+                Some(format!("audio graph contains a cycle at node {}", node.0)),
+            ),
+            None => (lowered(), None),
+        };
+        let group_mix: Box<[Box<[[f32; 2]]>]> = if graph.has_group_inputs() {
+            (0..groups)
+                .map(|_| vec![[0.0; 2]; MAX_SPAN as usize].into_boxed_slice())
+                .collect()
+        } else {
+            Box::new([])
+        };
+        let group_mix_dirty_len: Box<[usize]> = vec![0; group_mix.len()].into_boxed_slice();
+        let dirty_groups = Vec::with_capacity(group_mix.len());
+        let bus_dirty_len: Box<[usize]> = vec![0; plan.buses.len()].into_boxed_slice();
+        let dirty_buses = Vec::with_capacity(plan.buses.len());
+        let followers: Box<[Box<[contra_dsp::dynamics::EnvelopeFollower]>]> = shared
+            .iter()
+            .map(|g| {
+                g.followers
+                    .iter()
+                    .map(|f| {
+                        contra_dsp::dynamics::EnvelopeFollower::new(
+                            contra_dsp::dynamics::EnvelopeFollowerSettings {
+                                attack_ms: f.attack_ms,
+                                release_ms: f.release_ms,
+                                adaption_ms: f.adaption_ms,
+                                gain_db: f.gain_db,
+                            },
+                            rate.max(1),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice()
+            })
+            .collect();
+        let has_followers = followers.iter().any(|fs| !fs.is_empty());
+        let follower_scratch = vec![[0.0; 2]; MAX_SPAN as usize].into_boxed_slice();
+        let lp_batch_bufs = vec![[[0.0f32; 2]; MAX_SPAN as usize]; 4];
         let mut engine = Self {
             #[cfg(feature = "trace")]
             trace: _trace_capacity.map(trace::Trace::new),
@@ -385,8 +650,9 @@ impl Engine {
             notes,
             plan,
             loaded: Vec::with_capacity(fx_types::REQUESTS),
-            init_impulses: Vec::new(),
+            wanted: Vec::new(),
             requests: Vec::with_capacity(fx_types::REQUESTS),
+            recall_epoch: 0,
             zone_edits: Vec::with_capacity(zone_edits::ZONE_EDITS),
             unpurges: Vec::with_capacity(16),
             zone_refused: vec![0; script_count].into(),
@@ -396,46 +662,70 @@ impl Engine {
             release_zones,
             keys_down: (u64::MAX, 0),
             zone_index,
+            zones_edited: false,
+            note_length: false,
             stream,
             voices,
             voice_scratch: Scratch::allocate(),
             buses,
-            pedal: [false; 16],
+            pedal: [false; contra_behaviour::CHANNELS],
+            sostenuto: [false; contra_behaviour::CHANNELS],
             stats: Stats::default(),
             vms,
+            co_frames,
             routes_moved: None,
-            route_names: ir::RouteNames::of_names(
-                shared
-                    .iter()
-                    .map(|g| g.mods.iter().map(|m| m.name.as_str())),
-            ),
+            route_tags: route_tags::RouteTags::of_groups(&shared),
             reshaped: shared.iter().map(reshaped::Reshaped::of).collect(),
             groups: shared,
+            followers,
+            has_followers,
+            follower_scratch,
+            lp_batch_bufs,
+            glides: [glide::Latest::default(); glide::SCOPES],
+            heard: [None; 2],
+            lines: vec![mono::Line::default(); mono::LINES].into(),
+            only_voice_group: None,
+            voice_groups,
+            note_seen: vec![0; capacity].into(),
+            note_stamp: 0,
             running: Running::IDLE,
             pending: Vec::with_capacity(capacity),
+            linked: VecDeque::with_capacity(linked_cap),
             forward: Vec::with_capacity(capacity),
             pgs: pgs::Pgs::new(),
             timers,
             stop_waits: Vec::with_capacity(16),
             masks: GroupMasks::new(capacity, groups),
             targets_scratch: Vec::with_capacity(capacity),
+            warp_scratch: vec![0.0; lfos].into(),
+            lfo_phase_scratch: vec![0.0; lfos].into(),
+            stretch_scratch: vec![modulators::EnvScale::UNITY; envelopes].into(),
             refresh_later: Vec::with_capacity(64),
-            cc_values: [0; 130],
+            cc_values: Box::new([[0; 130]; contra_behaviour::CHANNELS]),
+            rpn_nrpn: [None; contra_behaviour::CHANNELS],
+            next_midi_id: 1,
             poly_at: [0; 128],
+            voice_limits: contra_vm::midi::VL_DEFAULT,
+            midi_made: (0, [[0; 4]; midi_in::MADE]),
             timer_at: SampleTime(0),
             last_message: Text::EMPTY,
             recall: Recall::Restart,
             recalled: Box::new([]),
             building: true,
             reloaded: Vec::new(),
+            midi: midi_object::Object::new(),
             files: Vec::with_capacity(script_files::FILES),
             picked: Vec::with_capacity(script_files::FILES),
             unhandled: vec![0; contra_vm::Action::all().len()].into(),
             unanswered_pars: vec![([0; 4], 0); 64].into(),
             called: vec![0; contra_vm::Action::all().len()].into(),
             memo: Default::default(),
+            evaluation: Default::default(),
             ui,
             ids: callbacks::Ids::START,
+            wall_start: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0)),
             instrument: Level::panned(ir::common::DB_GAIN.eval_unclamped(out.volume_db), out.pan),
             expression: 1.0,
             balance: out.balance,
@@ -444,26 +734,65 @@ impl Engine {
             sends,
             taps,
             main,
+            knobs,
+            knob_reads,
+            knob_read_scratch,
+            knob_moved_scratch,
             chains: Vec::new(),
             group_chain: Box::new([]),
+            group_private: Box::new([]),
+            group_moved: Box::new([]),
+            live_end: 0,
+            groups_moved: false,
             voice_units: Box::new([]),
             group_split: Box::new([]),
             scratch: vec![[0.0; 2]; MAX_SPAN as usize].into(),
+            graph,
+            graph_error,
+            reroute: None,
+            group_mix,
+            group_mix_dirty_len,
+            dirty_groups,
+            bus_dirty_len,
+            dirty_buses,
+            graph_redirected: false,
+            stage_timing: false,
+            stage_ns: [0; 6],
         };
-        engine.cc_values[7] = 100;
-        engine.cc_values[11] = 127;
+        for ch in engine.cc_values.iter_mut() {
+            ch[7] = 100;
+            ch[11] = 127;
+        }
         let plan = Arc::clone(&engine.plan);
         for (slot, script) in (0u8..).zip(&plan.scripts) {
             if let Some(init) = script.callbacks.init {
-                engine.run_callback(slot, init, Running::new(Kind::Init, None));
+                engine.run_callback(slot, init, Running::new(CallbackContext::Init));
             }
             engine.restore_after_init(slot);
             engine.persistence_changed(slot);
         }
+        // A preset recalled onto the loaded instrument: scripts that keep
+        // their state see its values land again and their callback run once
+        // more (a script that restarts was just started on them).
+        // ponytail: `on init` reads the preset's values, not the base's own.
+        if plan.recalled && engine.recall == Recall::Keep {
+            for (slot, script) in (0u8..).zip(&plan.scripts) {
+                engine.write_saved(slot, &script.restore, &script.restore_texts);
+                engine.persistence_changed(slot);
+            }
+        }
+        engine.run_load_waits();
+        engine.zones_moved();
         engine.pgs.prepare_runtime();
+        // `on init` routed a bus to another stem: lower its graph again.
+        if !Arc::ptr_eq(&plan, &engine.plan) && engine.plan.graph.is_none() {
+            let p = &engine.plan;
+            engine.graph = GraphRuntime::lowered(p, engine.rate, span, &p.impulses);
+        }
         engine.building = false;
         engine.rebuild_racks();
         engine.build_chains();
+        engine.follow_knobs(true);
         engine
     }
 
@@ -477,6 +806,33 @@ impl Engine {
         self.stats
     }
 
+    /// When `true`, every note stops at note-off over [`NOTE_LENGTH_FADE_SECONDS`]
+    /// (overriding one-shot, long envelope releases, and release triggers).
+    pub fn set_note_length(&mut self, on: bool) {
+        self.note_length = on;
+    }
+
+    #[must_use]
+    pub const fn note_length(&self) -> bool {
+        self.note_length
+    }
+
+    /// Enables or disables lightweight per-stage timing telemetry in [`Self::process_multi`].
+    pub fn set_stage_timing(&mut self, enabled: bool) {
+        self.stage_timing = enabled;
+        if !enabled {
+            self.stage_ns = [0; 6];
+        }
+    }
+
+    /// Per-stage timings (ns) from the last [`Self::process_multi`] block:
+    /// `[0]` Script/Events, `[1]` Mod/Control, `[2]` Voice Render,
+    /// `[3]` Voice Filters, `[4]` Groups/Chains, `[5]` Bus/Master FX.
+    #[must_use]
+    pub fn last_stage_ns(&self) -> [u64; 6] {
+        self.stage_ns
+    }
+
     /// Host notes that ended during the last [`Engine::process`] (CLAP note end).
     #[must_use]
     pub fn ended(&self) -> &[HostNote] {
@@ -486,22 +842,34 @@ impl Engine {
     /// Voices sounding, fading ones included.
     #[must_use]
     pub fn active_voices(&self) -> usize {
-        self.voices.iter().filter(|s| s.voice.is_active()).count()
+        let end = self.live_end.min(self.voices.len());
+        self.voices
+            .get(..end)
+            .unwrap_or_default()
+            .iter()
+            .filter(|s| s.voice.is_active())
+            .count()
     }
 
     /// Voices sounding and not fading out: what polyphony counts.
     #[must_use]
     pub fn playing_voices(&self) -> usize {
+        let end = self.live_end.min(self.voices.len());
         self.voices
+            .get(..end)
+            .unwrap_or_default()
             .iter()
             .filter(|s| s.voice.is_active() && !s.voice.is_ending())
             .count()
     }
 
-    /// The controller's current value (128 is aftertouch, 129 pitch bend).
+    /// The controller's current value on the active channel (129 is channel pressure).
     #[must_use]
     pub fn controller(&self, cc: usize) -> Option<u8> {
-        self.cc_values.get(cc).copied()
+        self.cc_values
+            .get(usize::from(self.behaviour.channel))
+            .and_then(|ch| ch.get(cc))
+            .copied()
     }
 
     /// The current articulation keyswitch.
@@ -513,7 +881,31 @@ impl Engine {
     /// Renders `out.len()` frames from [`Engine::now`], applying each input at
     /// its sample time. Input stamped before now applies at once.
     pub fn process(&mut self, out: &mut [[f32; 2]], input: &[Timed<Event>]) {
-        out.fill([0.0; 2]);
+        self.process_multi(&mut [out], input);
+    }
+
+    /// Number of stereo output stems addressed by this engine's compiled
+    /// [`ir::AudioGraph`] (1 when running the standard stereo bus path).
+    #[must_use]
+    pub fn output_count(&self) -> usize {
+        self.graph.output_count()
+    }
+
+    /// Renders multi-output stereo stems (up to 16 buses: `outputs[0]` is Main Out,
+    /// `outputs[1..]` are aux/stem outputs driven by [`ir::GraphNodeKind::Output`]).
+    /// Zero heap allocations on the audio thread.
+    pub fn process_multi(&mut self, outputs: &mut [&mut [[f32; 2]]], input: &[Timed<Event>]) {
+        let timing = self.stage_timing;
+        if timing {
+            self.stage_ns = [0; 6];
+        }
+        let frames = outputs.iter().map(|b| b.len()).min().unwrap_or(0);
+        for out in outputs.iter_mut() {
+            if let Some(s) = out.get_mut(..frames) {
+                s.fill([0.0; 2]);
+            }
+        }
+        let t_script = timing.then(std::time::Instant::now);
         self.ended.clear();
         for e in input {
             if !self.queue.push(e.at, Work::Input(e.body)) {
@@ -521,12 +913,20 @@ impl Engine {
             }
         }
         let start = self.now;
-        let end = start.advance(Frames(u32::try_from(out.len()).unwrap_or(u32::MAX)));
+        let end = start.advance(Frames(u32::try_from(frames).unwrap_or(u32::MAX)));
         self.block_end = end;
         self.block_turns = 0;
+        for vm in self.vms.iter_mut().flatten() {
+            vm.begin_block();
+        }
+        if let Some(t) = t_script {
+            self.stage_ns[0] += u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        }
+        let has_knob_mods = !self.plan.knob_mods.is_empty();
         while self.now < end {
             // One frame runs at most a queue's worth of resumes: a script
             // chain of sub-frame waits goes on next frame, never spins here.
+            let t_disp = timing.then(std::time::Instant::now);
             let mut resumes = 0;
             while let Some((due, work)) = self.queue.pop_due(self.now) {
                 if let Work::Resume(..) = work {
@@ -542,6 +942,9 @@ impl Engine {
                 }
                 self.dispatch(due, work);
             }
+            if let Some(t) = t_disp {
+                self.stage_ns[0] += u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            }
             let until = self
                 .queue
                 .next_at()
@@ -551,14 +954,33 @@ impl Engine {
                 .min(SampleTime((self.now.0 / MAX_SPAN + 1) * MAX_SPAN));
             let len = (until.0 - self.now.0) as usize;
             self.render_span(len);
+            let t_ctrl = timing.then(std::time::Instant::now);
             self.advance_transport(len);
+            if let Some(t) = t_ctrl {
+                self.stage_ns[1] += u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            }
             let from = (self.now.0 - start.0) as usize;
-            if let Some(span) = out.get_mut(from..from + len) {
-                self.mix_out(span);
+            let t_bus = timing.then(std::time::Instant::now);
+            self.mix_out_multi(outputs, from, len);
+            Reroute::step(&mut self.reroute, len);
+            if let Some(t) = t_bus {
+                self.stage_ns[5] += u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            }
+            if has_knob_mods {
+                let t_knob = timing.then(std::time::Instant::now);
+                self.follow_knobs(false);
+                if let Some(t) = t_knob {
+                    self.stage_ns[1] += u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                }
             }
             self.now = until;
         }
+        Reroute::finish(&mut self.reroute, &mut self.graph, &mut self.buses);
+        let t_end = timing.then(std::time::Instant::now);
         self.end_silent_notes();
+        if let Some(t) = t_end {
+            self.stage_ns[0] += u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        }
     }
 
     fn dispatch(&mut self, due: queue::Due, work: Work) {
@@ -568,6 +990,14 @@ impl Engine {
             Work::Release(note) => return self.end_note(note),
             Work::ParentUp(note) => return self.parent_up(note),
             Work::PgsChanged => return self.run_pgs_changed(),
+            Work::Controller { controller, value } => {
+                return self.set_controller(i32::from(controller), i32::from(value));
+            }
+            Work::PolyAt {
+                channel,
+                key,
+                value,
+            } => return self.set_poly_at(channel, key, value),
             Work::Listen {
                 slot,
                 signal,
@@ -575,15 +1005,29 @@ impl Engine {
             } => return self.listen(slot, signal, generation),
             Work::Async { slot, id, exit } => return self.async_complete(slot, id, exit),
         };
+        if let Some(event) = self.through_midi_in(event, &mut Self::apply) {
+            self.apply(event);
+        }
+    }
+
+    /// An event the scripts' `on midi_in` let through.
+    fn apply(&mut self, event: Event) {
         match event {
             Event::NoteOn {
                 note,
                 velocity,
                 tune,
             } => self.note_on(note, velocity, tune),
-            Event::NoteOff(pattern) | Event::NoteOffVelocity(pattern, _) => self.note_off(pattern),
+            Event::NoteOff(pattern) => self.note_off(pattern, None),
+            Event::NoteOffVelocity(pattern, velocity) => self.note_off(pattern, Some(velocity)),
             Event::Choke(pattern) => self.choke(pattern),
             Event::Expression(pattern, expression) => self.expression(pattern, expression),
+            Event::PerNoteCc {
+                pattern,
+                registered,
+                index,
+                value,
+            } => self.per_note_cc(pattern, registered, index, value),
             Event::Ump(words) => self.ump(words),
         }
     }
@@ -592,8 +1036,15 @@ impl Engine {
         (FADE_SECONDS * f64::from(self.rate)) as u32
     }
 
+    pub(crate) fn note_length_fade_frames(&self) -> u32 {
+        (NOTE_LENGTH_FADE_SECONDS * f64::from(self.rate))
+            .round()
+            .max(2.0) as u32
+    }
+
     fn note_on(&mut self, host: HostNote, velocity: f64, tune: f64) {
-        self.behaviour.play(&self.plan, host.key, host.channel);
+        self.behaviour
+            .play(&self.plan, host.key, host.port_channel());
         // A script that plays its own release notes: the key going down
         // starts its release-trigger counter, not the notes it plays.
         if self.plan.release_zones == ReleaseZones::WithNote
@@ -607,6 +1058,25 @@ impl Engine {
             return;
         };
         self.masks.reset(note.slot());
+        // A key played again stops the voices of that key that say so.
+        let live_end = self.live_end.min(self.voices.len());
+        if live_end > 0 {
+            let fade = self.fade_frames();
+            let plan = self.plan.clone();
+            for i in 0..live_end {
+                let cut = self.voices.get(i).is_some_and(|s| {
+                    s.voice.is_active()
+                        && (s.note.filter(|&n| n != note))
+                            .and_then(|n| self.notes.get(n))
+                            .is_some_and(|n| n.key == host.key)
+                        && plan.zones.get(s.zone).is_some_and(|z| z.repeat_cuts)
+                });
+                if cut {
+                    self.steal(i, fade);
+                }
+            }
+        }
+        self.hear(note, host.key);
         self.pass_note(note);
         self.start_pending();
     }
@@ -615,6 +1085,10 @@ impl Engine {
     /// `attack` steps round-robin counters; release triggers re-read the attack's draw.
     /// Makes room for one more voice in `group` under its polyphony limit.
     fn limit_group(&mut self, group: u32) {
+        let live_end = self.live_end.min(self.voices.len());
+        if live_end == 0 {
+            return;
+        }
         let Some(&(_, limit)) = self.plan.polyphony.iter().find(|(g, _)| *g == group) else {
             return;
         };
@@ -624,10 +1098,12 @@ impl Engine {
                 && !s.voice.is_ending()
                 && plan.zones.get(s.zone).is_some_and(|z| z.group == group)
         };
-        if self.voices.iter().filter(|s| in_group(s)).count() < usize::from(limit) {
+        let live = self.voices.get(..live_end).unwrap_or_default();
+        if live.iter().filter(|s| in_group(s)).count() < usize::from(limit) {
             return;
         }
-        let oldest = (self.voices.iter().enumerate())
+        std::hint::cold_path();
+        let oldest = (live.iter().enumerate())
             .filter(|(_, s)| in_group(s))
             .min_by_key(|(_, s)| (!s.voice.is_released(), s.started));
         if let Some((index, _)) = oldest {
@@ -635,7 +1111,7 @@ impl Engine {
         }
     }
 
-    fn note_off(&mut self, pattern: HostPattern) {
+    fn note_off(&mut self, pattern: HostPattern, release_velocity: Option<f64>) {
         let mut hits = std::mem::take(&mut self.hits);
         self.notes.matching(pattern, &mut hits);
         for &note in &hits {
@@ -645,40 +1121,67 @@ impl Engine {
             if n.is_up() {
                 continue;
             }
-            let channel = n.host.channel;
+            if let Some(v) = release_velocity {
+                n.release_velocity = v.clamp(0.0, 1.0) as f32;
+            }
+            let since = self
+                .behaviour
+                .rls_reset
+                .get(usize::from(n.key))
+                .copied()
+                .unwrap_or(n.at.0);
+            n.held = self.now.0.saturating_sub(since) as f32 / self.rate as f32;
+            let channel = n.host.port_channel();
             // `%KEY_DOWN` reads 0 in the key's own `on release`.
             n.key_up = true;
+            if release_velocity.is_some() {
+                self.refresh_note(note, None);
+            }
             if let Some(slot) = self.release_callbacks(note) {
                 // The key is up whatever the script does with its event:
                 // a `play_note(.., -1)` child still ends (KSP manual,
                 // play_note), through its own release callbacks.
-                let _ = slot;
-                self.end_children(note);
-                continue;
+                let script = self.plan.scripts.get(usize::from(slot));
+                if script.is_some_and(|s| s.held_release_ends_children) {
+                    self.end_children(note);
+                }
+                if !self.note_length {
+                    continue;
+                }
             }
-            if self.pedal.get(usize::from(channel)) == Some(&true) {
+            let sustain_down = self.pedal.get(usize::from(channel)) == Some(&true);
+            let sostenuto_held = self.notes.get(note).is_some_and(|n| n.sostenuto_held);
+            if sustain_down {
                 // The key is up (KSP manual): only its sound is held.
                 if let Some(n) = self.notes.get_mut(note) {
                     n.pedal_held = true;
                 }
-            } else {
+            } else if !sostenuto_held {
                 self.release(note);
             }
         }
         self.hits = hits;
+        self.release_group_note_off(pattern);
     }
 
     /// A script note's note-off (its duration, `note_off`, or its parent's
     /// release): like a key-up it runs the release callback, which cannot
     /// ignore it, then releases the note (KSP manual, note_off and play_note).
     fn end_note(&mut self, note: NoteRef) {
-        let Some(n) = self.notes.get(note) else {
+        let Some(n) = self.notes.get(note).copied() else {
             return;
         };
         if n.released {
             return;
         }
         if n.origin != Origin::Host {
+            self.release_callbacks(note);
+        } else if !n.key_up {
+            // A script `note_off` on a held host note runs `on release` once
+            // and marks the key up so the later host note-off won't double-fire.
+            if let Some(live) = self.notes.get_mut(note) {
+                live.key_up = true;
+            }
             self.release_callbacks(note);
         }
         self.release(note);
@@ -698,8 +1201,13 @@ impl Engine {
                 n.key_up = true;
             }
             // As for a held key-up: its own children still end (note_off).
-            let _ = slot;
-            self.end_children(note);
+            let script = self.plan.scripts.get(usize::from(slot));
+            if script.is_some_and(|s| s.held_release_ends_children) {
+                self.end_children(note);
+            }
+            if self.note_length {
+                self.release(note);
+            }
         } else {
             self.release(note);
         }
@@ -723,19 +1231,62 @@ impl Engine {
         }
         n.released = true;
         n.pedal_held = false;
-        for slot in self
-            .voices
-            .iter_mut()
-            .filter(|s| s.note == Some(note) && !s.voice.is_released())
-        {
-            let one_shot = self.plan.zones.get(slot.zone).is_some_and(|z| z.one_shot);
+        n.sostenuto_held = false;
+        let snapshot = *n;
+        self.mono_release(note);
+        let live_end = self.live_end.min(self.voices.len());
+        if self.note_length {
+            let fade = self.note_length_fade_frames();
+            for slot in self.voices.iter_mut().take(live_end) {
+                if slot.note == Some(note) && slot.voice.is_active() {
+                    slot.voice.fade(contra_voice::FadeTarget::End, fade);
+                }
+            }
+            self.end_children(note);
+            return;
+        }
+        // Each voice's envelope stretches with their releases read again.
+        let mut stretch = std::mem::take(&mut self.stretch_scratch);
+        for i in 0..live_end {
+            let Some((zone_idx, age, release_base)) = self
+                .voices
+                .get(i)
+                .filter(|s| s.note == Some(note) && !s.voice.is_released())
+                .map(|s| (s.zone, self.slot_age(s), s.release_base))
+            else {
+                continue;
+            };
+            let one_shot = self.plan.zones.get(zone_idx).is_some_and(|z| z.one_shot);
             let key_up = if one_shot {
                 KeyUp::PlayOn
             } else {
                 KeyUp::Release
             };
-            slot.voice.key_up(self.now.0, key_up);
+            for (s, was) in stretch.iter_mut().zip(age.stretch) {
+                *s = *was;
+            }
+            let (rel_frames, restretched) = self
+                .plan
+                .zones
+                .get(zone_idx)
+                .map(|z| {
+                    (
+                        self.release_frames(z, &snapshot, age, release_base),
+                        self.release_stretches(z, &snapshot, age, &mut stretch),
+                    )
+                })
+                .unwrap_or((None, false));
+            if let Some(slot) = self.voices.get_mut(i) {
+                if let Some(frames) = rel_frames {
+                    slot.voice.set_release_frames(frames);
+                }
+                if restretched {
+                    stretch = std::mem::replace(&mut slot.stretch, stretch);
+                }
+                slot.voice.key_up(self.now.0, key_up);
+            }
         }
+        self.stretch_scratch = stretch;
         if self.plan.release_zones == ReleaseZones::AtRelease
             && self.notes.get(note).map(|n| n.releases) == Some(Releases::OnRelease)
         {
@@ -782,6 +1333,8 @@ impl Engine {
                 NoteExpression::Tune(semitones) => n.expression_tune = semitones,
                 NoteExpression::Gain(g) => n.expression_gain = g as f32,
                 NoteExpression::Pan(p) => n.expression_pan = p as f32,
+                NoteExpression::Vibrato(v) => n.expression_vibrato = Some(v as f32),
+                NoteExpression::Expression(e) => n.expression_expression = Some(e as f32),
                 NoteExpression::Pressure(p) => n.expression_pressure = Some(p as f32),
                 NoteExpression::Brightness(b) => n.expression_brightness = Some(b as f32),
             }
@@ -789,22 +1342,105 @@ impl Engine {
         }
         // A note's pressure is its key's polyphonic aftertouch to the
         // scripts: `on poly_at` hears it, as it hears an MPE controller's.
-        let mut keys = [false; 128];
+        let mut keys = 0u128;
         if let NoteExpression::Pressure(p) = expression {
+            let value = (p.clamp(0.0, 1.0) * 127.0).round() as u8;
             for n in hits.iter().filter_map(|&note| self.notes.get(note)) {
-                if let Some(k) = keys.get_mut(usize::from(n.key)) {
-                    *k = true;
+                if n.key < 128 {
+                    keys |= 1u128 << n.key;
+                    if let Some(v) = self.poly_at.get_mut(usize::from(n.key)) {
+                        *v = value;
+                    }
                 }
             }
-            let value = (p.clamp(0.0, 1.0) * 127.0).round() as u8;
-            for (v, _) in self.poly_at.iter_mut().zip(keys).filter(|(_, k)| *k) {
-                *v = value;
-            }
+            self.pressure_stops(&hits, keys, None, value);
         }
         // The scripts run with the hit list back in place: they use it.
         self.hits = hits;
-        for key in (0u8..).zip(keys).filter_map(|(key, k)| k.then_some(key)) {
-            self.run_poly_at(key);
+        while keys != 0 {
+            let key = keys.trailing_zeros() as u8;
+            keys &= keys - 1;
+            // A note's own expression is the host's: it stands either way.
+            let _ = self.run_poly_at(key);
         }
+    }
+
+    fn per_note_cc(&mut self, pattern: HostPattern, registered: bool, index: u8, value: f32) {
+        let mut hits = std::mem::take(&mut self.hits);
+        self.notes.matching(pattern, &mut hits);
+        for &note in &hits {
+            let Some(n) = self.notes.get_mut(note) else {
+                continue;
+            };
+            n.set_per_note_cc(registered, index, value);
+            self.refresh_note(note, None);
+        }
+        self.hits = hits;
+    }
+}
+
+#[cfg(test)]
+extern crate self as contra_engine;
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod regression_common;
+
+#[cfg(test)]
+mod release_regression {
+    use super::*;
+    use crate::regression_common::{RATE, cc, level, off, on, zone};
+    use contra_stream::{Store, StoreConfig};
+
+    #[test]
+    fn release_routes_only_replace_scales_for_envelopes_with_hits() {
+        let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let mut plan = Plan::new(vec![zone(&mut store, 0.5)], 8);
+        let env = ir::Breakpoints {
+            start: 1.0,
+            points: vec![
+                ir::Breakpoint {
+                    ms: 0.0,
+                    level: 1.0,
+                    curve: 0.0,
+                },
+                ir::Breakpoint {
+                    ms: 100.0,
+                    level: 0.0,
+                    curve: 0.0,
+                },
+            ],
+            sustain: Some(0),
+            loop_from: None,
+            stages: false,
+        };
+        plan.groups[0].envelopes = vec![env.clone(), env];
+        plan.groups[0].mods = [ir::Source::Controller(1), ir::Source::Constant]
+            .into_iter()
+            .enumerate()
+            .map(|(i, source)| ir::Mod {
+                name: String::new(),
+                slot: i as u16,
+                target: 0,
+                bypass: false,
+                route: ir::ModRoute::new(
+                    source,
+                    ir::ParamAddr::EnvelopeStage {
+                        envelope: Some(i as u8),
+                        stage: ir::EnvStage::Release,
+                    },
+                    1.0,
+                )
+                .law(ir::RouteLaw::Time(ir::TimeScale::Linear { power: 1 })),
+            })
+            .collect();
+        let mut engine = Engine::new(Arc::new(plan), store.client(), RATE);
+        level(&mut engine, &[cc(1, 64), on(60, 1.0)]);
+        let i = engine.voices.iter().position(|s| s.note.is_some()).unwrap();
+        let original = engine.voices[i].stretch[0].release;
+        assert!((original - 64.0 / 127.0).abs() < 0.001);
+        engine.groups[0].mods[0].bypass = true;
+        level(&mut engine, &[off(60)]);
+        assert!((engine.voices[i].stretch[0].release - original).abs() < 0.001);
+        assert!((engine.voices[i].stretch[1].release - 1.0).abs() < 0.001);
     }
 }

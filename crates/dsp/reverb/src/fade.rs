@@ -49,6 +49,24 @@ impl Fade {
         None
     }
 
+    /// Whether no fade or pending setting change is in flight.
+    #[inline]
+    pub(crate) fn is_settled(&self) -> bool {
+        self.step == 0.0 && self.pending.is_none()
+    }
+
+    /// Current wet gain.
+    #[inline]
+    pub(crate) fn gain(&self) -> f32 {
+        self.gain
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.pending = None;
+        self.gain = 1.0;
+        self.step = 0.0;
+    }
+
     /// This frame's wet gain, and the pending settings at the bottom of a
     /// fade-out.
     pub(crate) fn tick(&mut self) -> (f32, Option<Settings>) {
@@ -69,7 +87,4 @@ impl Fade {
     }
 }
 
-/// `x`, or 0 where it would decay into denormals (the lines feed back).
-pub(crate) fn flush(x: f32) -> f32 {
-    if x.abs() < 1e-20 { 0.0 } else { x }
-}
+pub(crate) use contra_dsp_core::flush_f32 as flush;

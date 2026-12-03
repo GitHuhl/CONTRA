@@ -4,6 +4,9 @@ use crate::{dpi::Size, window::WindowInitializer, *};
 use raw_window_handle::{DisplayHandle, WindowHandle as RawWindowHandle};
 use std::rc::Rc;
 
+pub(crate) use layer::Embedded as EmbeddedWayland;
+#[cfg(feature = "opengl")]
+pub use x11::gl;
 pub use x11::{ParentWindowHandle, PlatformError};
 pub(crate) type Result<T> = std::result::Result<T, PlatformError>;
 pub(crate) use x11::X11Connection;
@@ -25,7 +28,9 @@ macro_rules! forward {
 
 impl WindowHandle {
     pub fn create_window(init: WindowInitializer) -> Result<Self> {
-        if init.settings.dock.is_some() && std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        if (init.settings.dock.is_some() && std::env::var_os("WAYLAND_DISPLAY").is_some())
+            || (init.settings.wayland && init.settings.parent.is_none())
+        {
             layer::WindowHandle::create_window(init).map(Self::Layer)
         } else {
             x11::WindowHandle::create_window(init).map(Self::X11)
@@ -36,6 +41,9 @@ impl WindowHandle {
     }
     pub fn resize(&self, size: Size) -> Result<()> {
         forward!(self, control => resize, size)
+    }
+    pub fn set_title(&self, title: &str) -> Result<()> {
+        forward!(self, control => set_title, title)
     }
     pub fn suggest_scale_factor(&self, scale: f64) -> Result<()> {
         forward!(self, control => suggest_scale_factor, scale)
@@ -84,6 +92,75 @@ impl WindowHandle {
     }
 }
 
+/// The movable controller behind [`crate::ThreadedWindow`]: an X11 worker, or a
+/// native Wayland toplevel when the settings ask for one.
+pub(crate) enum WindowThreadControl {
+    X11(x11::WindowThreadControl),
+    Layer(layer::WindowHandle),
+}
+impl WindowThreadControl {
+    pub(crate) fn create_without_host(
+        settings: WindowSettings, builder: crate::handler::WindowHandlerBuilder,
+    ) -> Result<Self> {
+        if settings.wayland && settings.parent.is_none() {
+            layer::WindowHandle::spawn(settings, builder).map(Self::Layer)
+        } else {
+            x11::WindowThreadControl::create_without_host(settings, builder).map(Self::X11)
+        }
+    }
+    pub fn set_title(&self, title: &str) -> Result<()> {
+        forward!(self, set_title, title)
+    }
+    pub fn size(&self) -> WindowSize {
+        forward!(self, size)
+    }
+    pub fn resize(&self, size: Size) -> Result<()> {
+        forward!(self, resize, size)
+    }
+    pub fn suggest_scale_factor(&self, scale: f64) -> Result<()> {
+        forward!(self, suggest_scale_factor, scale)
+    }
+    pub fn set_scale_factor_override(&self, scale: Option<f64>) -> Result<()> {
+        forward!(self, set_scale_factor_override, scale)
+    }
+    pub fn set_keyboard_capture(&self, capture: bool) {
+        forward!(self, set_keyboard_capture, capture)
+    }
+    pub fn set_close_timeout(&self, timeout: std::time::Duration) {
+        forward!(self, set_close_timeout, timeout)
+    }
+    pub fn visibility_control(&self) -> WindowVisibility {
+        forward!(self, visibility_control)
+    }
+    pub fn frame_requester(&self) -> FrameRequester {
+        forward!(self, frame_requester)
+    }
+    pub fn run_until_closed(&self) -> Result<()> {
+        forward!(self, run_until_closed)
+    }
+    pub fn show(&self) -> Result<()> {
+        forward!(self, show)
+    }
+    pub fn hide(&self) -> Result<()> {
+        forward!(self, hide)
+    }
+    pub fn is_open(&self) -> bool {
+        forward!(self, is_open)
+    }
+    pub fn is_resizable(&self) -> bool {
+        forward!(self, is_resizable)
+    }
+    pub fn min_size(&self) -> Option<Size> {
+        forward!(self, min_size)
+    }
+    pub fn max_size(&self) -> Option<Size> {
+        forward!(self, max_size)
+    }
+    pub fn set_parent(&self, parent: ParentWindowHandle) -> Result<()> {
+        forward!(self, set_parent, parent)
+    }
+}
+
 #[derive(Clone)]
 pub enum WindowContext {
     X11(x11::WindowContext),
@@ -105,6 +182,9 @@ impl WindowContext {
 
     pub fn set_mouse_cursor(&self, cursor: MouseCursor) -> Result<()> {
         forward!(self, set_mouse_cursor, cursor)
+    }
+    pub fn set_title(&self, title: &str) -> Result<()> {
+        forward!(self, set_title, title)
     }
     pub fn request_close(&self) {
         forward!(self, request_close)

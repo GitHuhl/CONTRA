@@ -21,6 +21,7 @@ pub enum FadeCurve {
 }
 
 impl FadeCurve {
+    #[inline]
     #[must_use]
     pub fn at(self, t: f32) -> f32 {
         use std::f32::consts::{FRAC_PI_2, PI};
@@ -30,7 +31,10 @@ impl FadeCurve {
             Self::QuarterSine => (FRAC_PI_2 * t).sin(),
             Self::HalfCosine => 0.5 * (1.0 - (PI * t).cos()),
             Self::Square => t * t,
-            Self::InverseSquare => 1.0 - (1.0 - t) * (1.0 - t),
+            Self::InverseSquare => {
+                let u = 1.0 - t;
+                1.0 - u * u
+            }
         }
     }
 }
@@ -42,6 +46,8 @@ pub enum FadeTarget {
     End,
     /// To this gain (0 silent, 1 full), where the voice plays on.
     Hold(f32),
+    /// To full gain from silence, or from the current gain if already fading in.
+    In,
 }
 
 /// The fade gain and where it is going.
@@ -50,6 +56,7 @@ pub(crate) struct Fade {
     level: f32,
     from: f32,
     to: f32,
+    inv_frames: f32,
     frames: u32,
     left: u32,
     stop: bool,
@@ -62,6 +69,7 @@ impl Fade {
         level: 1.0,
         from: 1.0,
         to: 1.0,
+        inv_frames: 0.0,
         frames: 0,
         left: 0,
         stop: false,
@@ -81,15 +89,41 @@ impl Fade {
         let frames = frames.max(2);
         let (to, stop) = match target {
             FadeTarget::End => (0.0, true),
+            FadeTarget::In => (1.0, false),
             FadeTarget::Hold(level) if level.is_nan() => return,
             FadeTarget::Hold(level) => (level.clamp(0.0, 1.0), false),
         };
         if self.stop && !(stop && frames < self.left) {
             return;
         }
+        // Kontakt `fade_in`: starting a fade-in on a
+        // voice that is not already mid-fade-in resets its level to 0 first.
+        let mid_fade_in = !self.stop && self.left > 0 && self.to > self.from;
+        // Already silent when asked to end: finish on the next frame instead
+        // of holding the voice slot open for a silent fade-out on rapid repeats.
+        if stop && !mid_fade_in && self.level <= 0.0 {
+            *self = Self {
+                level: 0.0,
+                from: 0.0,
+                to: 0.0,
+                inv_frames: 1.0,
+                frames: 1,
+                left: 1,
+                stop: true,
+                curve,
+            };
+            return;
+        }
+        let from = if target == FadeTarget::In && !mid_fade_in {
+            self.level = 0.0;
+            0.0
+        } else {
+            self.level
+        };
         *self = Self {
-            from: self.level,
+            from,
             to,
+            inv_frames: 1.0 / frames as f32,
             frames,
             left: frames,
             stop,
@@ -98,25 +132,38 @@ impl Fade {
         };
     }
 
+    #[inline(always)]
     pub(crate) fn level(&self) -> f32 {
         self.level
     }
 
     /// The gain for the next frame.
+    #[inline(always)]
     pub(crate) fn next(&mut self) -> f32 {
         if self.left > 0 {
             self.left -= 1;
-            let t = (self.frames - self.left) as f32 / self.frames as f32;
-            self.level = match self.left {
-                0 => self.to,
-                _ if self.to >= self.from => self.from + (self.to - self.from) * self.curve.at(t),
-                _ => self.to + (self.from - self.to) * self.curve.at(1.0 - t),
-            };
+            if self.left == 0 {
+                self.level = self.to;
+            } else {
+                let t = (self.frames - self.left) as f32 * self.inv_frames;
+                self.level = if self.to >= self.from {
+                    self.from + (self.to - self.from) * self.curve.at(t)
+                } else {
+                    self.to + (self.from - self.to) * self.curve.at(1.0 - t)
+                };
+            }
         }
         self.level
     }
 
+    /// No ramp in flight: each frame returns the same level.
+    #[inline(always)]
+    pub(crate) fn settled(&self) -> bool {
+        self.left == 0
+    }
+
     /// Whether a stopping fade has reached silence.
+    #[inline(always)]
     pub(crate) fn ended(&self) -> bool {
         self.stop && self.left == 0
     }
@@ -162,6 +209,13 @@ mod tests {
     }
 
     #[test]
+    fn positive_attenuation_ramps_from_full_gain() {
+        let mut fade = Fade::NONE;
+        fade.start(FadeTarget::Hold(0.5), 4, FadeCurve::Linear);
+        assert_eq!(run(&mut fade, 4), [0.875, 0.75, 0.625, 0.5]);
+    }
+
+    #[test]
     fn a_held_fade_comes_back_with_a_fade_in() {
         let mut fade = Fade::NONE;
         fade.start(FadeTarget::Hold(0.0), 2, FadeCurve::Linear);
@@ -184,6 +238,27 @@ mod tests {
         fade.start(FadeTarget::End, 100, FadeCurve::Linear);
         fade.start(FadeTarget::End, 4, FadeCurve::Linear);
         run(&mut fade, 4);
+        assert!(fade.ended());
+    }
+
+    #[test]
+    fn fade_in_resets_full_voice_to_zero_but_preserves_mid_fade_in() {
+        let mut fade = Fade::NONE;
+        fade.start(FadeTarget::In, 4, FadeCurve::Linear);
+        assert_eq!(run(&mut fade, 2), [0.25, 0.5]);
+        // Re-triggering fade_in while already fading in continues smoothly from 0.5.
+        fade.start(FadeTarget::In, 4, FadeCurve::Linear);
+        assert_eq!(run(&mut fade, 4), [0.625, 0.75, 0.875, 1.0]);
+        // Once settled at full level, a new fade_in resets to 0.0 and ramps up.
+        fade.start(FadeTarget::In, 4, FadeCurve::Linear);
+        assert_eq!(run(&mut fade, 4), [0.25, 0.5, 0.75, 1.0]);
+    }
+
+    #[test]
+    fn ending_an_already_silent_fade_finishes_on_next_frame() {
+        let mut fade = Fade::SILENT;
+        fade.start(FadeTarget::End, 256, FadeCurve::Linear);
+        assert_eq!(fade.next(), 0.0);
         assert!(fade.ended());
     }
 }

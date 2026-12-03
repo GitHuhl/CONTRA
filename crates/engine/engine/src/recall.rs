@@ -6,7 +6,7 @@ use contra_vm::Text;
 
 use crate::Engine;
 use crate::queue::{EventQueue, Work};
-use crate::script::{Kind, Running};
+use crate::script::{CallbackContext, Running};
 
 impl Engine {
     /// What a recall does to this instrument's scripts, as `init` asked.
@@ -27,6 +27,8 @@ impl Engine {
     /// real-time.
     pub fn recall(&mut self, saved: Box<[Saved]>) -> Box<[Saved]> {
         self.reset();
+        self.recall_epoch = self.recall_epoch.wrapping_add(1);
+        self.requests.clear();
         for (slot, values) in (0u8..).zip(saved.iter()) {
             self.write_saved(slot, &values.ints, &values.texts);
         }
@@ -34,6 +36,8 @@ impl Engine {
         self.building = true;
         let slots = (0u8..).take(self.recalled.len());
         slots.for_each(|slot| self.persistence_changed(slot));
+        self.run_load_waits();
+        self.zones_moved();
         self.building = false;
         // What `read_persistent_var` reloaded matters to a load's init only.
         self.reloaded.clear();
@@ -49,12 +53,16 @@ impl Engine {
     pub fn reset(&mut self) {
         self.steal_where(self.fade_frames(), |_| true);
         self.notes.release_all();
+        self.pedal.fill(false);
+        self.sostenuto.fill(false);
+        self.lines.fill(crate::mono::Line::default());
         let mut queue = std::mem::replace(&mut self.queue, EventQueue::new(0));
         queue.retain(|work| match *work {
             Work::Resume(slot, co, ..) => {
                 if let Some(vm) = self.vm_mut(slot) {
                     vm.cancel(co);
                 }
+                self.clear_frame(slot, co);
                 false
             }
             _ => true,
@@ -94,7 +102,7 @@ impl Engine {
             }
         } else {
             for &(cell, value) in in_range(ints, &range) {
-                let value = self.saved_value(slot, cell, value);
+                let value = self.saved_value(slot, cell, value, true);
                 if let Some(c) = cells.get_mut(cell as usize) {
                     *c = value;
                 }
@@ -130,7 +138,7 @@ impl Engine {
     /// back to its value).
     pub(crate) fn write_saved(&mut self, slot: u8, ints: &[(u32, i64)], texts: &[(u32, Text)]) {
         for &(cell, value) in ints {
-            let value = self.saved_value(slot, cell, value);
+            let value = self.saved_value(slot, cell, value, false);
             if let Some(vm) = self.vm_mut(slot) {
                 vm.set_cell(cell as usize, value);
             }
@@ -145,10 +153,44 @@ impl Engine {
     pub(crate) fn persistence_changed(&mut self, slot: u8) {
         let script = self.plan.scripts.get(usize::from(slot));
         if let Some(changed) = script.and_then(|s| s.callbacks.persistence_changed) {
-            self.run_callback(slot, changed, Running::new(Kind::Init, None));
+            self.run_callback(
+                slot,
+                changed,
+                Running::new(CallbackContext::PersistenceChanged),
+            );
+        }
+    }
+
+    /// Runs, while the load still holds the engine, the script work that
+    /// load-time callbacks left due within [`LOAD_WINDOW_SECONDS`]: their
+    /// waits, the `on async_complete` of what they loaded (a load reads its
+    /// files at once) and what those wait on. In the original this script time
+    /// passes within milliseconds of the load; here, once loading ends, a
+    /// resumed chain runs a few loop turns a block (`BLOCK_SCRIPT_TURNS`),
+    /// so a MIDI player reloading twelve patterns would stay deaf for
+    /// seconds. Every wait keeps its due time, so work after the window, a
+    /// script's endless timed loop included, goes on as it would have.
+    pub(crate) fn run_load_waits(&mut self) {
+        let window = (f64::from(self.rate) * LOAD_WINDOW_SECONDS) as u64;
+        let until = contra_time::SampleTime(self.now.0.saturating_add(window));
+        let mut other = Vec::new();
+        while let Some((due, work)) = self.queue.pop_due(until) {
+            match work {
+                Work::Resume(..) | Work::Async { .. } => self.dispatch(due, work),
+                _ => other.push((due, work)),
+            }
+        }
+        for (due, work) in other {
+            if !self.queue.push_due(due, work) {
+                self.stats.events_refused += 1;
+            }
         }
     }
 }
+
+/// Script time a load runs ahead of the audio ([`Engine::run_load_waits`]).
+// ponytail: a fixed window; a load chain needing more goes on in blocks.
+const LOAD_WINDOW_SECONDS: f64 = 0.25;
 
 /// The writes to cells in `range`, of `saved` sorted by cell.
 fn in_range<'a, T>(saved: &'a [(u32, T)], range: &std::ops::Range<u32>) -> &'a [(u32, T)] {

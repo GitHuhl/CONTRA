@@ -14,8 +14,8 @@ use moose_core::meters::MeterStore;
 use moose_core::plugin::PluginRuntime;
 use moose_core::process::{ProcessContext, ProcessStatus};
 use moose_core::snapshot::{SnapshotPublisher, SnapshotSlot};
-use moose_core::state::{ForeignState, MigratedState, StateLoadError};
-use moose_core::tasks::{AnyTaskSpawner, InitContext, warm_pool};
+use moose_core::state::{DecodedState, ForeignState, MigratedState, StateContext, StateLoadError};
+use moose_core::tasks::{AnyTaskSpawner, InitContext, InstanceContext, warm_pool};
 use moose_params::Params;
 use moose_params::sample::Sample;
 use moose_plugin::PluginLogicCore;
@@ -24,7 +24,7 @@ use moose_plugin::PluginLogicCore;
 // StaticShell
 // ---------------------------------------------------------------------------
 
-/// A static plugin shell that embeds the user's `PluginLogic` impl
+/// A static plugin shell that embeds the user's plugin logic
 /// directly into the format-wrapper binary.
 ///
 /// Same bridging as `HotShell` but without `NativeLoader`, `Mutex`,
@@ -37,17 +37,8 @@ pub struct StaticShell<P: Params, L: PluginLogicCore<S, Params = P>, S: Sample =
     /// every time the shell itself is moved into the wrapper.
     state: Box<L::DspState>,
     meters: Arc<MeterStore>,
-    /// Lock-free publish slot for `snapshot_into`-based state save.
+    /// Lock-free publish slot for off-thread `SnapshotPublisher` and on-demand saves.
     snapshots: Arc<SnapshotSlot>,
-    /// Stays `true` until the logic reports (via `snapshot_into`), on a
-    /// block before it ever publishes, that it has no custom snapshot -
-    /// after which per-block publishing is skipped so non-opt-in plugins
-    /// pay nothing. A plugin that has published once stays subscribed.
-    try_snapshot: bool,
-    /// Last `snapshot_version` the shell published. A block whose version
-    /// matches this skips re-serialization entirely (see
-    /// `publish_snapshot_with`). `None` until the first landed publish.
-    last_snapshot_version: Option<u64>,
     sample_rate: f64,
     /// Background-task spawner bundle (one lane per declared task type),
     /// when the plugin wired `tasks:` on `plugin!`. Type-erased; stamped
@@ -56,17 +47,6 @@ pub struct StaticShell<P: Params, L: PluginLogicCore<S, Params = P>, S: Sample =
     tasks: Option<AnyTaskSpawner>,
     _sample: std::marker::PhantomData<fn() -> S>,
 }
-
-// SAFETY: `StaticShell` owns `Arc<P>` (params, `Sync` by the
-// `Params` trait contract), `L::DspState` (`Send + 'static` per the
-// `PluginLogicCore` bound), an atomic-slot `MeterStore`, and a
-// `PhantomData<fn() -> S>`. No raw pointers, no `!Send` fields, no
-// interior mutability that escapes the shell's own `&mut` borrows. The
-// host contract that format wrappers invoke methods on a single thread
-// at a time per instance is what keeps the embedded state safe to
-// access without an inner mutex - same model `HotShell` uses through
-// `parking_lot::Mutex`.
-unsafe impl<P: Params, L: PluginLogicCore<S, Params = P>, S: Sample> Send for StaticShell<P, L, S> {}
 
 impl<P: Params, L: PluginLogicCore<S, Params = P>, S: Sample> Drop for StaticShell<P, L, S> {
     fn drop(&mut self) {
@@ -85,7 +65,13 @@ impl<P: Params + Default + 'static, L: PluginLogicCore<S, Params = P> + 'static,
     /// the plugin's background-task spawner (`Some` only when the plugin
     /// wired `tasks:` on `plugin!`); it reaches `init` through the
     /// `InitContext` and each block through the `ProcessContext`.
-    pub fn from_parts(params: Arc<P>, tasks: Option<AnyTaskSpawner>) -> Self {
+    /// `instance` is the format wrapper's [`InstanceContext`] (`None`
+    /// outside a wrapper); it reaches `init` through the `InitContext`.
+    pub fn from_parts(
+        params: Arc<P>,
+        tasks: Option<AnyTaskSpawner>,
+        instance: Option<InstanceContext>,
+    ) -> Self {
         // A wired spawner means the plugin may schedule background work,
         // possibly first from `process()` (a filter that only rebuilds on a
         // knob move, with nothing in `init` to warm the pool). Start the
@@ -97,24 +83,25 @@ impl<P: Params + Default + 'static, L: PluginLogicCore<S, Params = P> + 'static,
             warm_pool();
         }
         // Build the snapshot slot before `init` so the plugin can capture
-        // a publisher for the off-thread (large-state) lane. Pre-warm the
-        // inline buffer to the plugin's hint so a first small publish
-        // doesn't allocate on the audio thread.
-        let snapshots = SnapshotSlot::with_capacity(L::snapshot_prealloc_hint());
-        let init_ctx =
-            InitContext::new(tasks.clone()).with_snapshot(SnapshotPublisher::new(&snapshots));
-        let state = Box::new(L::init(&params, &init_ctx));
-        Self {
+        // a publisher for the off-thread (large-state) lane.
+        let snapshots = SnapshotSlot::new();
+        let init_ctx = InitContext::new(tasks.clone())
+            .with_snapshot(SnapshotPublisher::new(&snapshots))
+            .with_instance(instance);
+        let state = L::init_boxed(&params, &init_ctx);
+        let mut shell = Self {
             params,
             state,
             meters: MeterStore::new(),
             snapshots,
-            try_snapshot: true,
-            last_snapshot_version: None,
             sample_rate: 44100.0,
             tasks,
             _sample: std::marker::PhantomData,
-        }
+        };
+        // Baseline snapshot, so a save that falls back to the slot before
+        // any block or request still has the initial custom state.
+        shell.republish_snapshot();
+        shell
     }
 
     /// Shared meter storage handle - the GUI-thread-safe channel
@@ -191,9 +178,14 @@ impl<P: Params + Default + 'static, L: PluginLogicCore<S, Params = P> + 'static,
         config: &moose_core::plugin::PreparationConfig,
     ) -> Result<(), moose_core::plugin::PreparationError> {
         config.validate()?;
+        let prev_sr = self.sample_rate;
         self.params.set_sample_rate(config.audio.sample_rate);
         self.params.snap_smoothers();
-        L::prepare(&mut self.state, &self.params, config)?;
+        if let Err(err) = L::prepare(&mut self.state, &self.params, config) {
+            self.params.set_sample_rate(prev_sr);
+            self.params.snap_smoothers();
+            return Err(err);
+        }
         self.sample_rate = config.audio.sample_rate;
         Ok(())
     }
@@ -215,39 +207,33 @@ impl<P: Params + Default + 'static, L: PluginLogicCore<S, Params = P> + 'static,
 
         // No sync needed - plugin reads from the same Arc<Params>.
 
-        // Build a ProcessContext with param/meter callbacks for the logic.
-        let latency_change_request = context.deferred_latency_change_request();
+        // Reborrow the host context so every field (thread pool, tasks,
+        // process mode, bus routing, latency request) carries over; only
+        // the param/meter callbacks and the block size are shell-local.
         let params = &self.params;
         let meters = &self.meters;
         let param_fn = |id: u32| -> f64 { params.get_plain(id).unwrap_or(0.0) };
         let meter_fn = |id: u32, v: f32| meters.write(id, v);
-        let ctx = ProcessContext::new(
-            context.transport,
-            context.sample_rate,
-            buffer.num_samples(),
-            &mut *context.output_events,
-        )
-        .with_process_mode(context.process_mode)
-        .with_bus_routing(context.bus_routing)
-        .with_params(&param_fn)
-        .with_meters(&meter_fn);
-        let ctx = match latency_change_request {
-            Some(request) => ctx.with_deferred_latency_changes(request),
-            None => ctx,
-        };
+        let mut ctx = context
+            .reborrow()
+            .with_params(&param_fn)
+            .with_meters(&meter_fn);
+        ctx.block_size = buffer.num_samples();
         // Stamp the background-task spawner so `ctx.tasks::<T>()` works.
-        let mut ctx = match &self.tasks {
-            Some(t) => ctx.with_tasks(t),
-            None => ctx,
-        };
+        if let Some(t) = &self.tasks {
+            ctx = ctx.with_tasks(t);
+        }
 
         let status = L::process(&mut self.state, &self.params, buffer, events, &mut ctx);
-        publish_snapshot::<S, L>(
-            &self.state,
-            &self.snapshots,
-            &mut self.try_snapshot,
-            &mut self.last_snapshot_version,
-        );
+        if let Some(ticket) = self.snapshots.pending_request() {
+            // A host save (or a just-applied load) asked for live state.
+            // Runs once per request, not per block; `save_state` may
+            // allocate, which the request accepts.
+            moose_core::rt::allow_alloc(|| {
+                self.snapshots
+                    .serve(ticket, |buf| live_snapshot::<S, L>(&self.state, buf));
+            });
+        }
         status
     }
 
@@ -255,17 +241,14 @@ impl<P: Params + Default + 'static, L: PluginLogicCore<S, Params = P> + 'static,
         L::save_state(&self.state)
     }
 
-    fn snapshot_into(&self, buf: &mut Vec<u8>) -> bool {
-        L::snapshot_into(&self.state, buf)
+    fn save_state_with_context(&self, context: StateContext) -> Option<Vec<u8>> {
+        L::save_state_with_context(&self.state, context)
     }
 
     fn republish_snapshot(&mut self) {
-        publish_snapshot::<S, L>(
-            &self.state,
-            &self.snapshots,
-            &mut self.try_snapshot,
-            &mut self.last_snapshot_version,
-        );
+        // Host thread, plugin owned: serialize live.
+        self.snapshots
+            .store_inline(|buf| live_snapshot::<S, L>(&self.state, buf));
     }
 
     fn load_state(&mut self, data: &[u8]) -> Result<(), StateLoadError> {
@@ -275,13 +258,16 @@ impl<P: Params + Default + 'static, L: PluginLogicCore<S, Params = P> + 'static,
         // refreshed caches - fire it whether or not load_state
         // succeeded so partial state still triggers a refresh.
         L::state_changed(&mut self.state, &self.params);
-        // Invalidate the snapshot-version gate: the load replaced state
-        // without necessarily bumping `snapshot_version` (a counter that
-        // round-trips through the blob, or an author who forgets), so the
-        // next publish - the `republish_snapshot` the wrapper calls right
-        // after this - must re-serialize rather than skip on a stale
-        // version and leave pre-load bytes in the slot.
-        self.last_snapshot_version = None;
+        result
+    }
+
+    fn load_state_with_context(
+        &mut self,
+        data: &[u8],
+        context: StateContext,
+    ) -> Result<(), StateLoadError> {
+        let result = L::load_state_with_context(&mut self.state, data, context);
+        L::state_changed_with_context(&mut self.state, &self.params, context);
         result
     }
 
@@ -290,6 +276,78 @@ impl<P: Params + Default + 'static, L: PluginLogicCore<S, Params = P> + 'static,
         Self: Sized,
     {
         <L as PluginLogicCore<S>>::migrate_state(foreign)
+    }
+
+    fn state_schema_version() -> u32
+    where
+        Self: Sized,
+    {
+        <L as PluginLogicCore<S>>::state_schema_version()
+    }
+
+    fn state_migrations() -> moose_core::state::StateMigrationChain
+    where
+        Self: Sized,
+    {
+        <L as PluginLogicCore<S>>::state_migrations()
+    }
+
+    fn validate_state(data: &[u8]) -> Result<(), StateLoadError>
+    where
+        Self: Sized,
+    {
+        <L as PluginLogicCore<S>>::validate_state(data)
+    }
+
+    fn validate_state_with_context(data: &[u8], context: StateContext) -> Result<(), StateLoadError>
+    where
+        Self: Sized,
+    {
+        <L as PluginLogicCore<S>>::validate_state_with_context(data, context)
+    }
+
+    fn decode_state(data: &[u8]) -> Result<Option<DecodedState>, StateLoadError>
+    where
+        Self: Sized,
+    {
+        <L as PluginLogicCore<S>>::decode_state(data)
+    }
+
+    fn decode_state_with_context(
+        data: &[u8],
+        context: StateContext,
+    ) -> Result<Option<DecodedState>, StateLoadError>
+    where
+        Self: Sized,
+    {
+        <L as PluginLogicCore<S>>::decode_state_with_context(data, context)
+    }
+
+    /// Swap an off-thread decoded state into the live processor and run
+    /// `L::state_changed`.
+    ///
+    /// When a plugin opts into off-thread decoding (`decode_state` returning
+    /// `Ok(Some(_))`), queued audio-thread loads call this method inside an
+    /// `RtSection` — so `L::state_changed` **must** also be real-time safe
+    /// (zero allocations, locks, or blocking). Plugins returning `Ok(None)`
+    /// continue using `load_state` outside `RtSection`.
+    fn apply_decoded_state(&mut self, decoded: &mut DecodedState) {
+        L::apply_decoded_state(&mut self.state, &self.params, decoded);
+        L::state_changed(&mut self.state, &self.params);
+    }
+
+    fn apply_decoded_state_with_context(
+        &mut self,
+        decoded: &mut DecodedState,
+        context: StateContext,
+    ) {
+        L::apply_decoded_state_with_context(&mut self.state, &self.params, decoded, context);
+        L::state_changed_with_context(&mut self.state, &self.params, context);
+    }
+
+    fn apply_decoded_persist(&mut self, decoded: &mut DecodedState, context: StateContext) {
+        L::apply_decoded_persist(&mut self.state, &self.params, decoded, context);
+        L::state_changed_with_context(&mut self.state, &self.params, context);
     }
 
     fn latency(&self) -> u32 {
@@ -304,91 +362,23 @@ impl<P: Params + Default + 'static, L: PluginLogicCore<S, Params = P> + 'static,
     }
 }
 
-/// Publish the plugin's `snapshot_into` bytes into `slot` on the audio
-/// thread. Shared by both shells.
-///
-/// Opting into snapshots is a static capability: `try_snapshot` latches
-/// off only when the logic reports "no snapshot" *before it has ever
-/// published one* (the default `snapshot_into` returning false), so a
-/// non-opt-in plugin stops paying after one block. Once a plugin has
-/// published, it stays subscribed for its lifetime - a plugin that
-/// returns true then later false is violating the contract, and we keep
-/// calling it rather than silently latching off and serving stale bytes.
-/// Never blocks: `SnapshotSlot::publish` skips on reader contention, in
-/// which case the closure doesn't run and the latch is left alone.
-pub(crate) fn publish_snapshot<S, L>(
-    state: &L::DspState,
-    slot: &SnapshotSlot,
-    try_snapshot: &mut bool,
-    last_version: &mut Option<u64>,
-) where
-    S: Sample,
-    L: PluginLogicCore<S>,
-{
-    let version = L::snapshot_version(state);
-    publish_snapshot_with(slot, try_snapshot, last_version, version, |buf| {
-        L::snapshot_into(state, buf)
-    });
-}
-
-/// Latch logic behind [`publish_snapshot`], parameterized over the raw
-/// `snapshot_into` closure so it can be unit-tested without a full
-/// `PluginLogicCore` mock. `pub(crate)` so `HotShell` can drive it with
-/// a closure over the reloadable dylib's `moose_snapshot_into` symbol.
-///
-/// `version` is the plugin's [`PluginLogicCore::snapshot_version`] this
-/// block. When it's `Some(v)` and equals `*last_version`, the state is
-/// unchanged since the last landed publish, so the whole publish is
-/// skipped - no lock, no copy, O(1). `None` re-serializes every block
-/// (the historical behavior). `last_version` advances only on a landed
-/// write, so a block skipped on reader contention retries next time.
-pub(crate) fn publish_snapshot_with(
-    slot: &SnapshotSlot,
-    try_snapshot: &mut bool,
-    last_version: &mut Option<u64>,
-    version: Option<u64>,
-    snapshot_into: impl FnOnce(&mut Vec<u8>) -> bool,
-) {
-    if !*try_snapshot {
-        return;
-    }
-    // Version gate: a versioned plugin whose token is unchanged since the
-    // last landed publish keeps the previous snapshot - the common path.
-    if let Some(v) = version
-        && *last_version == Some(v)
-    {
-        return;
-    }
-    let ran_unsupported = std::cell::Cell::new(false);
-    let landed = slot.publish(|buf| {
-        let wrote = snapshot_into(buf);
-        ran_unsupported.set(!wrote);
-        wrote
-    });
-    // Record the version only on a landed real write, so a block skipped
-    // on reader contention retries next time instead of latching a
-    // version whose bytes never reached the slot.
-    if landed && !ran_unsupported.get() {
-        *last_version = version;
-    }
-    // First-block opt-out only: a plugin that has already published is
-    // committed for its lifetime, so a later false never latches us off.
-    if ran_unsupported.get() && !slot.is_supported() {
-        *try_snapshot = false;
-    }
+/// Live custom state serialization via `PluginLogicCore::save_state`.
+fn live_snapshot<S: Sample, L: PluginLogicCore<S>>(state: &L::DspState, buf: &mut Vec<u8>) {
+    buf.clear();
+    buf.extend_from_slice(&L::save_state(state));
 }
 
 // ---------------------------------------------------------------------------
 // export_static! macro
 // ---------------------------------------------------------------------------
 
-/// Compile-time static embedding of a `PluginLogic` impl into the binary.
+/// Compile-time static embedding of a `PluginLogicCore` adapter into the binary.
 ///
-/// Produces a `__HotShellWrapper` struct that implements `Plugin + PluginExport`,
+/// Produces a `__HotShellWrapper` struct that implements `PluginRuntime + PluginExport`,
 /// so format export macros (`export_clap!`, `export_vst3!`, etc.) work unchanged.
 /// No dlopen, no file watcher, zero runtime overhead. Bus layouts come from
-/// `<$logic as PluginLogic>::bus_layouts()` - override the trait method to
-/// pick something other than the stereo default.
+/// `<$logic as PluginLogicCore<Sample>>::bus_layouts()`. Override the
+/// corresponding `Plugin` method to pick a layout other than stereo.
 ///
 /// ```ignore
 /// export_static! {
@@ -417,6 +407,51 @@ macro_rules! export_static {
             // match this, so the prelude is what picks the audio
             // buffer precision end-to-end.
             inner: $crate::static_shell::StaticShell<$params, $logic, Sample>,
+        }
+
+        impl __HotShellWrapper {
+            fn __moose_create(
+                instance: ::core::option::Option<
+                    $crate::__macro_deps::moose_core::tasks::InstanceContext,
+                >,
+            ) -> Self {
+                let params = <$params as $crate::__macro_deps::moose_params::Params>::new_arc();
+                // Each `tasks: [..]` type gets its own lane (queue + mode).
+                // The bundle collapses to `None` when no types were listed,
+                // so a plugin with no tasks runs with no pool.
+                #[allow(unused_mut)]
+                let mut __task_bundle =
+                    $crate::__macro_deps::moose_core::tasks::TaskSpawnerBundle::new();
+                $(
+                    $({
+                        let __task_run = {
+                            let params = std::sync::Arc::clone(&params);
+                            move |task| {
+                                <$task as $crate::__macro_deps::moose_plugin::BackgroundTask>::run_once(
+                                    task, &params,
+                                )
+                            }
+                        };
+                        // `SERIALIZED` picks one-slot vs concurrent draining
+                        // for this lane; the const folds the branch at
+                        // compile time.
+                        let __spawner = if <$task as $crate::__macro_deps::moose_plugin::BackgroundTask>::WAKE_ON_SCHEDULE {
+                            $crate::__macro_deps::moose_core::tasks::TaskSpawner::<$task>::new_managed_waking(__task_run, <$task as $crate::__macro_deps::moose_plugin::BackgroundTask>::SERIALIZED)
+                        } else if <$task as $crate::__macro_deps::moose_plugin::BackgroundTask>::SERIALIZED {
+                            $crate::__macro_deps::moose_core::tasks::TaskSpawner::<$task>::new_managed_serialized(__task_run)
+                        } else {
+                            $crate::__macro_deps::moose_core::tasks::TaskSpawner::<$task>::new_managed(__task_run)
+                        };
+                        __task_bundle.push(__spawner);
+                    })+
+                )?
+                let tasks = __task_bundle.into_any();
+                // The descriptor `$logic` is stateless; `from_parts`
+                // builds the DSP state via `<$logic>::init(&params, &cx)`.
+                Self {
+                    inner: $crate::static_shell::StaticShell::from_parts(params, tasks, instance),
+                }
+            }
         }
 
         impl $crate::__macro_deps::moose_core::plugin::PluginRuntime for __HotShellWrapper {
@@ -493,6 +528,13 @@ macro_rules! export_static {
                 self.inner.save_state()
             }
 
+            fn save_state_with_context(
+                &self,
+                context: $crate::__macro_deps::moose_core::state::StateContext,
+            ) -> Option<Vec<u8>> {
+                self.inner.save_state_with_context(context)
+            }
+
             fn snapshot_into(&self, buf: &mut Vec<u8>) -> bool {
                 self.inner.snapshot_into(buf)
             }
@@ -502,6 +544,14 @@ macro_rules! export_static {
                 data: &[u8],
             ) -> Result<(), $crate::__macro_deps::moose_core::state::StateLoadError> {
                 self.inner.load_state(data)
+            }
+
+            fn load_state_with_context(
+                &mut self,
+                data: &[u8],
+                context: $crate::__macro_deps::moose_core::state::StateContext,
+            ) -> Result<(), $crate::__macro_deps::moose_core::state::StateLoadError> {
+                self.inner.load_state_with_context(data, context)
             }
 
             fn republish_snapshot(&mut self) {
@@ -515,6 +565,87 @@ macro_rules! export_static {
                 Self: Sized,
             {
                 <$logic as $crate::__macro_deps::moose_plugin::PluginLogicCore<Sample>>::migrate_state(foreign)
+            }
+
+            fn state_schema_version() -> u32
+            where
+                Self: Sized,
+            {
+                <$logic as $crate::__macro_deps::moose_plugin::PluginLogicCore<Sample>>::state_schema_version()
+            }
+
+            fn state_migrations() -> $crate::__macro_deps::moose_core::state::StateMigrationChain
+            where
+                Self: Sized,
+            {
+                <$logic as $crate::__macro_deps::moose_plugin::PluginLogicCore<Sample>>::state_migrations()
+            }
+
+            fn validate_state(
+                data: &[u8],
+            ) -> Result<(), $crate::__macro_deps::moose_core::state::StateLoadError>
+            where
+                Self: Sized,
+            {
+                <$logic as $crate::__macro_deps::moose_plugin::PluginLogicCore<Sample>>::validate_state(data)
+            }
+
+            fn validate_state_with_context(
+                data: &[u8],
+                context: $crate::__macro_deps::moose_core::state::StateContext,
+            ) -> Result<(), $crate::__macro_deps::moose_core::state::StateLoadError>
+            where
+                Self: Sized,
+            {
+                <$logic as $crate::__macro_deps::moose_plugin::PluginLogicCore<Sample>>::validate_state_with_context(data, context)
+            }
+
+            fn decode_state(
+                data: &[u8],
+            ) -> Result<
+                Option<$crate::__macro_deps::moose_core::state::DecodedState>,
+                $crate::__macro_deps::moose_core::state::StateLoadError,
+            >
+            where
+                Self: Sized,
+            {
+                <$logic as $crate::__macro_deps::moose_plugin::PluginLogicCore<Sample>>::decode_state(data)
+            }
+
+            fn decode_state_with_context(
+                data: &[u8],
+                context: $crate::__macro_deps::moose_core::state::StateContext,
+            ) -> Result<
+                Option<$crate::__macro_deps::moose_core::state::DecodedState>,
+                $crate::__macro_deps::moose_core::state::StateLoadError,
+            >
+            where
+                Self: Sized,
+            {
+                <$logic as $crate::__macro_deps::moose_plugin::PluginLogicCore<Sample>>::decode_state_with_context(data, context)
+            }
+
+            fn apply_decoded_state(
+                &mut self,
+                decoded: &mut $crate::__macro_deps::moose_core::state::DecodedState,
+            ) {
+                self.inner.apply_decoded_state(decoded);
+            }
+
+            fn apply_decoded_state_with_context(
+                &mut self,
+                decoded: &mut $crate::__macro_deps::moose_core::state::DecodedState,
+                context: $crate::__macro_deps::moose_core::state::StateContext,
+            ) {
+                self.inner.apply_decoded_state_with_context(decoded, context);
+            }
+
+            fn apply_decoded_persist(
+                &mut self,
+                decoded: &mut $crate::__macro_deps::moose_core::state::DecodedState,
+                context: $crate::__macro_deps::moose_core::state::StateContext,
+            ) {
+                self.inner.apply_decoded_persist(decoded, context);
             }
 
             fn latency(&self) -> u32 {
@@ -542,42 +673,13 @@ macro_rules! export_static {
 
 
             fn create() -> Self {
-                let params = std::sync::Arc::new(<$params>::new());
-                // Each `tasks: [..]` type gets its own lane (queue + mode).
-                // The bundle collapses to `None` when no types were listed,
-                // so a plugin with no tasks runs with no pool.
-                #[allow(unused_mut)]
-                let mut __task_bundle =
-                    $crate::__macro_deps::moose_core::tasks::TaskSpawnerBundle::new();
-                $(
-                    $({
-                        let __task_run = {
-                            let params = std::sync::Arc::clone(&params);
-                            move |task| {
-                                <$task as $crate::__macro_deps::moose_plugin::BackgroundTask>::run_once(
-                                    task, &params,
-                                )
-                            }
-                        };
-                        // `SERIALIZED` picks one-slot vs concurrent draining
-                        // for this lane; the const folds the branch at
-                        // compile time.
-                        let __spawner = if <$task as $crate::__macro_deps::moose_plugin::BackgroundTask>::WAKE_ON_SCHEDULE {
-                            $crate::__macro_deps::moose_core::tasks::TaskSpawner::<$task>::new_managed_waking(__task_run, <$task as $crate::__macro_deps::moose_plugin::BackgroundTask>::SERIALIZED)
-                        } else if <$task as $crate::__macro_deps::moose_plugin::BackgroundTask>::SERIALIZED {
-                            $crate::__macro_deps::moose_core::tasks::TaskSpawner::<$task>::new_managed_serialized(__task_run)
-                        } else {
-                            $crate::__macro_deps::moose_core::tasks::TaskSpawner::<$task>::new_managed(__task_run)
-                        };
-                        __task_bundle.push(__spawner);
-                    })+
-                )?
-                let tasks = __task_bundle.into_any();
-                // The descriptor `$logic` is stateless; `from_parts`
-                // builds the DSP state via `<$logic>::init(&params, &cx)`.
-                Self {
-                    inner: $crate::static_shell::StaticShell::from_parts(params, tasks),
-                }
+                Self::__moose_create(None)
+            }
+
+            fn create_for(
+                instance: $crate::__macro_deps::moose_core::tasks::InstanceContext,
+            ) -> Self {
+                Self::__moose_create(Some(instance))
             }
 
             fn params(&self) -> &$params {
@@ -608,6 +710,37 @@ macro_rules! export_static {
                 self.inner.task_spawner()
             }
 
+            fn main_thread(
+                &self,
+            ) -> Box<dyn $crate::__macro_deps::moose_core::main_thread::MainThreadHooks> {
+                <$logic as $crate::__macro_deps::moose_plugin::PluginLogicCore<Sample>>::main_thread(
+                    &self.inner.params,
+                )
+            }
+
+            fn midi2_controller_assignments(
+                direction: $crate::__macro_deps::moose_core::main_thread::BusDirection,
+            ) -> Vec<$crate::__macro_deps::moose_core::main_thread::Midi2ControllerAssignment> {
+                <$logic as $crate::__macro_deps::moose_plugin::PluginLogicCore<Sample>>::midi2_controller_assignments(
+                    direction,
+                )
+            }
+
+            fn decode_persist_state(
+                params: &$params,
+                persist: &[u8],
+                context: $crate::__macro_deps::moose_core::state::StateContext,
+            ) -> Result<
+                Option<$crate::__macro_deps::moose_core::state::DecodedState>,
+                $crate::__macro_deps::moose_core::state::StateLoadError,
+            > {
+                <$logic as $crate::__macro_deps::moose_plugin::PluginLogicCore<Sample>>::decode_persist_state(
+                    params,
+                    persist,
+                    context,
+                )
+            }
+
             fn editor_builder(
                 &self,
             ) -> $crate::__macro_deps::moose_core::editor::EditorBuilder<$params> {
@@ -624,145 +757,4 @@ macro_rules! export_static {
             }
         }
     };
-}
-
-#[cfg(test)]
-mod tests {
-    use super::publish_snapshot_with;
-    use moose_core::snapshot::SnapshotSlot;
-    use std::cell::Cell;
-
-    #[test]
-    fn non_opt_in_latches_off_on_first_block() {
-        let slot = SnapshotSlot::new();
-        let mut try_snapshot = true;
-        let mut last = None;
-
-        // Default `snapshot_into` (returns false) before any publish:
-        // latch off so we stop paying every block.
-        publish_snapshot_with(&slot, &mut try_snapshot, &mut last, None, |_| false);
-        assert!(!try_snapshot, "first false must latch off");
-        assert!(!slot.is_supported());
-
-        // Subsequent blocks short-circuit and never call the closure.
-        let mut called = false;
-        publish_snapshot_with(&slot, &mut try_snapshot, &mut last, None, |_| {
-            called = true;
-            false
-        });
-        assert!(!called, "latched-off slot must not call snapshot_into");
-    }
-
-    #[test]
-    fn opt_in_then_contract_violation_stays_subscribed() {
-        let slot = SnapshotSlot::new();
-        let mut try_snapshot = true;
-        let mut last = None;
-
-        // Block 1: plugin publishes - it has opted in for its lifetime.
-        publish_snapshot_with(&slot, &mut try_snapshot, &mut last, None, |buf| {
-            buf.clear();
-            buf.extend_from_slice(&[1, 2, 3]);
-            true
-        });
-        assert!(try_snapshot);
-        assert!(slot.is_supported());
-        assert_eq!(slot.read(), Some(vec![1, 2, 3]));
-
-        // Block 2: a contract-violating false must NOT latch us off - we
-        // keep calling the plugin rather than silently going dark.
-        publish_snapshot_with(&slot, &mut try_snapshot, &mut last, None, |_| false);
-        assert!(try_snapshot, "a post-opt-in false must not latch off");
-
-        // Block 3: still subscribed, so a fresh publish still lands.
-        publish_snapshot_with(&slot, &mut try_snapshot, &mut last, None, |buf| {
-            buf.clear();
-            buf.extend_from_slice(&[4]);
-            true
-        });
-        assert_eq!(slot.read(), Some(vec![4]));
-    }
-
-    #[test]
-    fn unchanged_version_skips_the_copy() {
-        let slot = SnapshotSlot::new();
-        let mut try_snapshot = true;
-        let mut last = None;
-        let calls = Cell::new(0);
-        let publish = |ver, try_s: &mut bool, last: &mut Option<u64>| {
-            publish_snapshot_with(&slot, try_s, last, Some(ver), |buf| {
-                calls.set(calls.get() + 1);
-                buf.extend_from_slice(&[u8::try_from(ver).unwrap_or(0)]);
-                true
-            });
-        };
-
-        // Version 7 lands and is recorded.
-        publish(7, &mut try_snapshot, &mut last);
-        assert_eq!(calls.get(), 1);
-        assert_eq!(last, Some(7));
-        assert_eq!(slot.read(), Some(vec![7]));
-
-        // Same version twice more: the writer never runs again.
-        publish(7, &mut try_snapshot, &mut last);
-        publish(7, &mut try_snapshot, &mut last);
-        assert_eq!(calls.get(), 1, "unchanged version must skip the copy");
-
-        // A new version re-serializes.
-        publish(9, &mut try_snapshot, &mut last);
-        assert_eq!(calls.get(), 2);
-        assert_eq!(slot.read(), Some(vec![9]));
-    }
-
-    #[test]
-    fn unversioned_none_publishes_every_block() {
-        // The default (no `snapshot_version`) must keep re-serializing
-        // every block - the historical behavior, unchanged.
-        let slot = SnapshotSlot::new();
-        let mut try_snapshot = true;
-        let mut last = None;
-        let calls = Cell::new(0);
-        for _ in 0..3 {
-            publish_snapshot_with(&slot, &mut try_snapshot, &mut last, None, |buf| {
-                calls.set(calls.get() + 1);
-                buf.push(1);
-                true
-            });
-        }
-        assert_eq!(calls.get(), 3, "None version re-serializes every block");
-    }
-
-    #[test]
-    fn load_reset_forces_republish_at_unchanged_version() {
-        // A load clears `last_snapshot_version` in both shells' `load_state`,
-        // so the `republish_snapshot` the wrapper fires right after a load
-        // re-serializes even though the plugin's version token didn't change
-        // (a counter that round-trips through the blob, or an author who
-        // forgot to bump). Without the reset the gate stays closed and the
-        // slot keeps pre-load bytes - the host's next save reverts the load.
-        let slot = SnapshotSlot::new();
-        let mut try_snapshot = true;
-        let mut last = None;
-        let calls = Cell::new(0);
-        let publish = |ver, try_s: &mut bool, last: &mut Option<u64>| {
-            publish_snapshot_with(&slot, try_s, last, Some(ver), |buf| {
-                calls.set(calls.get() + 1);
-                buf.push(u8::try_from(ver).unwrap_or(0));
-                true
-            });
-        };
-
-        publish(5, &mut try_snapshot, &mut last);
-        publish(5, &mut try_snapshot, &mut last);
-        assert_eq!(calls.get(), 1, "unchanged version skips");
-
-        // `load_state` clears the gate.
-        last = None;
-        publish(5, &mut try_snapshot, &mut last);
-        assert_eq!(
-            calls.get(),
-            2,
-            "a republish after a load must re-serialize even at the same version"
-        );
-    }
 }

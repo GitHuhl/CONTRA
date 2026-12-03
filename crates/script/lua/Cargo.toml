@@ -4,13 +4,14 @@ version = "0.0.0"
 edition.workspace = true
 publish = false
 license = "Apache-2.0"
-description = "Luau for Kontakt 8 native_ui pages (the only Lua CONTRA runs)"
 
 [lints]
 workspace = true
 
 [dependencies]
+crossbeam-queue = { workspace = true }
 contra-ui-model = { path = "../../model/ui-model" }
+contra-vm = { path = "../../engine/vm" }
 mlua = { version = "=0.12.2", features = ["luau", "send"] }
 rlsf = "0.2.3"
 

@@ -1,17 +1,18 @@
 #![forbid(unsafe_code)]
 
 pub use moose_core as core;
+pub use moose_core::heap_init::{HeapInit, heap_box_array_init};
 /// Real-time allocation checking helpers (`allow_alloc`, `audit`). The
 /// checker itself is the opt-in `rt-paranoid` feature; install it with
 /// [`enable_rt_paranoid!`]. See the audio-testing guide.
 pub use moose_core::rt;
-pub use moose_derive::{ParamEnum, Params, State};
-// `moose` is renderer-agnostic - it no longer re-exports `moose-gui`.
-// Plugins pick a renderer crate (moose-gui, moose-egui) directly in their Cargo.toml and use it inside their
-// `PluginLogic::editor()` impl. The prelude below sources GUI types
-// from the lightweight `moose-gui-types` so layout / interaction /
-// theme remain available without dragging tiny-skia + baseview + wgpu.
+pub use moose_derive::{HeapInit, ParamEnum, ParamIndex, Params, State};
+// `moose` is renderer-agnostic. Plugins that want a GUI enable `moose`'s
+// `morf` feature (`moose::morf`) or implement `moose_core::Editor` directly.
 pub use moose_params as params;
+pub use moose_plugin::{Lifecycle, Plugin, ProcessorSlot};
+/// Unified runtime-dispatched SIMD primitives and block-rate audio ops.
+pub use moose_simd as simd;
 
 #[cfg(feature = "clap")]
 pub use moose_clap as clap_wrapper;
@@ -19,10 +20,13 @@ pub use moose_clap as clap_wrapper;
 #[cfg(feature = "vst3")]
 pub use moose_vst3 as vst3_wrapper;
 
-/// MUI editors: `moose::mui::MuiEditor`, the parameter `Bridge`, and the
-/// toolkit itself as `moose::mui::mui`.
-#[cfg(feature = "mui")]
-pub use moose_mui as mui;
+#[cfg(feature = "aax")]
+pub use moose_aax as aax_wrapper;
+
+/// MORF editors: `moose::morf::MorfEditor`, the parameter `Bridge`, and the
+/// toolkit itself as `moose::morf::morf`.
+#[cfg(feature = "morf")]
+pub use moose_morf as morf;
 
 mod plugin_macro;
 
@@ -47,6 +51,29 @@ pub mod __reexport {
     #[must_use]
     pub fn shell_sidecar_path(crate_name: &str) -> Option<std::path::PathBuf> {
         moose_core::shell_sidecar::sidecar_path(crate_name)
+    }
+
+    /// Save headless screenshot RGBA pixels as a PNG. Routed through `moose`
+    /// so `moose::plugin!` does not require downstream plugin crates to
+    /// declare a `screenshot` feature; `cargo moose screenshot` enables
+    /// `moose/screenshot` on its build invocation.
+    #[cfg(feature = "screenshot")]
+    pub fn save_screenshot_png(path: &std::path::Path, pixels: &[u8], w: u32, h: u32) {
+        moose_core::screenshot::save_png(path, pixels, w, h);
+    }
+
+    /// Fallback when `moose/screenshot` is not enabled on this build.
+    ///
+    /// # Panics
+    ///
+    /// Always panics with instructions to enable `moose/screenshot` (caught
+    /// by `__moose_screenshot`'s panic firewall and returned as exit code 2).
+    #[cfg(not(feature = "screenshot"))]
+    pub fn save_screenshot_png(_path: &std::path::Path, _pixels: &[u8], _w: u32, _h: u32) {
+        panic!(
+            "moose screenshot PNG encoding requires the `moose/screenshot` feature \
+             (enable `--features moose/screenshot` or invoke via `cargo moose screenshot`)"
+        );
     }
 }
 
@@ -95,8 +122,17 @@ macro_rules! enable_rt_paranoid {
 // type alias.
 mod prelude_impl {
     pub use moose_core::custom_state::{AtomicCell, State as StateTrait, StateBinding, StateField};
+    pub use moose_core::heap_init::{HeapInit, heap_box_array_init};
+    pub use moose_core::main_thread::{
+        AutomationState, BusDirection, HostColor, HostMapping, Midi2Controller,
+        Midi2ControllerAssignment, Midi2ControllerKind, ParamIndication, ParamIndicationState,
+    };
+    pub use moose_core::plugin::PreparationError;
     pub use moose_core::sample::{Float, Sample as SampleTrait};
-    pub use moose_core::state::{ForeignState, MigratedState, PluginFormat, StateLoadError};
+    pub use moose_core::state::{
+        DecodedState, ForeignState, MigratedState, PluginFormat, StateContext, StateLoadError,
+        StateMigrationChain, StateMigrationStep,
+    };
     pub use std::f64::consts::TAU;
     pub use std::sync::Arc;
     // Managed background tasks: the opt-in `BackgroundTask` trait, the
@@ -106,7 +142,7 @@ mod prelude_impl {
     pub use moose_core::snapshot::SnapshotPublisher;
     pub use moose_core::tasks::{InitContext, TaskSpawner};
     pub use moose_core::util::{db_to_linear, linear_to_db, meter_display, midi_note_to_freq};
-    pub use moose_plugin::BackgroundTask;
+    pub use moose_plugin::{BackgroundTask, Lifecycle, Plugin};
     // `AudioBuffer` is *not* re-exported from `moose_core` here -
     // each prelude module declares its own per-precision
     // `pub type AudioBuffer<'a> = moose_core::buffer::AudioBuffer<'a, $sample>;`
@@ -120,36 +156,25 @@ mod prelude_impl {
     // signals it as an internal contract.
     pub use moose_core::{
         AudioConfig, BusActivation, BusConfig, BusKind, BusLayout, BusRoute, BusRouting,
-        ChannelConfig, Editor, Event, EventBody, EventList, IntoEditor, PluginCategory,
-        PluginContext, PluginExport, PluginInfo, ProcessContext, ProcessMode, ProcessStatus,
-        TransportInfo,
+        ChannelConfig, Editor, Event, EventBody, EventList, IntoEditor, NoEditor, ParamModulation,
+        PluginCategory, PluginContext, PluginExport, PluginInfo, ProcessContext, ProcessMode,
+        ProcessStatus, TransportInfo,
     };
-    pub use moose_derive::{ParamEnum, Params, State, plugin_info, plugin_vst3_class_id};
-    // `PluginLogic` itself is *not* re-exported here - each prelude
-    // chooses its own leaf trait (`PluginLogic` for f32, aliased
-    // `PluginLogic64 as PluginLogic` for f64) so plugin authors write
-    // `impl PluginLogic for X { ... }` without naming a precision.
-    // Source from `moose_gui_types` (types only, no rasterizer or
-    // windowing) so the prelude doesn't drag the heavy `moose_gui`
-    // crate in for plugins that just describe a layout.
-    pub use moose_gui_types::interaction::WidgetRegion;
-    pub use moose_gui_types::render::RenderBackend;
-    pub use moose_gui_types::theme::{Color, Theme};
+    pub use moose_derive::{
+        HeapInit, ParamEnum, ParamIndex, Params, State, plugin_info, plugin_vst3_class_id,
+    };
     pub use moose_params::{
-        BoolParam, EnumParam, FloatParam, IntParam, MeterSlot, ParamEnum, ParamFlags, ParamInfo,
-        ParamRange, ParamUnit, Params, Smoother, SmoothingStyle,
+        BoolParam, DynamicParams, EnumParam, FloatParam, IntParam, MeterSlot, ParamEnum,
+        ParamFlags, ParamFunction, ParamInfo, ParamRange, ParamSmoother, ParamUnit, Params,
+        SlotDef, SlotRange, Smoother, SmoothingStyle, ValueListParam,
     };
 }
 
 // Stamps a prelude module from one template - all four preludes
 // (default / 32 / 64 / 64m) only differ in:
 //   - `$sample` - the buffer type (`f32` / `f64`)
-//   - `$leaf`   - which `PluginLogic` leaf trait to alias as
-//                  `PluginLogic` in the user's scope
-//   - `$pure`   - which `PurePluginLogic` leaf trait to alias as
-//                  `PurePluginLogic` (the stateless sugar over `$leaf`)
 //   - `$float_read` / `$ctx_read` - which precision-routed read
-//                  traits to bring in via `as _`
+//     traits to bring in via `as _`
 //
 // Keeping the bodies in one place means a future addition (new
 // extension trait, additional re-export) lands once instead of
@@ -157,27 +182,13 @@ mod prelude_impl {
 macro_rules! define_prelude {
     (
         $(#[$attr:meta])*
-        $name:ident, sample = $sample:ty, leaf = $leaf:ident, pure = $pure:ident,
+        $name:ident, sample = $sample:ty,
         float_read = $float_read:ident, ctx_read = $ctx_read:ident
     ) => {
         $(#[$attr])*
         pub mod $name {
             pub use super::prelude_impl::*;
             pub use moose_core::editor::$ctx_read as _;
-            /// User-facing leaf trait. The prelude renames the
-            /// precision-pinned leaf to `PluginLogic` so plugin
-            /// authors write the same `impl PluginLogic for X { ... }`
-            /// header regardless of which prelude they imported.
-            // `PluginLogic` lives in `moose_plugin`; sourcing it
-            // directly (rather than via the `moose_gui` re-export)
-            // means the prelude doesn't pin a dep on the renderer
-            // crate just to name the leaf trait.
-            pub use moose_plugin::$leaf as PluginLogic;
-            /// Stateless leaf trait, precision-renamed like
-            /// `PluginLogic`. A plugin with no DSP state implements
-            /// this instead and skips `type DspState` / `init` /
-            /// the `_state` arguments entirely.
-            pub use moose_plugin::$pure as PurePluginLogic;
             pub use moose_params::$float_read as _;
             /// Audio sample type for this prelude.
             pub type Sample = $sample;
@@ -198,7 +209,7 @@ macro_rules! define_prelude {
 define_prelude! {
     /// Default prelude. Same shape as [`prelude32`] - `f32` audio
     /// path. Use whichever name reads better at the import site.
-    prelude, sample = f32, leaf = PluginLogic, pure = PurePluginLogic,
+    prelude, sample = f32,
     float_read = FloatParamReadF32, ctx_read = PluginContextReadF32
 }
 
@@ -207,7 +218,7 @@ define_prelude! {
     /// via [`FloatParamReadF32`](moose_params::FloatParamReadF32);
     /// the audio buffer is `f32` (the host wire format for nearly
     /// every plugin format).
-    prelude32, sample = f32, leaf = PluginLogic, pure = PurePluginLogic,
+    prelude32, sample = f32,
     float_read = FloatParamReadF32, ctx_read = PluginContextReadF32
 }
 
@@ -223,7 +234,7 @@ define_prelude! {
     /// file** - the two `read` / `value` / `current` traits will
     /// collide on method dispatch. That collision is the right
     /// error if the file hasn't committed to a precision.
-    prelude64, sample = f64, leaf = PluginLogic64, pure = PurePluginLogic64,
+    prelude64, sample = f64,
     float_read = FloatParamReadF64, ctx_read = PluginContextReadF64
 }
 
@@ -253,6 +264,6 @@ define_prelude! {
     /// actually shows up in the profiler (very high channel counts,
     /// very small blocks); otherwise [`prelude64`] is the cleaner
     /// choice.
-    prelude64m, sample = f32, leaf = PluginLogic, pure = PurePluginLogic,
+    prelude64m, sample = f32,
     float_read = FloatParamReadF64, ctx_read = PluginContextReadF64
 }

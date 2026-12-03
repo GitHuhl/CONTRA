@@ -68,6 +68,9 @@ pub struct Note {
     pub key: u8,
     /// 0..=1.
     pub velocity: f64,
+    /// Note-off release velocity, 0..=1 (defaults to 0.5 until a note-off with
+    /// velocity arrives).
+    pub release_velocity: f32,
     /// MIDI velocity 1..=127, what zones and crossfades select on.
     pub velocity_byte: u8,
     pub at: SampleTime,
@@ -78,12 +81,19 @@ pub struct Note {
     pub expression_tune: f64,
     pub expression_gain: f32,
     pub expression_pan: f32,
-    /// Its own pressure and brightness (0..=1) once the host sent them:
-    /// they stand for its channel's pressure and controller 74.
+    /// Its own pressure, brightness, vibrato, and expression (0..=1) once the
+    /// host sent them: they stand for channel pressure, CC 74, CC 1, and CC 11.
     pub expression_pressure: Option<f32>,
     pub expression_brightness: Option<f32>,
+    pub expression_vibrato: Option<f32>,
+    pub expression_expression: Option<f32>,
+    /// MIDI 2.0 per-note controllers: `(key, value)` where `key = ((registered as u16) << 8) | index`.
+    /// Fixed-size inline table so updates never allocate on the audio thread.
+    pub per_note_cc: [Option<(u16, f32)>; 8],
     /// Key released while the sustain pedal was down.
     pub pedal_held: bool,
+    /// Held by the sostenuto pedal (CC 66) pressed while this note was held.
+    pub sostenuto_held: bool,
     /// Key released (directly or by the pedal coming up).
     pub released: bool,
     /// Key up, but a release callback ignored it: the voices play on.
@@ -91,11 +101,15 @@ pub struct Note {
     /// Voices started (or the note was ignored): later script changes move
     /// sounding voices instead of choosing zones.
     pub started: bool,
+    /// Predecessor captured on arrival, until the initial starts are done.
+    /// The inner None means no note had been heard yet.
+    pub heard_before: Option<Option<u8>>,
     /// A script ignored the event: it starts no voices.
     pub ignored: bool,
     /// What its release sounds.
     pub releases: Releases,
-    /// Its player ended it with `note_off`: only the slots after hear it.
+    /// Its player ended it with `note_off` from its own `on release`: only
+    /// the slots after hear it.
     pub noted_off: bool,
     /// The last fade a script asked of it (target, frames): its attack
     /// voices yet to start begin with it.
@@ -106,10 +120,15 @@ pub struct Note {
     pub script_volume: i32,
     /// Script pan, per mille.
     pub script_pan: i32,
+    /// Per-slot script contributions so `change_vol/tune/pan` mode 2 replaces
+    /// only the calling slot's offset while preserving earlier slots' offsets.
+    pub slot_tune: [i32; 5],
+    pub slot_volume: [i32; 5],
+    pub slot_pan: [i32; 5],
     /// Sample start offset a script asked for, microseconds.
     pub offset: u32,
     /// `EVENT_PAR_0..3`, free for the script.
-    pub custom: [i32; 4],
+    pub custom: [i32; 16],
     /// The zone slot the note starts; -1 for any.
     pub zone_slot: i32,
     /// "From script" modulator values, `(index, value)`, ±1 000 000.
@@ -122,6 +141,8 @@ pub struct Note {
     pub pass: u8,
     /// Event marks (`set_event_mark`), one bit each.
     pub marks: u32,
+    /// The plan bus a script redirected the note to (`redirect_output`).
+    pub redirect: Option<u8>,
     /// Seconds the key had been held when the note's zones last started:
     /// the release-trigger counter's input.
     pub held: f32,
@@ -135,6 +156,7 @@ impl Note {
             origin: Origin::Host,
             key: host.key,
             velocity,
+            release_velocity: 0.5,
             velocity_byte: (velocity * 127.0).round().max(1.0) as u8,
             at,
             draw,
@@ -144,10 +166,15 @@ impl Note {
             expression_pan: 0.0,
             expression_pressure: None,
             expression_brightness: None,
+            expression_vibrato: None,
+            expression_expression: None,
+            per_note_cc: [None; 8],
             pedal_held: false,
+            sostenuto_held: false,
             released: false,
             key_up: false,
             started: false,
+            heard_before: None,
             ignored: false,
             releases: Releases::OnRelease,
             noted_off: false,
@@ -155,13 +182,17 @@ impl Note {
             script_tune: 0,
             script_volume: 0,
             script_pan: 0,
+            slot_tune: [0; 5],
+            slot_volume: [0; 5],
+            slot_pan: [0; 5],
             offset: 0,
-            custom: [0; 4],
+            custom: [0; 16],
             zone_slot: -1,
             mod_values: [None; 4],
             first: 0,
             pass: 0,
             marks: 0,
+            redirect: None,
             held: 0.0,
         }
     }
@@ -187,6 +218,33 @@ impl Note {
         from: i32,
     ) {
         set_ramp(&mut self.mod_values, index, value, now, frames, from);
+    }
+
+    /// Sets a MIDI 2.0 per-note controller value (`0..=1`) for this note.
+    pub fn set_per_note_cc(&mut self, registered: bool, index: u8, value: f32) {
+        let key = (u16::from(registered) << 8) | u16::from(index);
+        let clamped = value.clamp(0.0, 1.0);
+        for slot in &mut self.per_note_cc {
+            if let Some((k, v)) = slot
+                && *k == key
+            {
+                *v = clamped;
+                return;
+            }
+        }
+        if let Some(empty) = self.per_note_cc.iter_mut().find(|s| s.is_none()) {
+            *empty = Some((key, clamped));
+        }
+    }
+
+    /// Reads a MIDI 2.0 per-note controller value (`0..=1`) if one arrived for this note.
+    #[must_use]
+    pub fn per_note_cc(&self, registered: bool, index: u8) -> Option<f32> {
+        let key = (u16::from(registered) << 8) | u16::from(index);
+        self.per_note_cc
+            .iter()
+            .flatten()
+            .find_map(|&(k, v)| (k == key).then_some(v))
     }
 }
 
@@ -227,14 +285,11 @@ pub fn script_ramps(plan: &contra_plan::Plan) -> Box<[Option<(u16, Ramp)>]> {
                 .flat_map(|g| &g.shapers)
                 .map(|t| t.source),
         );
-    let routes = (plan.groups.iter().flat_map(|g| &g.mods).map(|m| &m.kind))
+    let routes = (plan.groups.iter().flat_map(|g| &g.mods).map(|m| &m.route))
         .chain(plan.buses.iter().flat_map(|b| &b.mods));
-    let mut indices: Vec<u16> = (routes.filter_map(contra_plan::source))
+    let mut indices: Vec<u16> = (routes.filter_map(contra_ir::ModRoute::driver))
         .chain(inputs)
-        .filter_map(|s| match s {
-            Source::Script(i) => Some(i),
-            _ => None,
-        })
+        .filter_map(Source::script_channel)
         .collect();
     indices.sort_unstable();
     indices.dedup();
@@ -281,7 +336,9 @@ pub fn set_ramp(
             index,
             Ramp {
                 from,
-                to: to.clamp(-1_000_000, 1_000_000),
+                // The caller clamps `$EVENT_PAR_MOD_VALUE_ID`; `_EX_ID` is
+                // "unbounded" (script manual, set_event_par_arr()).
+                to,
                 start: now.0,
                 frames,
             },
@@ -426,11 +483,15 @@ impl Ledger {
     }
 
     /// Marks every live note released: a pending end of one then starts no
-    /// release zones and runs no release callback.
+    /// release zones and runs no release callback. Clears pedal holds.
     pub fn release_all(&mut self) {
         self.version += 1;
         let notes = self.entries.iter_mut().filter_map(|e| e.note.as_mut());
-        notes.for_each(|n| n.released = true);
+        notes.for_each(|n| {
+            n.released = true;
+            n.pedal_held = false;
+            n.sostenuto_held = false;
+        });
     }
 
     /// Every live note with its reference.

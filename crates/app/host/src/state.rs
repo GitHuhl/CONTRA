@@ -2,6 +2,7 @@
 //! struct. A reload loads each part's instrument again and puts back how it
 //! sat in the rack. No v1 or v2 compatibility.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,23 @@ pub const VERSION: u32 = 1;
 pub struct Saved {
     pub version: u32,
     pub parts: Vec<SavedPart>,
+    /// The multi whose multi script hears the rack's MIDI first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multi: Option<PathBuf>,
+    /// The files above by library identity, so a state finds a library
+    /// that moved. A state saved before has none, and loads by path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ids: Vec<SavedId>,
+}
+
+/// A file a state names, by its library's identity
+/// ([`contra_library::identity`]) and its place inside that library.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedId {
+    /// The file as the state names it.
+    pub path: PathBuf,
+    pub library: String,
+    pub relative: PathBuf,
 }
 
 /// One part: where it sits, the instrument it plays and how it sounds.
@@ -50,72 +68,123 @@ pub struct SavedPart {
     /// `on init`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slot_responses: Vec<SlotResponse>,
-    /// The user preset it plays, only to name it: a file that is gone
-    /// leaves the part its base instrument, changed.
+    /// The player's mixer edits ([`MixerEdit`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mixer: Vec<MixerEdit>,
+    /// Format-defined load-time options (`Binding::Rebuild`), e.g. swapped drums.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub load_overrides: BTreeMap<String, String>,
+    /// The preset it plays (the player's, or an instrument's snapshot),
+    /// only to name it: a file that is gone leaves the part its base
+    /// instrument, changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset: Option<PathBuf>,
     /// The player changed its preset after it loaded ([`crate::rack::Part::modified`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub modified: bool,
+    /// Play only for the MIDI note length (force a click-free 0 release).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub note_length: bool,
 }
 
-pub use contra_library::presets::{SavedRack, SlotResponse, SlotType};
+impl SavedPart {
+    /// Part `part` playing `path`, as `mix` sets it, nothing else changed.
+    #[must_use]
+    pub fn new(part: usize, path: PathBuf, mix: Mix) -> Self {
+        Self {
+            part,
+            path,
+            channel: mix.channel,
+            output: mix.output,
+            gain: mix.gain,
+            pan: mix.pan,
+            solo: false,
+            mute: false,
+            scripts: Vec::new(),
+            delays: None,
+            slot_types: Vec::new(),
+            slot_responses: Vec::new(),
+            mixer: Vec::new(),
+            load_overrides: BTreeMap::new(),
+            preset: None,
+            modified: false,
+            note_length: false,
+        }
+    }
+}
 
-/// Effect types and responses scripts loaded after `on init`, by rack.
-pub(crate) type LiveSlots = (Vec<(RackAt, u8, u16)>, Vec<(RackAt, u8, String)>);
+pub use contra_library::presets::{MixerEdit, SavedRack, SlotResponse, SlotType};
 
-/// `types` and `responses` as a part keeps them, as a file saves them.
-pub(crate) fn saved_slots(
-    types: &[(RackAt, u8, u16)],
-    responses: &[(RackAt, u8, String)],
-) -> (Vec<SlotType>, Vec<SlotResponse>) {
-    let types = (types.iter())
+/// What the player and the scripts changed in a part's effect slots and
+/// mixer after `on init`: put into its plan before every engine is built
+/// on it, so a reload or a restart plays as the part did.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LiveSlots {
+    /// Effect types loaded into slots, by rack.
+    pub types: Vec<(RackAt, u8, u16)>,
+    /// Library responses loaded into convolutions, by rack.
+    pub responses: Vec<(RackAt, u8, String)>,
+    /// The player's mixer edits.
+    pub mixer: Vec<MixerEdit>,
+}
+
+/// `slots` as a file saves them: types, responses, mixer edits.
+pub(crate) fn saved_slots(slots: &LiveSlots) -> (Vec<SlotType>, Vec<SlotResponse>, Vec<MixerEdit>) {
+    let types = (slots.types.iter())
         .map(|&(at, slot, ty)| SlotType {
             rack: saved(at),
             slot,
             ty,
         })
         .collect();
-    let responses = (responses.iter())
+    let responses = (slots.responses.iter())
         .map(|(at, slot, name)| SlotResponse {
             rack: saved(*at),
             slot: *slot,
             name: name.clone(),
         })
         .collect();
-    (types, responses)
+    (types, responses, slots.mixer.clone())
 }
 
 /// [`saved_slots`] back as a part keeps them.
-pub(crate) fn live_slots(types: &[SlotType], responses: &[SlotResponse]) -> LiveSlots {
-    let types = (types.iter())
-        .map(|t| (live(t.rack), t.slot, t.ty))
-        .collect();
-    let responses = (responses.iter())
-        .map(|r| (live(r.rack), r.slot, r.name.clone()))
-        .collect();
-    (types, responses)
+pub(crate) fn live_slots(
+    types: &[SlotType],
+    responses: &[SlotResponse],
+    mixer: &[MixerEdit],
+) -> LiveSlots {
+    LiveSlots {
+        types: (types.iter())
+            .map(|t| (live(t.rack), t.slot, t.ty))
+            .collect(),
+        responses: (responses.iter())
+            .map(|r| (live(r.rack), r.slot, r.name.clone()))
+            .collect(),
+        mixer: mixer.to_vec(),
+    }
 }
 
 /// `at` as a file names it.
-fn saved(at: RackAt) -> SavedRack {
+pub(crate) fn saved(at: RackAt) -> SavedRack {
     match at {
         RackAt::Group(g) => SavedRack::Group(g),
         RackAt::Inserts => SavedRack::Inserts,
         RackAt::Sends => SavedRack::Sends,
         RackAt::Main => SavedRack::Main,
         RackAt::Bus(b) => SavedRack::Bus(b),
+        RackAt::MainBus => SavedRack::MainBus,
     }
 }
 
 /// [`saved`] back as the engine names it.
-fn live(at: SavedRack) -> RackAt {
+pub(crate) fn live(at: SavedRack) -> RackAt {
     match at {
         SavedRack::Group(g) => RackAt::Group(g),
         SavedRack::Inserts => RackAt::Inserts,
         SavedRack::Sends => RackAt::Sends,
         SavedRack::Main => RackAt::Main,
         SavedRack::Bus(b) => RackAt::Bus(b),
+        SavedRack::MainBus => RackAt::MainBus,
     }
 }
 
@@ -128,15 +197,31 @@ pub struct SavedView {
     pub browser_hidden: bool,
     pub keyboard_hidden: bool,
     pub keys_hidden: bool,
+    pub mixer_open: bool,
+    /// The docked mixer's height in points; 0 is content-derived.
+    pub mixer_height: f32,
     pub mixer_wide: bool,
     pub octave: i8,
     pub scale: u8,
     pub face_scale: u8,
     pub shelf: u8,
     pub descending: bool,
+    /// Whether libraries are separated by format (`false` = unified view).
+    pub separated: bool,
+    /// Browser library card layout: 0 = grid, 1 = cards.
+    pub tiles: u8,
+    /// Browser library sort order: 0 = A–Z (or legacy `descending`), 1 = Z–A,
+    /// 2 = most presets, 3 = favorites first.
+    pub sort: u8,
+    /// Browser library attribute filter: 0 = all, 1 = playable,
+    /// 2 = has snapshots, 3 = locked.
+    pub library_filter: u8,
     /// The browser's library list's share of its height; 0 is the default.
     pub split: f32,
-    /// How a library's view is drawn: Original, Vector, CONTRA.
+    /// The browser's width in points; 0 is the default.
+    pub browser_width: f32,
+    /// How a library's view is drawn: 0 Original, 2 CONTRA; 1 was the
+    /// retired Vector look and loads as CONTRA.
     pub look: u8,
     pub parts: Vec<SavedPartView>,
 }
@@ -172,6 +257,8 @@ impl Saved {
         Self {
             version: VERSION,
             parts,
+            multi: None,
+            ids: Vec::new(),
         }
     }
 
@@ -219,7 +306,7 @@ impl Saved {
             } else {
                 0.0
             };
-            if p.channel > 16 {
+            if p.channel > 64 {
                 p.channel = 0;
             }
             p.output = p.output.min(MAX_PARTS as u8 - 1);
@@ -241,7 +328,11 @@ impl Rack {
         let parts = (self.parts().iter().enumerate())
             .filter_map(|(part, p)| {
                 let p = p.as_ref()?;
-                let user = (p.path.as_deref()).filter(|f| crate::presets::ours(f));
+                // A preset (the player's, or an instrument's snapshot) saves
+                // its base as the part's file: a reopen loads that by path,
+                // with no library scan to find it, and names the preset.
+                let user = (p.path.as_deref())
+                    .filter(|f| p.source.is_some() && crate::instrument::is_preset(f));
                 Some(SavedPart {
                     part,
                     path: if user.is_some() { &p.source } else { &p.path }.clone()?,
@@ -254,13 +345,63 @@ impl Rack {
                     mute: p.mute,
                     scripts: self.saved_scripts(part),
                     delays: p.delays.clone(),
-                    slot_types: saved_slots(&p.slot_types, &p.slot_responses).0,
-                    slot_responses: saved_slots(&p.slot_types, &p.slot_responses).1,
+                    slot_types: saved_slots(&p.slots()).0,
+                    slot_responses: saved_slots(&p.slots()).1,
+                    mixer: p.mixer.edits().to_vec(),
+                    load_overrides: p.load_overrides.clone(),
                     modified: p.modified,
+                    note_length: p.note_length,
                 })
             })
+            // A part still loading saves as what it loads.
+            .filter(|p: &SavedPart| !self.running().any(|r| r.part == p.part))
+            .chain(self.running().cloned())
             .collect();
-        Saved::new(parts)
+        let mut saved = Saved {
+            multi: self.multi().map(std::path::Path::to_owned),
+            ..Saved::new(parts)
+        };
+        let named = (saved.parts.iter())
+            .flat_map(|p| std::iter::once(&p.path).chain(&p.preset))
+            .chain(&saved.multi);
+        saved.ids = named
+            .filter_map(|p| crate::relink::identify(&self.libraries, p))
+            .collect();
+        saved
+    }
+
+    /// `saved` with each file it names where it is now: a library that
+    /// moved is found by its identity ([`crate::relink::resolve`]).
+    fn resolved(&self, saved: &Saved) -> Saved {
+        let at = |p: &PathBuf| crate::relink::resolve(&self.libraries, p, &saved.ids);
+        let mut out = saved.clone();
+        for p in &mut out.parts {
+            p.path = at(&p.path);
+            p.preset = p.preset.as_ref().map(at);
+        }
+        out.multi = out.multi.as_ref().map(at);
+        out
+    }
+
+    /// Loads the saved parts whose library was missing, once it is found.
+    pub(crate) fn load_pending(&mut self) {
+        for (p, ids) in std::mem::take(&mut self.awaiting) {
+            let saved = Saved {
+                ids,
+                ..Saved::new(vec![p])
+            };
+            let saved = self.resolved(&saved);
+            let Some(p) = saved.parts.first() else {
+                continue;
+            };
+            if !crate::relink::present(&p.path) {
+                self.awaiting.push((p.clone(), saved.ids));
+                continue;
+            }
+            if let Err(e) = self.restore_part(p, &saved.ids) {
+                self.notices.push(format!("part {}: {e}", p.part + 1));
+            }
+        }
     }
 
     /// Makes the rack `saved`, part by part. A part already as saved stays
@@ -268,6 +409,8 @@ impl Rack {
     /// creation, then again on activation) loads nothing twice. A part that
     /// fails to load is left empty; its error is returned.
     pub fn restore(&mut self, saved: &Saved) -> Vec<(usize, String)> {
+        let saved = &self.resolved(saved);
+        self.awaiting.clear();
         let now = self.save().parts;
         // A state saved before auto-align measured a part still matches it.
         let same = |p: &SavedPart| {
@@ -284,6 +427,14 @@ impl Rack {
             .filter(|p| same(p))
             .map(|p| p.part)
             .collect();
+        // A load still running that the state does not keep is of the rack
+        // this replaces.
+        let stale: Vec<usize> = (self.running().map(|r| r.part))
+            .filter(|n| !kept.contains(n))
+            .collect();
+        for part in stale {
+            self.supersede(Some(part));
+        }
         let loaded: Vec<usize> = (self.parts().iter().enumerate())
             .filter_map(|(n, p)| p.as_ref().map(|_| n))
             .filter(|n| !kept.contains(n))
@@ -291,37 +442,58 @@ impl Rack {
         for part in loaded {
             self.remove(part);
         }
+        self.set_multi(saved.multi.as_deref());
         let mut failed = Vec::new();
         for p in saved.parts.iter().filter(|p| !kept.contains(&p.part)) {
-            let (types, responses) = live_slots(&p.slot_types, &p.slot_responses);
-            match self.load_saved(p.part, &p.path, &p.scripts, &types, &responses) {
-                Ok(()) => {
-                    self.set_mix(
+            if let Err(e) = self.restore_part(p, &saved.ids) {
+                if !crate::relink::present(&p.path) {
+                    self.awaiting.push((p.clone(), saved.ids.clone()));
+                    failed.push((
                         p.part,
-                        Mix {
-                            channel: p.channel,
-                            output: p.output,
-                            gain: p.gain,
-                            pan: p.pan,
-                            silent: false,
-                        },
-                    );
-                    self.set_solo_mute(p.part, p.solo, p.mute);
-                    if let Some(delays) = p.delays.clone() {
-                        self.set_delays(p.part, delays);
-                    }
-                    match &p.preset {
-                        Some(preset) if preset.is_file() => self.set_preset(p.part, preset),
-                        Some(_) => self.set_modified(p.part),
-                        None => {}
-                    }
-                    if p.modified {
-                        self.set_modified(p.part);
-                    }
+                        format!(
+                            "{e}; its library moved or is missing: it loads once found (Locate\u{2026} in the browser)"
+                        ),
+                    ));
+                } else {
+                    failed.push((p.part, e.to_string()));
                 }
-                Err(e) => failed.push((p.part, e.to_string())),
             }
         }
         failed
+    }
+
+    /// Loads saved part `p` (now, or on the loader thread); how it sat in
+    /// the rack comes back once it is in ([`Rack::restored`]).
+    fn restore_part(&mut self, p: &SavedPart, ids: &[SavedId]) -> Result<(), crate::Error> {
+        let mut job = crate::rack::loader::Job::new(p.part, p.path.clone());
+        job.restore = Some((p.clone(), ids.to_vec()));
+        self.post(job)
+    }
+
+    /// Puts back how saved part `p` sat in the rack, once it is loaded.
+    pub(crate) fn restored(&mut self, p: &SavedPart) {
+        self.set_mix(
+            p.part,
+            Mix {
+                channel: p.channel,
+                output: p.output,
+                gain: p.gain,
+                pan: p.pan,
+                silent: false,
+            },
+        );
+        self.set_solo_mute(p.part, p.solo, p.mute);
+        self.set_note_length(p.part, p.note_length);
+        if let Some(delays) = p.delays.clone() {
+            self.set_delays(p.part, delays);
+        }
+        match &p.preset {
+            Some(preset) if preset.is_file() => self.set_preset(p.part, preset),
+            Some(_) => self.set_modified(p.part),
+            None => {}
+        }
+        if p.modified {
+            self.set_modified(p.part);
+        }
     }
 }

@@ -23,10 +23,12 @@ use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
+use x11rb::protocol::xproto::{ConnectionExt as _, MapState};
 use x11rb::errors::ConnectionError;
 use x11rb::protocol::randr::{ConnectionExt as _, ModeFlag, ModeInfo};
 use x11rb::protocol::xproto::{
-    ConnectionExt as _, EventMask, InputFocus, KeyPressEvent, KeyReleaseEvent, NotifyDetail,
+    AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, InputFocus, KeyButMask,
+    KeyPressEvent, KeyReleaseEvent, NotifyDetail,
 };
 use x11rb::protocol::Event as XEvent;
 use x11rb::CURRENT_TIME;
@@ -65,6 +67,8 @@ pub(crate) struct EventLoop {
     /// A `request_frame` from another thread: served on the next paced frame,
     /// never at once, so a renderer that asks again per frame stays at refresh.
     frame_requested: Option<Instant>,
+    /// Last time a window believed hidden asked the server whether it is viewable.
+    viewable_asked_at: Instant,
 
     /// `on_frame` pacing: the refresh period of the monitor under the window (MOOSE).
     frame_interval: Duration,
@@ -99,13 +103,23 @@ pub(crate) struct EventLoop {
     /// pointer-derived focus it replaces ends first, with a FocusOut that
     /// must not cancel the very click that asked.
     taking_focus: bool,
+    /// Mouse buttons held in this window, as a bitmask of X button numbers.
+    /// X's implicit grab delivers their releases here whatever the focus does.
+    buttons_held: u32,
+    /// A focus loss that came while a button was held: delivered after the
+    /// last release. A window manager that keeps the X focus on its toplevel
+    /// (GNOME) takes it back from every click's `take_focus`; delivered at
+    /// once, `Unfocused` cancelled that click.
+    deferred_unfocus: bool,
+    /// Where the pointer is inside the window, with the state of its last
+    /// event: re-sent after `Unfocused`, which forgets it.
+    pointer_at: Option<(i16, i16, KeyButMask)>,
     /// Key-downs the handler ignored and that were forwarded to the embed
     /// parent, so the matching key-up can be synthesized on focus loss/close.
     forwarded_keys: [Option<KeyPressEvent>; 256],
+    /// The XEmbed embedder, once it said so: it owns the X focus.
+    embedder: Option<u32>,
 }
-
-/// How often a window believed hidden asks the server whether it is viewable (CONTRA).
-const VIEWABLE_PROBE: Duration = Duration::from_millis(200);
 
 impl EventLoop {
     pub fn new(
@@ -122,7 +136,11 @@ impl EventLoop {
                 Generic::new_with_error(
                     Arc::clone(&window.connection.conn),
                     Interest::READ,
-                    Mode::Edge,
+                    // Level-triggered: synchronous XCB replies can pull
+                    // unrelated events into XCB's userspace queue while
+                    // draining the kernel socket, which would strand events
+                    // under EPOLLET once settled windows run at 0 Hz idle.
+                    Mode::Level,
                 ),
                 |_, _, e| e.handle_connection_event_ready(),
             )
@@ -151,6 +169,7 @@ impl EventLoop {
             new_parent_size: None,
             exposed: false,
             frame_requested: None,
+            viewable_asked_at: Instant::now(),
             frame_interval,
             refresh_rate_stale: false,
             refresh_rate_queried_at: Instant::now(),
@@ -162,7 +181,11 @@ impl EventLoop {
             pressed_keys: [false; 256],
             owns_focus: false,
             taking_focus: false,
+            buttons_held: 0,
+            deferred_unfocus: false,
+            pointer_at: None,
             forwarded_keys: [None; 256],
+            embedder: None,
 
             window,
         })
@@ -231,22 +254,10 @@ impl EventLoop {
             self.refresh_rate_queried_at = now;
             self.frame_interval = frame_interval(query_refresh_hz(&self.window));
         }
-        let alive = !self.window.xcb_window.is_destroyed()
-            && !self.window.main_thread_shared.is_stop_host_requested()
-            && !self.window.main_thread_shared.callbacks_revoked();
         let deadline = if visible {
             let demand = self.handler.frame_demand();
             let demand = self.frame_requested.map_or(demand, |at| soonest(demand, at));
             frame_deadline(demand, now, self.last_frame, self.frame_interval)
-        } else if alive {
-            // CONTRA safety net: while the window is believed hidden, wake now
-            // and then so handle_redraw can ask the server (a missed map event
-            // otherwise leaves the editor blank for good). Keep a probe that
-            // is already armed rather than pushing it back on every pass.
-            if self.frame_timer.is_some() {
-                return Ok(());
-            }
-            Some(now + VIEWABLE_PROBE)
         } else {
             None
         };
@@ -270,24 +281,6 @@ impl EventLoop {
             );
         }
         Ok(())
-    }
-
-    /// CONTRA safety net: viewability is inferred from map events on the
-    /// host's window ancestry; ask the server instead, and trust a VIEWABLE
-    /// answer.
-    fn server_says_viewable(&mut self) -> bool {
-        let viewable = self
-            .window
-            .connection
-            .conn
-            .get_window_attributes(self.window.raw_id())
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .is_some_and(|a| a.map_state == x11rb::protocol::xproto::MapState::VIEWABLE);
-        if viewable {
-            self.window.visibility_state.mark_viewable();
-        }
-        viewable
     }
 
     fn handle_redraw(&mut self) {
@@ -316,6 +309,28 @@ impl EventLoop {
         self.drain_ime();
         // Any socket error will be handled in the next poll
         let _ = self.window.connection.conn.flush();
+    }
+
+    /// CONTRA safety net: the ancestry tracking infers viewability from
+    /// events, and a missed one would keep the editor from ever drawing. While
+    /// it believes the window hidden, ask the server a few times a second.
+    fn server_says_viewable(&mut self) -> bool {
+        if self.viewable_asked_at.elapsed() < Duration::from_millis(200) {
+            return false;
+        }
+        self.viewable_asked_at = Instant::now();
+        let viewable = self
+            .window
+            .connection
+            .conn
+            .get_window_attributes(self.window.raw_id())
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|a| a.map_state == MapState::VIEWABLE);
+        if viewable {
+            self.window.visibility_state.mark_viewable();
+        }
+        viewable
     }
 
     fn handle_coalesced_resize_events(&mut self) -> Result<(), FatalError> {
@@ -384,16 +399,16 @@ impl EventLoop {
                 // It should already stop this event loop on drop, but we'll take the hint.
                 self.stop_now();
             }
-            calloop::channel::Event::Msg(message) => {
-                let result = if self.window.main_thread_shared.callbacks_revoked()
+            calloop::channel::Event::Msg(request) => {
+                if self.window.main_thread_shared.callbacks_revoked()
                     || self.window.main_thread_shared.is_stop_host_requested()
                 {
-                    Err("X11 window is closing".into())
-                } else {
-                    self.handle_request(message.request).map_err(|e| e.to_string())
-                };
-                // Late replies belong to this RPC alone, never the next one.
-                let _ = message.response.send(result);
+                    return;
+                }
+                // The host does not wait for this: a failure is an event.
+                if let Err(e) = self.handle_request(request) {
+                    warn!("X11 window request failed: {}", e);
+                }
             }
         }
     }
@@ -427,17 +442,29 @@ impl EventLoop {
                 Ok(())
             }
             WindowThreadRequest::SuggestScaleFactor(scale) => {
+                let Some(scale) = crate::settings::sanitize_scale_factor(Some(scale)) else {
+                    return Ok(());
+                };
+                let old_scale = self.window.scale_factor();
+                let old_suggestion = self.window.scaling_factor.suggested();
                 // If the scaling factor is already provided by the system, do nothing
                 if !self.window.scaling_factor.suggest(scale) {
                     return Ok(());
                 };
 
-                let current_logical_size = self.window.get_size().to_logical::<f64>(1.0);
-                let new_physical_size = current_logical_size.to_physical(scale);
+                let new_scale = self.window.scale_factor();
+                self.window.main_thread_shared.set_scaling_factor(new_scale);
+                let old_size = self.window.get_size();
+                let new_physical_size = rescale_physical_size(old_size, old_scale, new_scale);
+                let result = self.window.resize_immediately(new_physical_size, &*self.handler);
 
-                self.window.resize_immediately(new_physical_size, &*self.handler)?;
-
-                Ok(())
+                // A rejected handler resize restores the previous physical size.
+                // Restore its scale too so retrying the suggestion still resizes.
+                if result.is_err() && self.window.get_size() == old_size {
+                    self.window.scaling_factor.restore_suggestion(old_suggestion);
+                    self.window.main_thread_shared.set_scaling_factor(old_scale);
+                }
+                result
             }
             WindowThreadRequest::SetScaleFactorOverride(scale_factor) => {
                 self.window.set_scale_factor_override(scale_factor)
@@ -447,6 +474,7 @@ impl EventLoop {
 
                 Ok(())
             }
+            WindowThreadRequest::SetTitle(title) => self.window.set_title(&title),
             WindowThreadRequest::Show => {
                 if let Some(dock) = self.window.dock.borrow_mut().as_mut() {
                     dock.sync(true)?;
@@ -509,7 +537,10 @@ impl EventLoop {
         // Only take_frame_request at the beginning of an idle pass clears the
         // latch. A producer racing demand query/timer re-arm keeps its request
         // pending. Re-notify here; a later producer sends its own notification.
-        if self.window.main_thread_shared.has_frame_request() {
+        // Scheduling (e.g. a RandR reply or the handler's frame_demand)
+        // can read events into XCB after the redraw loop's last drain.
+        // Run another idle pass for any coalesced work those events produced.
+        if self.drain_xcb_events()? || self.window.main_thread_shared.has_frame_request() {
             self.loop_signal.wakeup();
         }
 
@@ -517,7 +548,10 @@ impl EventLoop {
     }
 
     pub fn run(mut self, mut inner: calloop::EventLoop<Self>) -> Result<(), PlatformError> {
-        self.drain_xcb_events()?;
+        if self.drain_xcb_events()? {
+            // Startup replies can likewise leave work before the first dispatch.
+            self.loop_signal.wakeup();
+        }
         if !self.window.xcb_window.is_destroyed()
             && !self.window.main_thread_shared.callbacks_revoked()
             && !self.window.main_thread_shared.is_stop_host_requested()
@@ -737,6 +771,7 @@ impl EventLoop {
 
         self.update_pointer_authority(&event);
         self.forward_matari_drag_event(&event);
+        trace_input(self.window.raw_id(), self.window.scaling_factor.get(), &event);
 
         match event {
             XEvent::RandrScreenChangeNotify(_) | XEvent::RandrNotify(_) => {
@@ -752,6 +787,17 @@ impl EventLoop {
             ////
             XEvent::ClientMessage(event) if event.window == self.window.raw_id() => {
                 if event.format != 32 {
+                    return Ok(());
+                }
+                if event.type_ == self.window.connection.atoms._XEMBED {
+                    match xembed::parse(event.data.as_data32()) {
+                        xembed::Message::EmbeddedNotify { embedder } => {
+                            self.embedder = Some(embedder);
+                        }
+                        xembed::Message::FocusIn => self.focus_in(true),
+                        xembed::Message::FocusOut => self.focus_lost(),
+                        xembed::Message::Other => {}
+                    }
                     return Ok(());
                 }
 
@@ -792,6 +838,13 @@ impl EventLoop {
                 warn!("Received leftover X11 error: {:?}", e);
             }
 
+            XEvent::PropertyNotify(e)
+                if e.window == self.window.connection.default_screen().root
+                    && e.atom == u32::from(AtomEnum::RESOURCE_MANAGER) =>
+            {
+                self.rescale_from_xft();
+            }
+
             XEvent::ConfigureNotify(event) => {
                 // Our window, an ancestor or any top-level moved: maybe onto another monitor.
                 self.refresh_rate_stale = true;
@@ -827,6 +880,7 @@ impl EventLoop {
             // mouse
             ////
             XEvent::MotionNotify(event) if event.event == self.window.raw_id() => {
+                self.pointer_at = Some((event.event_x, event.event_y, event.state));
                 let physical_pos = PhysicalPosition::new(event.event_x, event.event_y);
 
                 self.handle_event(Event::Mouse(MouseEvent::CursorMoved {
@@ -836,6 +890,7 @@ impl EventLoop {
             }
 
             XEvent::EnterNotify(event) if event.event == self.window.raw_id() => {
+                self.pointer_at = Some((event.event_x, event.event_y, event.state));
                 self.handle_event(Event::Mouse(MouseEvent::CursorEntered));
                 // since no `MOTION_NOTIFY` event is generated when `ENTER_NOTIFY` is generated,
                 // we generate a CursorMoved as well, so the mouse position from here isn't lost
@@ -847,6 +902,7 @@ impl EventLoop {
             }
 
             XEvent::LeaveNotify(event) if event.event == self.window.raw_id() => {
+                self.pointer_at = None;
                 self.handle_event(Event::Mouse(MouseEvent::CursorLeft));
             }
 
@@ -868,15 +924,9 @@ impl EventLoop {
                         // A host does not always give its plugin's window the
                         // keyboard: a click inside takes it, with the click's
                         // own time, and it goes back to the parent after.
+                        self.buttons_held |= button_bit(detail);
                         if takes_focus(self.window.parented, self.owns_focus, detail) {
-                            let conn = &self.window.connection.conn;
-                            let _ = conn.set_input_focus(
-                                InputFocus::PARENT,
-                                self.window.raw_id(),
-                                event.time,
-                            );
-                            let _ = conn.flush();
-                            self.taking_focus = true;
+                            self.take_focus(event.time);
                         }
                         self.handle_event(Event::Mouse(MouseEvent::ButtonPressed {
                             button: mouse_id(detail),
@@ -894,6 +944,10 @@ impl EventLoop {
                     button: button_id,
                     modifiers: key_mods(event.state),
                 }));
+                self.buttons_held &= !button_bit(event.detail);
+                if self.buttons_held == 0 && std::mem::take(&mut self.deferred_unfocus) {
+                    self.focus_out();
+                }
             }
 
             ////
@@ -919,28 +973,19 @@ impl EventLoop {
                 }
             }
 
-            XEvent::FocusIn(event) if event.event == self.window.raw_id() => {
-                self.taking_focus = false;
-                self.owns_focus = event.detail != NotifyDetail::POINTER;
-                self.window.is_focused.set(true);
-                let config = self.window.ime_configuration.borrow().clone();
-                self.window.set_ime_configuration(config);
-                self.drain_ime();
-                self.handle_event(Event::Window(WindowEvent::Focused));
+            // Under XEmbed the embedder keeps the X focus; `_XEMBED` says ours.
+            XEvent::FocusIn(event)
+                if event.event == self.window.raw_id() && self.embedder.is_none() =>
+            {
+                self.focus_in(event.detail != NotifyDetail::POINTER);
             }
 
             XEvent::FocusOut(e)
                 if e.event == self.window.raw_id()
+                    && self.embedder.is_none()
                     && !(self.taking_focus && e.detail == NotifyDetail::POINTER) =>
             {
-                self.owns_focus = false;
-                self.window.is_focused.set(false);
-                let config = self.window.ime_configuration.borrow().clone();
-                self.window.set_ime_configuration(config);
-                self.drain_ime();
-                self.pressed_keys.fill(false);
-                self.release_forwarded_keys();
-                self.handle_event(Event::Window(WindowEvent::Unfocused));
+                self.focus_lost();
             }
 
             XEvent::MapNotify(e) => {
@@ -964,6 +1009,16 @@ impl EventLoop {
                     }
 
                     self.window.visibility_state.window_unmapped(window_id);
+                    // An unviewable window loses its implicit grab: the held
+                    // buttons' releases go elsewhere, so stop waiting for them.
+                    if self.buttons_held != 0
+                        && !self.window.visibility_state.own_window_is_viewable()
+                    {
+                        self.buttons_held = 0;
+                        if std::mem::take(&mut self.deferred_unfocus) {
+                            self.focus_out();
+                        }
+                    }
                 }
             }
 
@@ -1000,12 +1055,97 @@ impl EventLoop {
         Ok(())
     }
 
+    /// Asks for the keyboard after a click: from the XEmbed embedder, which
+    /// keeps the X focus, or from the server.
+    fn take_focus(&mut self, time: u32) {
+        let conn = &self.window.connection.conn;
+        if let Some(embedder) = self.embedder {
+            let atom = self.window.connection.atoms._XEMBED;
+            let message = ClientMessageEvent::new(32, embedder, atom, xembed::request_focus(time));
+            let _ = conn.send_event(false, embedder, EventMask::NO_EVENT, message);
+        } else {
+            let _ = conn.set_input_focus(InputFocus::PARENT, self.window.raw_id(), time);
+            self.taking_focus = true;
+        }
+        let _ = conn.flush();
+    }
+
+    fn focus_in(&mut self, owned: bool) {
+        self.taking_focus = false;
+        self.deferred_unfocus = false;
+        self.owns_focus = owned;
+        self.window.is_focused.set(true);
+        let config = self.window.ime_configuration.borrow().clone();
+        self.window.set_ime_configuration(config);
+        self.drain_ime();
+        self.handle_event(Event::Window(WindowEvent::Focused));
+    }
+
+    /// The keyboard left: at once, or after the held buttons' releases.
+    fn focus_lost(&mut self) {
+        if self.buttons_held == 0 {
+            self.focus_out();
+        } else {
+            self.deferred_unfocus = true;
+        }
+    }
+
+    fn focus_out(&mut self) {
+        self.owns_focus = false;
+        self.window.is_focused.set(false);
+        let config = self.window.ime_configuration.borrow().clone();
+        self.window.set_ime_configuration(config);
+        self.drain_ime();
+        self.pressed_keys.fill(false);
+        self.release_forwarded_keys();
+        self.handle_event(Event::Window(WindowEvent::Unfocused));
+        // The keyboard left, not the pointer: a click with no motion before it
+        // must still land where the pointer is.
+        if let Some((x, y, state)) = self.pointer_at {
+            self.handle_event(Event::Mouse(MouseEvent::CursorMoved {
+                position: PhysicalPosition::new(x, y).cast(),
+                modifiers: key_mods(state),
+            }));
+        }
+    }
+
+    /// `Xft.dpi` changed: a window that follows it keeps its logical size at
+    /// the new scale. A host's or override scale still wins.
+    fn rescale_from_xft(&mut self) {
+        let old = self.window.scaling_factor.get();
+        self.window.scaling_factor.set_system(self.window.connection.current_scaling());
+        let new = self.window.scaling_factor.get();
+        if new.to_bits() == old.to_bits() {
+            return;
+        }
+        self.window.main_thread_shared.set_scaling_factor(new);
+        self.handle_event(Event::Window(WindowEvent::ScaleFactorChanged(new)));
+        let size = self.window.get_size().to_logical::<f64>(old).to_physical(new);
+        if let Err(e) = self.window.resize_immediately(size, &*self.handler) {
+            warn!("Failed to resize after an Xft.dpi change: {}", e);
+        }
+    }
+
     fn handle_event(&mut self, event: Event) -> EventStatus {
         if self.window.main_thread_shared.callbacks_revoked()
             || (self.window.main_thread_shared.is_stop_host_requested()
                 && !matches!(event, Event::Window(WindowEvent::WillClose)))
         {
             return EventStatus::Ignored;
+        }
+        if trace_on()
+            && matches!(
+                &event,
+                Event::Mouse(_) | Event::Window(WindowEvent::Focused | WindowEvent::Unfocused)
+            )
+        {
+            #[expect(
+                clippy::print_stderr,
+                reason = "MUI_INPUT_TRACE is a user-run stderr diagnostic"
+            )]
+            {
+                eprintln!("[mui-input] deliver {event:?}");
+            }
         }
         if matches!(&event, Event::Window(WindowEvent::WillClose)) {
             self.window.primary_pointer_down.set(false);
@@ -1018,7 +1158,7 @@ impl EventLoop {
 
     /// Hands a key event the handler ignored to the embed parent, so host
     /// shortcuts (transport, undo, ...) keep working while the editor has
-    /// focus. Ported from KURV (K26).
+    /// focus. Ported from a host plugin (K26).
     fn forward_key_event(&mut self, mut event: KeyPressEvent) {
         let Some(parent) = self.window.visibility_state.parent_id() else {
             return;
@@ -1057,6 +1197,73 @@ impl EventLoop {
 /// pointer passing over or scrolling leaves the host's keys alone.
 fn takes_focus(parented: bool, focused: bool, detail: u8) -> bool {
     parented && !focused && !(4..=7).contains(&detail)
+}
+
+fn trace_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MUI_INPUT_TRACE").is_some_and(|v| v != "0"))
+}
+
+/// `MUI_INPUT_TRACE=1`: the pointer and focus events X delivers, on stderr,
+/// so a user can show where their clicks go.
+#[expect(clippy::print_stderr, reason = "MUI_INPUT_TRACE is a user-run stderr diagnostic")]
+fn trace_input(window: u32, scale: f64, event: &XEvent) {
+    if !trace_on() {
+        return;
+    }
+    let what = match event {
+        XEvent::MotionNotify(e) => {
+            format!("motion to={:#x} at={},{}", e.event, e.event_x, e.event_y)
+        }
+        XEvent::EnterNotify(e) | XEvent::LeaveNotify(e) => format!(
+            "{} to={:#x} at={},{} mode={:?} detail={:?}",
+            if e.response_type & 0x7f == x11rb::protocol::xproto::ENTER_NOTIFY_EVENT {
+                "enter"
+            } else {
+                "leave"
+            },
+            e.event,
+            e.event_x,
+            e.event_y,
+            e.mode,
+            e.detail
+        ),
+        XEvent::ButtonPress(e) | XEvent::ButtonRelease(e) => format!(
+            "{} {} to={:#x} child={:#x} at={},{}",
+            if e.response_type & 0x7f == x11rb::protocol::xproto::BUTTON_PRESS_EVENT {
+                "press"
+            } else {
+                "release"
+            },
+            e.detail,
+            e.event,
+            e.child,
+            e.event_x,
+            e.event_y
+        ),
+        XEvent::FocusIn(e) | XEvent::FocusOut(e) => format!(
+            "{} to={:#x} mode={:?} detail={:?}",
+            if e.response_type & 0x7f == x11rb::protocol::xproto::FOCUS_IN_EVENT {
+                "focus-in"
+            } else {
+                "focus-out"
+            },
+            e.event,
+            e.mode,
+            e.detail
+        ),
+        _ => return,
+    };
+    eprintln!("[mui-input] window={window:#x} scale={scale} {what}");
+}
+
+/// A held-button bit for X button `detail`; wheel steps (4-7) hold nothing.
+fn button_bit(detail: u8) -> u32 {
+    if (4..=7).contains(&detail) {
+        0
+    } else {
+        1u32.checked_shl(u32::from(detail)).unwrap_or(0)
+    }
 }
 
 fn frame_deadline(
@@ -1118,6 +1325,14 @@ fn mode_refresh_hz(mode: &ModeInfo) -> Option<f64> {
 
 fn is_auto_repeat_pair(release: &KeyReleaseEvent, press: &KeyPressEvent) -> bool {
     release.detail == press.detail && release.time == press.time && release.event == press.event
+}
+
+fn rescale_physical_size(
+    current: PhysicalSize<u16>, old_scale: f64, new_scale: f64,
+) -> PhysicalSize<u16> {
+    let old_scale = if old_scale.is_finite() && old_scale > 0.0 { old_scale } else { 1.0 };
+    let new_scale = if new_scale.is_finite() && new_scale > 0.0 { new_scale } else { old_scale };
+    current.to_logical::<f64>(old_scale).to_physical(new_scale)
 }
 
 fn mouse_id(id: u8) -> MouseButton {
@@ -1206,5 +1421,23 @@ mod tests {
         assert_eq!(double, Some(50.0));
         assert_eq!(mode_refresh_hz(&mode(100, 1, 1, ModeFlag::INTERLACE)), Some(200.0));
         assert_eq!(mode_refresh_hz(&mode(100, 0, 0, ModeFlag::from(0u32))), None);
+    }
+
+    #[test]
+    fn suggest_scale_factor_rescales_from_previous_scale_without_compounding() {
+        use super::rescale_physical_size;
+        use crate::dpi::PhysicalSize;
+
+        // Logical 400x300 at 1.0 -> 2.0 becomes 800x600.
+        let s1 = rescale_physical_size(PhysicalSize::new(400, 300), 1.0, 2.0);
+        assert_eq!(s1, PhysicalSize::new(800, 600));
+        // Repeating 2.0 stays 800x600 instead of compounding to 1600x1200.
+        let s2 = rescale_physical_size(s1, 2.0, 2.0);
+        assert_eq!(s2, PhysicalSize::new(800, 600));
+        // Stepping 2.0 -> 1.5 becomes 600x450, then back to 1.0 returns to 400x300.
+        let s3 = rescale_physical_size(s2, 2.0, 1.5);
+        assert_eq!(s3, PhysicalSize::new(600, 450));
+        let s4 = rescale_physical_size(s3, 1.5, 1.0);
+        assert_eq!(s4, PhysicalSize::new(400, 300));
     }
 }

@@ -20,6 +20,9 @@ pub struct ScriptPlan {
     pub source_folder: Option<Text>,
     /// Absolute library folder, when known.
     pub library_folder: Option<Text>,
+    /// The folder of the library's resource container (`$GET_FOLDER_RC_DIR`);
+    /// none reads as an empty path, as the manual says.
+    pub rc_folder: Option<Text>,
     /// The installed sampler's factory data folder, when one was found.
     pub factory_folder: Option<Text>,
     /// Saved values written after `on init`, before `on persistence_changed`;
@@ -27,7 +30,8 @@ pub struct ScriptPlan {
     pub restore: Vec<(u32, i64)>,
     pub restore_texts: Vec<(u32, Text)>,
     pub controls: Controls,
-    pub engine_pars: EnginePars,
+    /// The module parameters its script names, and what each takes.
+    pub module_pars: EnginePars,
     /// The performance view the host prepared for it, by file stem: the
     /// one name `load_performance_view` loads.
     pub view: Option<Box<str>>,
@@ -43,27 +47,39 @@ pub struct ScriptPlan {
     pub warp_modes: Vec<Option<(contra_voice::Shape, contra_voice::Shaper)>>,
     /// The mod oscillator kind each [`EnginePar::ModOscKind`] value picks,
     /// by value.
-    pub mod_kinds: Vec<Option<contra_voice::ModKind>>,
+    pub mod_kinds: Vec<Option<contra_voice::ModOscKind>>,
     /// What each [`EnginePar::Knob`] sets, through the translator's law.
     pub knobs: Vec<(contra_ir::KnobTarget, contra_ir::Law)>,
+    /// Code in another language, run by its own machine instead of `program`.
+    pub foreign: Option<std::sync::Arc<dyn contra_vm::Foreign>>,
     /// Reads the array files the script names by path while it initialises.
     pub files: Option<std::sync::Arc<dyn crate::files::Files>>,
     /// The script's arrays: first cell, whether they are text cells, and
     /// name. An array file holds the name of the array it fills.
     pub arrays: Vec<(u32, bool, Box<str>)>,
+    /// The release of a note this script played runs its own release
+    /// callback, as a key-up would (KSP: `note_off` triggers `on release`);
+    /// otherwise only the slots after it see the release.
+    pub hears_own_releases: bool,
+    /// A key-up this script holds back still ends the notes it played for
+    /// the key's length (KSP `play_note(.., -1)`); otherwise they play on
+    /// until the script ends them (UVI `postEvent`).
+    pub held_release_ends_children: bool,
     /// MIDI controllers that move this script's controls.
     pub links: Vec<CcLink>,
 }
 
 impl ScriptPlan {
-    /// A prepared folder by script path kind.
+    /// A prepared folder by script path kind. Unset library/patch/factory/rc
+    /// folders answer an empty path.
     #[must_use]
     pub fn folder(&self, kind: i32) -> Option<Text> {
         match kind {
-            1 => self.library_folder,
-            2 => self.source_folder,
-            // No installation: scripts read an empty path, as the manual allows.
-            3 => Some(self.factory_folder.unwrap_or(Text::EMPTY)),
+            // `$GET_FOLDER_INSTALL_DIR` (0): installation root (same as factory dir when known).
+            0 | 3 => Some(self.factory_folder.unwrap_or(Text::EMPTY)),
+            1 => Some(self.library_folder.unwrap_or(Text::EMPTY)),
+            2 => Some(self.source_folder.unwrap_or(Text::EMPTY)),
+            4 => Some(self.rc_folder.unwrap_or(Text::EMPTY)),
             _ => None,
         }
     }
@@ -99,9 +115,14 @@ impl ScriptPlan {
             | EnginePar::ReverbNetwork
             | EnginePar::GainerGain
             | EnginePar::StereoWidth
-            | EnginePar::StereoPan => Holder::Slot,
-            EnginePar::EffectType | EnginePar::EffectSubtype => Holder::SlotKind,
-            EnginePar::LfoFade | EnginePar::LfoRetrigger | EnginePar::LfoUnit => Holder::Lfo,
+            | EnginePar::StereoPan
+            | EnginePar::Opaque(_) => Holder::Slot,
+            EnginePar::SlotKind | EnginePar::EffectSubtype => Holder::SlotKind,
+            EnginePar::LfoFade
+            | EnginePar::LfoRetrigger
+            | EnginePar::LfoUnit
+            | EnginePar::LfoDelayUnit
+            | EnginePar::LfoNormalize => Holder::Lfo,
             EnginePar::RouteDepth | EnginePar::RouteIntensity => Holder::Route,
             // An envelope's stages live on its modulator: a group without
             // one is a missing target, as for its bypass.
@@ -111,7 +132,36 @@ impl ScriptPlan {
             | EnginePar::Decay
             | EnginePar::Sustain
             | EnginePar::Release
-            | EnginePar::AttackCurve => Holder::Mod,
+            | EnginePar::AttackCurve
+            | EnginePar::EnvAhd
+            | EnginePar::AttackUnit
+            | EnginePar::HoldUnit
+            | EnginePar::DecayUnit
+            | EnginePar::ReleaseUnit
+            | EnginePar::Decay1Unit
+            | EnginePar::Decay2Unit
+            | EnginePar::Decay1
+            | EnginePar::BreakLevel
+            | EnginePar::Decay2
+            | EnginePar::DbdEasy
+            | EnginePar::FlexNumStages
+            | EnginePar::FlexOneshot
+            | EnginePar::FlexLoop
+            | EnginePar::FlexLoopStart
+            | EnginePar::FlexLoopEnd
+            | EnginePar::FlexStageTime
+            | EnginePar::FlexStageLevel
+            | EnginePar::FlexStageSlope
+            | EnginePar::StepSeqNumSteps
+            | EnginePar::StepSeqOneshot
+            | EnginePar::StepSeqStepValue
+            | EnginePar::GlideCoef
+            | EnginePar::GlideCoefUnit
+            | EnginePar::IntModType
+            | EnginePar::IntModSubtype
+            | EnginePar::FollowerAttack
+            | EnginePar::FollowerRelease
+            | EnginePar::FollowerGainBoost => Holder::Mod,
             EnginePar::Volume | EnginePar::Pan | EnginePar::Tune | EnginePar::OutputChannel => {
                 Holder::Level
             }
@@ -172,7 +222,17 @@ impl CcLink {
     }
 }
 
-pub use contra_script_ui::{Controls, LookPars};
+/// A controller that moves a foreign script's control `id` (see
+/// [`ir::KnobMod`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KnobModPlan {
+    pub slot: u8,
+    pub id: i32,
+    pub source: contra_ir::Source,
+    pub scale: bool,
+}
+
+pub use contra_script_ui::{Controls, LookPars, ParLaw, ParRead, ParWrite};
 
 /// Entry points; a missing callback lets events through unchanged.
 #[derive(Clone, Debug, Default)]
@@ -181,8 +241,16 @@ pub struct Callbacks {
     pub note: Option<u32>,
     pub release: Option<u32>,
     pub controller: Option<u32>,
+    /// `on rpn` and `on nrpn`, run when a data entry LSB (CC 38) arrives
+    /// after an RPN (CC 101/100) or NRPN (CC 99/98) address
+    /// (the rpn_audio probe).
+    pub rpn: Option<u32>,
+    pub nrpn: Option<u32>,
     /// `on poly_at`, run for each polyphonic aftertouch message.
     pub poly_at: Option<u32>,
+    /// `on note_controller` and `on midi_in`.
+    pub note_controller: Option<u32>,
+    pub midi_in: Option<u32>,
     pub persistence_changed: Option<u32>,
     pub listener: Option<u32>,
     pub pgs_changed: Option<u32>,
@@ -193,23 +261,8 @@ pub struct Callbacks {
     pub async_complete: Option<u32>,
     /// Every control by UI id, with its own `on ui_control` if it has one.
     pub ui_control: Vec<(i32, Option<u32>)>,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Controls;
-
-    #[test]
-    fn a_cell_finds_the_first_control_on_it() {
-        let c = Controls {
-            by_cell: vec![(3, 0), (7, 2), (9, 1)],
-            ..Controls::default()
-        };
-        assert_eq!(
-            [3, 7, 9, 4].map(|cell| c.of_cell(cell)),
-            [Some(0), Some(2), Some(1), None]
-        );
-    }
+    /// A front end's own widget moved ([`contra_vm::Machine::stage_widget`]).
+    pub widget: Option<u32>,
 }
 
 /// What recalling saved values (a preset of the loaded instrument) does to
@@ -243,4 +296,21 @@ impl Recall {
 pub struct Saved {
     pub ints: Vec<(u32, i64)>,
     pub texts: Vec<(u32, Text)>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Controls;
+
+    #[test]
+    fn a_cell_finds_the_first_control_on_it() {
+        let c = Controls {
+            by_cell: vec![(3, 0), (7, 2), (9, 1)],
+            ..Controls::default()
+        };
+        assert_eq!(
+            [3, 7, 9, 4].map(|cell| c.of_cell(cell)),
+            [Some(0), Some(2), Some(1), None]
+        );
+    }
 }

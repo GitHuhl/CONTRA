@@ -1,7 +1,8 @@
 //! Draws each instrument's Original view headless, the way the editor will,
 //! and says what it cost: first frame, settled, paint, idle, RAM. Saves the
 //! settled page as `<out>/<name>-<slot>.png`, and the face before any control
-//! moves as `<out>/<name>-<slot>-initial.png`. `UI_SHOTS_SCALE` sets the zoom.
+//! moves as `<out>/<name>-<slot>-initial.png`. `UI_SHOTS_SCALE` sets the zoom,
+//! `UI_SHOTS_LOOK=contra` the CONTRA look.
 //! With `--app`, the page is also drawn where the user meets it, inside an
 //! open part of the rack, and saved as `<out>/<name>-<slot>-app.png`.
 //! `cargo run --release -p ui-shots -- [--press <control>] [--app] <out dir> <instrument>...`
@@ -15,8 +16,8 @@ use contra_engine::Engine;
 use contra_host::ui::{Library, Live};
 use contra_stream::{Store, StoreConfig};
 use contra_ui::{Pictures, view};
-use contra_ui_model::{Kind, PageRef, WidgetRef};
-use mui::prelude::{Input, Size, Ui};
+use contra_ui_model::{Kind, PageRef, Presentation, WidgetRef};
+use morf::prelude::{Input, Size, Ui};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -79,7 +80,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }));
             let mut ui = contra_ui::ui();
             let frame = |ui: &mut Ui, pictures: &mut Pictures, live: &Live| {
-                let (el, built) = view::page(ui, 0, &live.tree, PageRef(0), pictures, (scale, &[]));
+                let (el, built) = view::page_as(
+                    ui,
+                    0,
+                    &live.tree,
+                    PageRef(0),
+                    pictures,
+                    (scale, &[]),
+                    look(),
+                );
                 ui.frame(
                     el,
                     Some(Size::new(f64::from(w), f64::from(h))),
@@ -233,6 +242,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 in_rack(&loaded.name, tree, pictures, &file)?;
             }
         }
+        // The slot the editor opens on: its choice between the pages above.
+        let shown = contra_host::view::View::of(&loaded.faces, &loaded.pages, &engine, Some(&path));
+        if let Some(view) = shown {
+            println!(
+                "{{\"name\":{:?},\"editor_slot\":{}}}",
+                loaded.name, view.slot
+            );
+        }
     }
     Ok(())
 }
@@ -252,7 +269,7 @@ fn in_rack(
             library: name.to_owned(),
             channel: 1,
             output: 1,
-            keys: (21, 108),
+            keys: vec![(21, 108)],
             face: Some(Face {
                 tree,
                 pictures,
@@ -323,7 +340,7 @@ fn shot(
     }));
     let mut ui = contra_ui::ui();
     let frame = |ui: &mut Ui, pictures: &mut Pictures| {
-        let (el, _) = view::page(ui, 0, tree, PageRef(0), pictures, (scale, &[]));
+        let (el, _) = view::page_as(ui, 0, tree, PageRef(0), pictures, (scale, &[]), look());
         ui.frame(
             el,
             Some(Size::new(f64::from(w), f64::from(h))),
@@ -397,6 +414,14 @@ fn controls(
 
 /// `UI_SHOTS_SCALE=<f>` draws pages at that zoom (1.5 matches the oracle's
 /// 150% Kontakt screenshots); 1 otherwise.
+/// `UI_SHOTS_LOOK=contra` draws the CONTRA look; anything else, Original.
+fn look() -> Presentation {
+    match std::env::var("UI_SHOTS_LOOK").as_deref() {
+        Ok("contra") => Presentation::Contra,
+        _ => Presentation::Original,
+    }
+}
+
 fn scale() -> f64 {
     std::env::var("UI_SHOTS_SCALE")
         .ok()
@@ -422,7 +447,7 @@ fn status(key: &str) -> u64 {
 
 fn paint(ui: &Ui, w: u16, h: u16) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let scene = ui.scene().ok_or("no scene")?;
-    Ok(mui_headless::Raster::new(w, h).draw(scene, 1.0)?)
+    Ok(morf_headless::Raster::new(w, h).draw(scene, 1.0)?)
 }
 
 fn save(
@@ -431,5 +456,5 @@ fn save(
     h: u16,
     rgba: &[u8],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    Ok(mui_headless::write_png(file, w.into(), h.into(), rgba)?)
+    Ok(morf_headless::write_png(file, w.into(), h.into(), rgba)?)
 }

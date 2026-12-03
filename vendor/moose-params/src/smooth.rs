@@ -1,7 +1,9 @@
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use crate::types::AtomicF64;
 
 /// Smoothing style for a parameter.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SmoothingStyle {
     None,
     /// Straight-line ramp over the given milliseconds: a constant
@@ -23,96 +25,72 @@ pub enum SmoothingStyle {
     Logarithmic(f64),
 }
 
-/// Per-parameter smoother. All methods take `&self` for interior
-/// mutability, enabling use through `Arc<Params>`.
+/// One parameter's smoothing ramp as plain data, stepped through `&mut self`.
 ///
-/// **Threading.** `current` is advanced by the audio thread via
-/// [`Self::next`] (a `Relaxed` load-modify-store) and jumped via
-/// [`Self::snap`] from whichever thread applies a value: the audio
-/// thread on reset / state restore, and the main thread on activate
-/// and on a host state load (`snap_smoothers` under `apply_params`).
-/// The `Relaxed` accesses can't tear, but a main-thread `snap` racing
-/// an audio-thread `next` can be lost - so a preset load may ramp
-/// toward the restored target over the next block instead of jumping
-/// to it. That's benign: the target itself is already published, so
-/// the value still converges within the smoothing window. `coeff` is
-/// read only by the audio thread; the main thread writes `sample_rate`
-/// and `coeff` via [`Self::set_sample_rate`], which computes the new
-/// coefficient locally from the supplied `sr` before storing - so a
-/// concurrent audio block sees either the old (`sample_rate`, `coeff`)
-/// pair or the new one, never a mid-update split. The stored
-/// `sample_rate` field is informational; it isn't read in the audio
-/// path, only by future writers as a freshness check.
+/// This is the smoothing rule itself. A processor owns one per smoothed
+/// value (usually through [`crate::ParamSmoother`]), so stepping it touches
+/// no shared memory. [`Smoother`] is the same rule behind atomics, for
+/// reads through a shared `&FloatParam`; both give the same values, bit for
+/// bit.
 ///
-/// **Linear ramp state.** `Linear` needs a *constant* per-sample
-/// increment to trace a straight line, but this smoother is handed the
-/// target afresh each call rather than owning it, so it caches the
-/// increment (`ramp_step`) and the target it was armed for
-/// (`ramp_target`). A step re-arms only when the incoming target differs
-/// from `ramp_target`, so a ramp spanning several blocks stays straight;
-/// `snap` / `set_sample_rate` store `NaN` into `ramp_target` to force a
-/// re-arm. These are touched only by the stepping methods (audio thread)
-/// and invalidated from the writer thread - a lost race just re-arms one
-/// step later, the same benign outcome as a lost `snap`.
-pub struct Smoother {
+/// **Linear ramp state.** `Linear` needs a *constant* per-sample increment
+/// to trace a straight line, but the target is handed in afresh on each
+/// call, so the increment (`ramp_step`) and the target it was armed for
+/// (`ramp_target`) are cached. A step re-arms only when the incoming target
+/// differs from `ramp_target`, so a ramp spanning several blocks stays
+/// straight; [`Self::snap`] and [`Self::set_sample_rate`] set `ramp_target`
+/// to `NaN` to force a re-arm.
+#[derive(Clone, Copy, Debug)]
+pub struct SmoothState {
     style: SmoothingStyle,
-    current: AtomicF64,
-    coeff: AtomicF64,
-    sample_rate: AtomicF64,
+    current: f64,
+    coeff: f64,
     /// Constant per-sample increment for the active `Linear` ramp.
-    ramp_step: AtomicF64,
+    ramp_step: f64,
     /// Target `ramp_step` was armed against; `NaN` forces a re-arm.
-    ramp_target: AtomicF64,
+    ramp_target: f64,
 }
 
-impl Smoother {
+impl SmoothState {
+    /// A ramp at rest on `0.0`, with coefficients for `sample_rate`.
     #[must_use]
-    pub fn new(style: SmoothingStyle) -> Self {
-        // Pre-compute the coefficient against a placeholder sample
-        // rate so unit tests that exercise `FloatParam` / `Smoother`
-        // directly (without calling `set_sample_rate` first) still
-        // produce non-zero output. The host re-runs this when it
-        // calls `set_sample_rate(sr)` at activate time.
-        let coeff = compute_coeff(style, 44100.0);
+    pub fn new(style: SmoothingStyle, sample_rate: f64) -> Self {
         Self {
             style,
-            current: AtomicF64::new(0.0),
-            coeff: AtomicF64::new(coeff),
-            sample_rate: AtomicF64::new(44100.0),
-            ramp_step: AtomicF64::new(0.0),
+            current: 0.0,
+            coeff: compute_coeff(style, sample_rate),
+            ramp_step: 0.0,
             // NaN so the first Linear step arms the ramp from live state.
-            ramp_target: AtomicF64::new(f64::NAN),
+            ramp_target: f64::NAN,
         }
     }
 
-    pub fn set_sample_rate(&self, sr: f64) {
-        // Compute coeff from the local `sr` (not from a re-loaded
-        // `self.sample_rate`) so the (sample_rate, coeff) pair the
-        // audio thread observes via `coeff` is always self-consistent -
-        // even if a second `set_sample_rate` from a different thread
-        // races. Order: stash the informational sample_rate first,
-        // then publish the audio-visible coeff last.
-        let new_coeff = compute_coeff(self.style, sr);
-        self.sample_rate.store(sr);
-        self.coeff.store(new_coeff);
-        // The coefficient (and thus the Linear step size) just changed;
-        // force the next step to re-arm the ramp against the new rate.
-        self.ramp_target.store(f64::NAN);
+    /// The smoothing style this ramp follows.
+    #[must_use]
+    pub fn style(&self) -> SmoothingStyle {
+        self.style
     }
 
-    /// Snap to a value immediately (used on reset/init).
-    pub fn snap(&self, value: f64) {
-        self.current.store(value);
-        // Jumping `current` invalidates any in-flight Linear ramp: the
-        // next step must re-arm from the new position, not keep the old
-        // increment (which was sized for a different start).
-        self.ramp_target.store(f64::NAN);
+    /// Re-derive the per-sample coefficient for `sample_rate`. Doesn't
+    /// allocate; safe on the audio thread (e.g. from `reset`).
+    pub fn set_sample_rate(&mut self, sample_rate: f64) {
+        self.coeff = compute_coeff(self.style, sample_rate);
+        // The Linear step size just changed: re-arm on the next step.
+        self.ramp_target = f64::NAN;
     }
 
-    /// Whether this smoother holds the target exactly, with no work left.
+    /// Jump to `value` with no ramp.
+    pub fn snap(&mut self, value: f64) {
+        self.current = value;
+        // The in-flight Linear increment was sized for another start.
+        self.ramp_target = f64::NAN;
+    }
+
+    /// Whether the ramp holds `target` exactly, with no work left.
     #[inline]
+    #[must_use]
     pub(crate) fn settled_at(&self, target: f64) -> bool {
-        self.current.load().to_bits() == target.to_bits()
+        self.current.to_bits() == target.to_bits()
     }
 
     /// Arm (or re-arm) the `Linear` ramp toward `target` and return its
@@ -122,230 +100,354 @@ impl Smoother {
     /// each sample (`coeff == 1/N`), where `start` is where the ramp
     /// began - *not* the shrinking `diff * coeff`, which decays
     /// geometrically and is indistinguishable from `Exponential`. The
-    /// increment is cached in `ramp_step` and reused until the target
-    /// changes (or `snap` / `set_sample_rate` store `NaN` into
-    /// `ramp_target`), so a ramp that spans several process blocks stays
-    /// straight and still lands on `target` in `N` samples total.
+    /// increment is reused until the target changes, so a ramp that spans
+    /// several process blocks stays straight and still lands on `target`
+    /// in `N` samples total.
     #[inline]
-    fn arm_linear_ramp(&self, target: f64, current: f64, coeff: f64) -> f64 {
+    fn arm_linear_ramp(&mut self, target: f64) -> f64 {
         // Exact compare on purpose: an unchanged target is bit-identical
-        // across calls, and a `NaN` armed target never matches, forcing
-        // the re-arm.
+        // across calls, and a `NaN` armed target never matches.
         #[allow(clippy::float_cmp)]
-        if self.ramp_target.load() == target {
-            self.ramp_step.load()
-        } else {
-            let step = (target - current) * coeff;
-            self.ramp_step.store(step);
-            self.ramp_target.store(target);
-            step
+        if self.ramp_target != target {
+            self.ramp_step = (target - self.current) * self.coeff;
+            self.ramp_target = target;
         }
+        self.ramp_step
     }
 
     /// Short-circuit for any advance that can't step normally. `None` means
-    /// proceed. Shared by `next` / `next_after` / `next_into` so every
-    /// advance path is NaN-safe, not just per-sample `next`. Returns
-    /// `Some(v)`:
-    /// - when `target` is non-finite: `v = current()`, and the accumulator
-    ///   is left untouched - the `Smoother` is public through the prelude,
-    ///   so an author can call `next()` with their own NaN/Inf, and letting
-    ///   it reach `current` would latch (or make the self-heal below
-    ///   re-latch it every sample);
+    /// proceed. Returns `Some(v)`:
+    /// - when `target` is non-finite: `v = current`, and the ramp is left
+    ///   untouched - an author can call `next()` with their own NaN/Inf, and
+    ///   letting it reach `current` would latch it;
     /// - else when `current` is non-finite: `v = target` after snapping to
     ///   it, self-healing a NaN/Inf that slipped in (e.g. a corrupt preset).
     ///   It would otherwise latch forever, since `NaN + coeff * (target -
-    ///   NaN)` stays NaN and every arm's comparisons are false against NaN.
+    ///   NaN)` stays NaN and every comparison is false against NaN.
     #[inline]
-    #[allow(clippy::cast_possible_truncation)]
-    fn advance_guard(&self, target: f64) -> Option<f32> {
+    fn advance_guard(&mut self, target: f64) -> Option<f64> {
         if !target.is_finite() {
-            return Some(self.current());
+            return Some(self.current);
         }
-        if !self.current.load().is_finite() {
+        if !self.current.is_finite() {
             self.snap(target);
-            return Some(target as f32);
+            return Some(target);
         }
         None
     }
 
-    /// Get next smoothed value, advancing one sample.
-    // Smoothed param values stay in `[-1e10, 1e10]`; f32 precision
-    // is enough for the per-sample DSP path.
-    #[allow(clippy::cast_possible_truncation)]
+    /// The one stepping rule every advance path shares, so `next`,
+    /// `next_after` and `next_into` (f32 and f64) agree bit for bit:
+    /// step `n` samples toward `target`, calling `emit(i, value)` for each,
+    /// and land exactly on `target` once the remaining distance is below
+    /// f32 resolution (after every sample, so a per-sample caller and a
+    /// block caller snap on the same sample).
     #[inline]
-    pub fn next(&self, target: f64) -> f32 {
+    fn advance(&mut self, target: f64, n: usize, mut emit: impl FnMut(usize, f64)) -> f64 {
         if let Some(v) = self.advance_guard(target) {
+            (0..n).for_each(|i| emit(i, v));
             return v;
         }
-        let current = self.current.load();
-        let coeff = self.coeff.load();
-
-        let new_current = match self.style {
-            SmoothingStyle::None => target,
-            SmoothingStyle::Linear(_) => {
-                // Scale the snap threshold to the value magnitude so
-                // very-small-range params don't snap prematurely and
-                // very-large-range params (e.g. 20 kHz cutoffs) don't
-                // burn cycles on differences they can't perceive.
-                // Floor at 1e-8 for targets near zero.
-                let threshold = (target.abs() * 1e-6).max(1e-8);
-                let step = self.arm_linear_ramp(target, current, coeff);
-                linear_advance(current, target, step, threshold)
-            }
-            SmoothingStyle::Exponential(_) => current + coeff * (target - current),
-            // One-pole exponential in the log domain: equivalent to
-            // `current *= (target / current)^coeff`. Undefined for a
-            // non-positive endpoint, so snap there.
-            SmoothingStyle::Logarithmic(_) => {
-                if current <= 0.0 || target <= 0.0 {
-                    target
-                } else {
-                    (current.ln() + coeff * (target.ln() - current.ln())).exp()
-                }
-            }
+        if self.settled_at(target) {
+            (0..n).for_each(|i| emit(i, target));
+            return target;
+        }
+        let coeff = self.coeff;
+        // Linear: scale the convergence threshold to the value magnitude
+        // so very-small-range params don't snap prematurely and very
+        // large ones (20 kHz cutoffs) don't step through differences
+        // nobody hears. Floor at 1e-8 for targets near zero.
+        let threshold = (target.abs() * 1e-6).max(1e-8);
+        let step = if matches!(self.style, SmoothingStyle::Linear(_)) {
+            self.arm_linear_ramp(target)
+        } else {
+            0.0
         };
+        // One-pole ramps otherwise approach forever: once the difference
+        // is below f32 resolution, land on the exact target so later
+        // blocks take the settled path above.
+        let land = (target.abs() * 1e-7).max(1e-12);
+        let mut current = self.current;
+        for i in 0..n {
+            current = match self.style {
+                SmoothingStyle::None => target,
+                SmoothingStyle::Linear(_) => linear_advance(current, target, step, threshold),
+                SmoothingStyle::Exponential(_) => current + coeff * (target - current),
+                // One-pole in the log domain: `current *= (target /
+                // current)^coeff`. Undefined for a non-positive endpoint,
+                // so snap there.
+                SmoothingStyle::Logarithmic(_) => {
+                    if current <= 0.0 || target <= 0.0 {
+                        target
+                    } else {
+                        (current.ln() + coeff * (target.ln() - current.ln())).exp()
+                    }
+                }
+            };
+            if (target - current).abs() <= land {
+                current = target;
+            }
+            emit(i, current);
+            // Landed: every later step returns `target` exactly (the land
+            // rule catches the log path's `exp(ln(target))` rounding).
+            if current.to_bits() == target.to_bits() {
+                (i + 1..n).for_each(|j| emit(j, target));
+                break;
+            }
+        }
+        self.current = current;
+        current
+    }
 
-        self.current.store(new_current);
-        new_current as f32
+    /// Next smoothed value, advancing one sample.
+    // Smoothed param values stay in `[-1e10, 1e10]`; f32 precision
+    // is enough for the per-sample DSP path. `next_f64` keeps f64.
+    #[allow(clippy::cast_possible_truncation)]
+    #[inline]
+    pub fn next(&mut self, target: f64) -> f32 {
+        self.next_f64(target) as f32
+    }
+
+    /// [`Self::next`] at `f64`, with no `f32` rounding anywhere.
+    #[inline]
+    pub fn next_f64(&mut self, target: f64) -> f64 {
+        self.advance(target, 1, |_, _| {})
+    }
+
+    /// Advance by `n_samples` in one call, returning only the final
+    /// value: exactly what `n_samples` calls to [`Self::next`] return
+    /// last. For block-rate consumers (gates, mode switches).
+    #[allow(clippy::cast_possible_truncation)]
+    #[inline]
+    pub fn next_after(&mut self, target: f64, n_samples: usize) -> f32 {
+        self.next_after_f64(target, n_samples) as f32
+    }
+
+    /// [`Self::next_after`] at `f64`.
+    #[inline]
+    pub fn next_after_f64(&mut self, target: f64, n_samples: usize) -> f64 {
+        if n_samples == 0 {
+            return self.current;
+        }
+        self.advance(target, n_samples, |_, _| {})
+    }
+
+    /// Advance by `out.len()` samples, writing each value: the values
+    /// `out.len()` calls to [`Self::next`] would return.
+    #[allow(clippy::cast_possible_truncation)]
+    #[inline]
+    pub fn next_into(&mut self, target: f64, out: &mut [f32]) {
+        self.advance(target, out.len(), |i, v| out[i] = v as f32);
+    }
+
+    /// [`Self::next_into`] at `f64`.
+    #[inline]
+    pub fn next_into_f64(&mut self, target: f64, out: &mut [f64]) {
+        self.advance(target, out.len(), |i, v| out[i] = v);
     }
 
     /// Current smoothed value without advancing.
-    // See `next` for why narrowing to f32 here is invisible.
+    #[allow(clippy::cast_possible_truncation)]
+    #[inline]
+    #[must_use]
+    pub fn current(&self) -> f32 {
+        self.current as f32
+    }
+
+    /// [`Self::current`] at `f64`.
+    #[inline]
+    #[must_use]
+    pub fn current_f64(&self) -> f64 {
+        self.current
+    }
+
+    /// True when further smoothing toward `target` would be a no-op.
+    ///
+    /// `SmoothingStyle::None` always returns `true`. For `Linear` /
+    /// `Exponential`, the comparison uses the convergence threshold
+    /// `(target.abs() * 1e-6).max(1e-8)`. `Logarithmic` converges on a
+    /// ratio: `|ln(current) - ln(target)| < 1e-6`, falling back to the
+    /// linear threshold for a non-positive endpoint, which steps snap.
+    #[inline]
+    #[must_use]
+    pub fn is_converged(&self, target: f64) -> bool {
+        converged(self.style, self.current, target)
+    }
+}
+
+/// [`SmoothState::is_converged`] on loose values, shared with [`Smoother`].
+#[inline]
+fn converged(style: SmoothingStyle, current: f64, target: f64) -> bool {
+    let linear_converged = || {
+        let threshold = (target.abs() * 1e-6).max(1e-8);
+        (target - current).abs() < threshold
+    };
+    match style {
+        SmoothingStyle::None => true,
+        SmoothingStyle::Linear(_) | SmoothingStyle::Exponential(_) => linear_converged(),
+        SmoothingStyle::Logarithmic(_) => {
+            if current > 0.0 && target > 0.0 {
+                (current.ln() - target.ln()).abs() < 1e-6
+            } else {
+                linear_converged()
+            }
+        }
+    }
+}
+
+/// [`SmoothState`] behind atomics, for smoothed reads through a shared
+/// `&FloatParam` (the prelude's `read` / `read_into` / `read_after`).
+///
+/// Prefer [`crate::ParamSmoother`] in new code: it keeps this state in the
+/// processor as plain data. Here every advance loads the state from
+/// atomics, steps a [`SmoothState`] copy, and stores it back, so the
+/// values match `ParamSmoother`'s bit for bit; the cost is one atomic
+/// load/store set per call, which the block paths amortize.
+///
+/// **Threading.** The audio thread advances it; [`Self::snap`] jumps it
+/// from whichever thread applies a value (audio thread on reset / state
+/// restore, main thread on activate and host state load). A main-thread
+/// `snap` racing an audio-thread advance can be lost, so a preset load may
+/// ramp toward the restored target over the next block instead of
+/// jumping. That's benign: the target is already published.
+pub struct Smoother {
+    style: SmoothingStyle,
+    current: AtomicF64,
+    coeff: AtomicF64,
+    sample_rate: AtomicF64,
+    ramp_step: AtomicF64,
+    ramp_target: AtomicF64,
+    /// Bumped by every [`Self::snap`], so a [`crate::ParamSmoother`]
+    /// reading the same param knows to jump too.
+    snap_generation: AtomicU32,
+}
+
+impl Smoother {
+    #[must_use]
+    pub fn new(style: SmoothingStyle) -> Self {
+        // A placeholder sample rate keeps tests that never call
+        // `set_sample_rate` producing output; the host sets the real one
+        // at activate.
+        let state = SmoothState::new(style, 44_100.0);
+        Self {
+            style,
+            current: AtomicF64::new(state.current),
+            coeff: AtomicF64::new(state.coeff),
+            sample_rate: AtomicF64::new(44_100.0),
+            ramp_step: AtomicF64::new(state.ramp_step),
+            ramp_target: AtomicF64::new(state.ramp_target),
+            snap_generation: AtomicU32::new(0),
+        }
+    }
+
+    pub fn set_sample_rate(&self, sr: f64) {
+        // Compute from the local `sr` and publish `coeff` once, so a
+        // concurrent block sees the old coefficient or the new one.
+        self.sample_rate.store(sr);
+        self.coeff.store(compute_coeff(self.style, sr));
+        self.ramp_target.store(f64::NAN);
+    }
+
+    /// Snap to a value immediately (used on reset/init and state loads).
+    pub fn snap(&self, value: f64) {
+        self.current.store(value);
+        self.ramp_target.store(f64::NAN);
+        self.snap_generation.fetch_add(1, Ordering::Release);
+    }
+
+    /// How many times [`Self::snap`] has run. A processor-owned smoother
+    /// compares it with the last value it saw to follow host jumps.
+    #[inline]
+    #[must_use]
+    pub fn snap_generation(&self) -> u32 {
+        self.snap_generation.load(Ordering::Acquire)
+    }
+
+    /// The smoothing style.
+    #[must_use]
+    pub fn style(&self) -> SmoothingStyle {
+        self.style
+    }
+
+    /// Whether this smoother holds the target exactly, with no work left.
+    #[inline]
+    pub(crate) fn settled_at(&self, target: f64) -> bool {
+        self.current.load().to_bits() == target.to_bits()
+    }
+
+    #[inline]
+    fn load(&self) -> SmoothState {
+        SmoothState {
+            style: self.style,
+            current: self.current.load(),
+            coeff: self.coeff.load(),
+            ramp_step: self.ramp_step.load(),
+            ramp_target: self.ramp_target.load(),
+        }
+    }
+
+    #[inline]
+    fn store(&self, state: &SmoothState) {
+        self.current.store(state.current);
+        self.ramp_step.store(state.ramp_step);
+        self.ramp_target.store(state.ramp_target);
+    }
+
+    /// Step a plain copy and publish the result.
+    #[inline]
+    fn step<R>(&self, f: impl FnOnce(&mut SmoothState) -> R) -> R {
+        let mut state = self.load();
+        let r = f(&mut state);
+        self.store(&state);
+        r
+    }
+
+    /// See [`SmoothState::next`].
+    #[inline]
+    pub fn next(&self, target: f64) -> f32 {
+        self.step(|s| s.next(target))
+    }
+
+    /// See [`SmoothState::next_f64`].
+    #[inline]
+    pub fn next_f64(&self, target: f64) -> f64 {
+        self.step(|s| s.next_f64(target))
+    }
+
+    /// See [`SmoothState::current`].
     #[allow(clippy::cast_possible_truncation)]
     #[inline]
     pub fn current(&self) -> f32 {
         self.current.load() as f32
     }
 
-    /// True when the smoother's internal state matches `target`
-    /// closely enough that further smoothing would be a no-op.
-    ///
-    /// `SmoothingStyle::None` always returns `true`. For `Linear`
-    /// / `Exponential`, the comparison uses the same snap threshold
-    /// `next()` applies: `(target.abs() * 1e-6).max(1e-8)`.
-    /// Exponential smoothing asymptotes but never lands exactly
-    /// on `target`; the threshold gates "close enough that any
-    /// further step is denormal-territory".
-    ///
-    /// `Logarithmic` is multiplicative, so it converges on a *ratio*:
-    /// the log-domain distance `|ln(current) - ln(target)|` against the
-    /// same `1e-6` relative tolerance (equivalent to the linear check
-    /// near convergence, but in the spirit of the log-domain step). It
-    /// falls back to the linear threshold for a non-positive endpoint,
-    /// which `next()` snaps rather than steps.
-    ///
-    /// Costs one atomic load. Plugin authors typically reach this
-    /// through [`crate::types::FloatParam::is_smoothing`] which
-    /// loads the target and inverts the answer.
+    /// See [`SmoothState::is_converged`]. Costs one atomic load.
     #[inline]
     #[must_use]
     pub fn is_converged(&self, target: f64) -> bool {
-        let current = self.current.load();
-        let linear_converged = || {
-            let threshold = (target.abs() * 1e-6).max(1e-8);
-            (target - current).abs() < threshold
-        };
-        match self.style {
-            SmoothingStyle::None => true,
-            SmoothingStyle::Linear(_) | SmoothingStyle::Exponential(_) => linear_converged(),
-            SmoothingStyle::Logarithmic(_) => {
-                if current > 0.0 && target > 0.0 {
-                    (current.ln() - target.ln()).abs() < 1e-6
-                } else {
-                    linear_converged()
-                }
-            }
-        }
+        converged(self.style, self.current.load(), target)
     }
 
-    /// Advance the smoother by `n_samples` samples in one call,
-    /// returning only the final value. Use for **block-rate**
-    /// consumers (hard gates, mode switches, anything that needs a
-    /// single smoothed value per audio block) where the intermediate
-    /// envelope from [`Self::next_block`] is wasted work.
-    ///
-    /// One atomic load and one atomic store regardless of
-    /// `n_samples`. For `Exponential`, uses the closed-form
-    /// `current + (target - current) * (1 - (1 - coeff)^N)` (one
-    /// `powf` per call) instead of looping; for `Linear`, loops
-    /// because the snap-when-close-enough check breaks any clean
-    /// closed form.
-    ///
-    /// Semantics match `next` step-for-step: equivalent to calling
-    /// `next(target)` `n_samples` times and returning the last
-    /// result, but without paying per-sample atomic costs.
-    // Smoother state stays in `[-1e10, 1e10]`; the f32 narrowing
-    // matches `next` / `next_block`.
-    #[allow(clippy::cast_possible_truncation)]
-    #[allow(clippy::cast_precision_loss)]
+    /// See [`SmoothState::current_f64`].
+    #[inline]
+    #[must_use]
+    pub fn current_f64(&self) -> f64 {
+        self.current.load()
+    }
+
+    /// See [`SmoothState::next_after`].
     #[inline]
     pub fn next_after(&self, target: f64, n_samples: usize) -> f32 {
-        if n_samples == 0 {
-            return self.current.load() as f32;
-        }
-        if let Some(v) = self.advance_guard(target) {
-            return v;
-        }
-
-        let mut current = self.current.load();
-        let coeff = self.coeff.load();
-
-        match self.style {
-            SmoothingStyle::None => {
-                current = target;
-            }
-            SmoothingStyle::Linear(_) => {
-                // Same per-step math as `next_block`: a constant increment
-                // (armed once, since the target is fixed across the call)
-                // added each sample, snapping on the final step. Looped
-                // because the snap check wrecks any closed-form derivation.
-                let threshold = (target.abs() * 1e-6).max(1e-8);
-                let step = self.arm_linear_ramp(target, current, coeff);
-                for _ in 0..n_samples {
-                    current = linear_advance(current, target, step, threshold);
-                }
-            }
-            SmoothingStyle::Exponential(_) => {
-                // Closed form: N iterations of `current += coeff *
-                // (target - current)` converge to
-                // `target + (current - target) * (1 - coeff)^N`.
-                let decay = (1.0 - coeff).powf(n_samples as f64);
-                current = target + (current - target) * decay;
-            }
-            SmoothingStyle::Logarithmic(_) => {
-                if current <= 0.0 || target <= 0.0 {
-                    current = target;
-                } else {
-                    // Closed form of the log-domain one-pole, mirroring
-                    // the `Exponential` arm above in log space.
-                    let decay = (1.0 - coeff).powf(n_samples as f64);
-                    let log_target = target.ln();
-                    current = (log_target + (current.ln() - log_target) * decay).exp();
-                }
-            }
-        }
-
-        self.current.store(current);
-        current as f32
+        self.step(|s| s.next_after(target, n_samples))
     }
 
-    /// Advance the smoother by `N` samples in one call, returning the
-    /// intermediate per-sample values as a stack-allocated array.
-    ///
-    /// Issues exactly **one** atomic load and **one** atomic store
-    /// against `current`, regardless of `N`. The inner stepping runs
-    /// in a register-resident loop the optimizer can unroll and (for
-    /// `Exponential` / `None`) vectorize. Compare with [`Self::next`]
-    /// which costs one load + one store *per sample* and therefore
-    /// forces the compiler to keep `current` in memory across
-    /// iterations.
-    ///
-    /// Semantics match `next` step-for-step: the i-th element of the
-    /// returned array is what `next(target)` would have produced if
-    /// called for the i-th time in sequence.
-    // Smoother state stays in `[-1e10, 1e10]`; the f32 narrowing
-    // matches the per-sample `next()` contract.
-    #[allow(clippy::cast_possible_truncation)]
+    /// See [`SmoothState::next_after_f64`].
+    #[inline]
+    pub fn next_after_f64(&self, target: f64, n_samples: usize) -> f64 {
+        self.step(|s| s.next_after_f64(target, n_samples))
+    }
+
+    /// Advance by `N` samples, returning each value in a stack array.
     #[inline]
     pub fn next_block<const N: usize>(&self, target: f64) -> [f32; N] {
         let mut out = [0.0_f32; N];
@@ -353,80 +455,16 @@ impl Smoother {
         out
     }
 
-    /// Advance the smoother by `out.len()` samples in one call,
-    /// writing each intermediate value to `out`. Slice-based variant
-    /// of [`Self::next_block`] - same single-atomic-pair amortization,
-    /// runtime length. Use this when the chunk size depends on
-    /// `process()`'s actual block (the common case for plugins
-    /// chunking the host's buffer into a `MAX_BLOCK` ladder); the
-    /// const-generic `next_block::<N>` always advances by `N` even
-    /// when the caller only consumes a shorter prefix.
-    #[allow(clippy::cast_possible_truncation)]
+    /// See [`SmoothState::next_into`].
     #[inline]
     pub fn next_into(&self, target: f64, out: &mut [f32]) {
-        if let Some(v) = self.advance_guard(target) {
-            out.fill(v);
-            return;
-        }
-        let mut current = self.current.load();
-        if current.to_bits() == target.to_bits() {
-            out.fill(target as f32);
-            return;
-        }
-        let coeff = self.coeff.load();
+        self.step(|s| s.next_into(target, out));
+    }
 
-        match self.style {
-            SmoothingStyle::None => {
-                // Snap immediately; every output is `target`.
-                out.fill(target as f32);
-                current = target;
-            }
-            SmoothingStyle::Linear(_) => {
-                // Threshold matches `next()`'s per-step floor. Armed once
-                // (target is fixed across the block), then a constant
-                // increment per sample - a straight line, not the geometric
-                // decay a re-derived `diff * coeff` would trace.
-                let threshold = (target.abs() * 1e-6).max(1e-8);
-                let step = self.arm_linear_ramp(target, current, coeff);
-                for slot in out.iter_mut() {
-                    current = linear_advance(current, target, step, threshold);
-                    *slot = current as f32;
-                }
-            }
-            SmoothingStyle::Exponential(_) => {
-                // Standard one-pole exponential. `current` is a local
-                // (no atomic), so LLVM keeps it in a register and the
-                // body auto-vectorizes for large enough slices.
-                for slot in out.iter_mut() {
-                    current += coeff * (target - current);
-                    *slot = current as f32;
-                }
-            }
-            SmoothingStyle::Logarithmic(_) => {
-                if current <= 0.0 || target <= 0.0 {
-                    out.fill(target as f32);
-                    current = target;
-                } else {
-                    // Step the one-pole in log space, exponentiating each
-                    // sample back to the linear value the DSP consumes.
-                    let log_target = target.ln();
-                    let mut log_current = current.ln();
-                    for slot in out.iter_mut() {
-                        log_current += coeff * (log_target - log_current);
-                        current = log_current.exp();
-                        *slot = current as f32;
-                    }
-                }
-            }
-        }
-
-        // One-pole ramps otherwise approach forever. Once their remaining
-        // difference is below f32 resolution, land on the exact target so
-        // later blocks can use the constant path.
-        if (target - current).abs() <= (target.abs() * 1e-7).max(1e-12) {
-            current = target;
-        }
-        self.current.store(current);
+    /// See [`SmoothState::next_into_f64`].
+    #[inline]
+    pub fn next_into_f64(&self, target: f64, out: &mut [f64]) {
+        self.step(|s| s.next_into_f64(target, out));
     }
 }
 
@@ -799,5 +837,156 @@ mod tests {
 
         assert_eq!(s.next_after(f64::INFINITY, 64), 0.5);
         assert!(s.current().is_finite(), "accumulator stays finite");
+    }
+
+    /// `next`, `next_into` and `next_after` (f32 and f64) step the same
+    /// rule: driven through the same targets in different block shapes,
+    /// they produce identical bits on every sample (finding 7).
+    /// The processor-owned `SmoothState` and the shared atomic `Smoother`
+    /// step the same rule: every path agrees bit for bit across styles,
+    /// block shapes, changing targets and a mid-run snap.
+    #[test]
+    fn owned_state_matches_the_atomic_smoother_bit_for_bit() {
+        let styles = [
+            SmoothingStyle::None,
+            SmoothingStyle::Linear(20.0),
+            SmoothingStyle::Exponential(20.0),
+            SmoothingStyle::Logarithmic(20.0),
+        ];
+        #[cfg(not(miri))]
+        let blocks = [1_usize, 7, 64, 3, 512, 1, 128, 1000, 33, 2048];
+        #[cfg(miri)]
+        let blocks = [1_usize, 7, 16, 3, 32, 1, 16, 24, 9, 64];
+        for style in styles {
+            let shared = Smoother::new(style);
+            shared.set_sample_rate(48_000.0);
+            shared.snap(100.0);
+            let mut owned = SmoothState::new(style, 48_000.0);
+            owned.snap(100.0);
+            for (k, &n) in blocks.iter().enumerate() {
+                let target = [2_000.0, 0.5, 18_000.0, 440.0][k % 4];
+                if k == 5 {
+                    shared.snap(7.0);
+                    owned.snap(7.0);
+                }
+                let (mut a, mut b) = (vec![0.0_f32; n], vec![0.0_f32; n]);
+                match k % 3 {
+                    0 => {
+                        shared.next_into(target, &mut a);
+                        owned.next_into(target, &mut b);
+                    }
+                    1 => {
+                        for i in 0..n {
+                            a[i] = shared.next(target);
+                            b[i] = owned.next(target);
+                        }
+                    }
+                    _ => {
+                        a[n - 1] = shared.next_after(target, n);
+                        b[n - 1] = owned.next_after(target, n);
+                    }
+                }
+                assert_smooth_slice_f32(&a, &b, &format!("{style:?} block {k}"));
+                assert_smooth_f64(
+                    shared.current_f64(),
+                    owned.current_f64(),
+                    &format!("{style:?} block {k} current"),
+                );
+            }
+        }
+    }
+
+    #[cfg(not(miri))]
+    fn assert_smooth_f32(left: f32, right: f32, ctx: &str) {
+        assert_eq!(left.to_bits(), right.to_bits(), "{ctx}");
+    }
+
+    #[cfg(miri)]
+    fn assert_smooth_f32(left: f32, right: f32, ctx: &str) {
+        // Miri adds small non-deterministic ULP perturbations to transcendental
+        // ops (`exp`/`ln`) across calls; allow a tight relative tolerance there
+        // while keeping bit-exact checks on native targets.
+        let tol = 1e-5 * left.abs().max(right.abs()).max(1.0);
+        assert!(
+            (left - right).abs() <= tol,
+            "{ctx}: left={left} right={right} diff={}",
+            (left - right).abs()
+        );
+    }
+
+    #[cfg(not(miri))]
+    fn assert_smooth_f64(left: f64, right: f64, ctx: &str) {
+        assert_eq!(left.to_bits(), right.to_bits(), "{ctx}");
+    }
+
+    #[cfg(miri)]
+    fn assert_smooth_f64(left: f64, right: f64, ctx: &str) {
+        let tol = 1e-9 * left.abs().max(right.abs()).max(1.0);
+        assert!(
+            (left - right).abs() <= tol,
+            "{ctx}: left={left} right={right} diff={}",
+            (left - right).abs()
+        );
+    }
+
+    fn assert_smooth_slice_f32(left: &[f32], right: &[f32], ctx: &str) {
+        assert_eq!(left.len(), right.len(), "{ctx}");
+        for (i, (&a, &b)) in left.iter().zip(right.iter()).enumerate() {
+            assert_smooth_f32(a, b, &format!("{ctx} sample {i}"));
+        }
+    }
+
+    #[test]
+    fn every_advance_path_matches_next_bit_for_bit() {
+        let styles = [
+            SmoothingStyle::None,
+            SmoothingStyle::Linear(20.0),
+            SmoothingStyle::Exponential(20.0),
+            SmoothingStyle::Logarithmic(20.0),
+        ];
+        #[cfg(not(miri))]
+        let blocks = [1_usize, 7, 64, 3, 512, 1, 128, 1000, 33, 2048];
+        #[cfg(miri)]
+        let blocks = [1_usize, 7, 16, 3, 32, 1, 16, 24, 9, 64];
+        for style in styles {
+            let mk = || {
+                let s = Smoother::new(style);
+                s.set_sample_rate(48_000.0);
+                s.snap(100.0);
+                s
+            };
+            let (per_sample, into, into64, after, after64) = (mk(), mk(), mk(), mk(), mk());
+            for (k, &n) in blocks.iter().enumerate() {
+                let target = [2_000.0, 0.5, 18_000.0, 440.0][k % 4];
+                let expect: Vec<f64> = (0..n).map(|_| per_sample.next_f64(target)).collect();
+                let mut got = vec![0.0_f32; n];
+                into.next_into(target, &mut got);
+                let mut got64 = vec![0.0_f64; n];
+                into64.next_into_f64(target, &mut got64);
+                for i in 0..n {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let e32 = expect[i] as f32;
+                    assert_smooth_f32(got[i], e32, &format!("{style:?} block {k} sample {i}"));
+                    assert_smooth_f64(
+                        got64[i],
+                        expect[i],
+                        &format!("{style:?} block {k} sample {i}"),
+                    );
+                }
+                let last = expect[n - 1];
+                #[allow(clippy::cast_possible_truncation)]
+                let last32 = last as f32;
+                assert_smooth_f32(
+                    after.next_after(target, n),
+                    last32,
+                    &format!("{style:?} block {k}"),
+                );
+                assert_smooth_f64(
+                    after64.next_after_f64(target, n),
+                    last,
+                    &format!("{style:?} block {k}"),
+                );
+            }
+        }
     }
 }

@@ -3,8 +3,8 @@
 //! its wet amount; its band state passes a soft knee in the loop. The output
 //! is normalised by the stages' resonant peaks and glides to its gain.
 //! Stage 0's corner and resonance follow a control clock: every 32 frames
-//! they move 0.015 of the way to their settings (Kontakt 8's
-//! `FUN_140aea690`, about 44 ms at 48 kHz), so a sweep does not zipper.
+//! they move 0.015 of the way to their settings (the reference
+//! [ref], about 44 ms at 48 kHz), so a sweep does not zipper.
 
 /// One stage: q (damping `2 − 2q`), the highest integrator gain it runs at,
 /// its resonant peak at full wet, morph (0 low, 0.5 band, 1 high) and wet.
@@ -36,8 +36,6 @@ struct Coefficients {
     wet: f32,
 }
 
-/// The knee on each stage's band state: `(a − c·|s|)·s`, `s` within ±4.
-const KNEE: (f32, f32) = (0.06, 0.0075);
 /// The output gain's glide, per second.
 const GLIDE: f32 = 20.0;
 
@@ -48,10 +46,7 @@ const STEP: f32 = 0.015;
 /// 111 semitones, in octaves, and of the resonance knob's flatter q slope.
 const STILL: (f32, f32) = (1e-4 * 111.0 / 12.0, 1e-4 * 0.66);
 
-/// Zero for a denormal-range state, so a decaying tail stays cheap.
-fn flush(v: f32) -> f32 {
-    if v.abs() < 1e-20 { 0.0 } else { v }
-}
+use contra_dsp_core::flush_f32 as flush;
 
 /// A stereo cascade with its stage states and output glide.
 #[derive(Clone, Debug, PartialEq)]
@@ -60,6 +55,9 @@ pub struct Cascade {
     target: CascadeSettings,
     /// Stage 0 as the clock has it: octaves above 1 Hz, q, limit, peak.
     now: [f32; 4],
+    /// Cached target `[octave, q, limit, peak]` so settled blocks skip `log2()` and 32-frame chunking.
+    goal: [f32; 4],
+    clock_moving: bool,
     /// Frames to the next tick.
     left: u32,
     gain: f32,
@@ -74,10 +72,13 @@ impl Cascade {
     /// At `settings` from the start (the gain does not glide in).
     #[must_use]
     pub fn new(settings: CascadeSettings, rate: u32) -> Self {
+        let goal = start(&settings);
         let mut c = Self {
             stages: [Coefficients::default(); 3],
             target: settings,
-            now: start(&settings),
+            now: goal,
+            goal,
+            clock_moving: false,
             left: 0,
             gain: 0.0,
             glide: GLIDE / rate.max(1) as f32,
@@ -96,25 +97,29 @@ impl Cascade {
     pub fn set(&mut self, s: CascadeSettings) {
         if s != self.target {
             self.target = s;
+            self.goal = start(&s);
+            self.clock_moving = (self.goal[0] - self.now[0]).abs() > STILL.0
+                || (self.goal[1] - self.now[1]).abs() > STILL.1;
             self.retune();
         }
     }
 
     /// One clock tick.
     fn tick(&mut self) {
-        let [octave, q, ..] = start(&self.target);
+        let [octave, q, ..] = self.goal;
         let mut moved = false;
         if (octave - self.now[0]).abs() > STILL.0 {
             self.now[0] += (octave - self.now[0]) * STEP;
             moved = true;
         }
         if (q - self.now[1]).abs() > STILL.1 {
-            let to = start(&self.target);
-            for (now, to) in self.now.iter_mut().zip(to).skip(1) {
+            for (now, to) in self.now.iter_mut().zip(self.goal).skip(1) {
                 *now += (to - *now) * STEP;
             }
             moved = true;
         }
+        self.clock_moving =
+            (octave - self.now[0]).abs() > STILL.0 || (q - self.now[1]).abs() > STILL.1;
         if moved {
             self.retune();
         }
@@ -169,10 +174,19 @@ impl Cascade {
 
     /// Filters `io` in place.
     pub fn process(&mut self, mut io: &mut [[f32; 2]]) {
+        if !self.clock_moving {
+            self.run(io);
+            return;
+        }
         while !io.is_empty() {
             if self.left == 0 {
                 self.left = TICK;
                 self.tick();
+                if !self.clock_moving {
+                    self.run(io);
+                    self.left = self.left.saturating_sub(io.len() as u32);
+                    return;
+                }
             }
             let n = io.len().min(self.left as usize);
             let (chunk, rest) = io.split_at_mut(n);
@@ -183,24 +197,42 @@ impl Cascade {
     }
 
     fn run(&mut self, io: &mut [[f32; 2]]) {
-        let (stages, gain, glide) = (self.stages, self.gain, self.glide);
-        for frame in io.iter_mut() {
-            for (x, (s, glided)) in frame.iter_mut().zip(&mut self.state) {
-                let mut y = *x;
-                for (c, st) in stages.iter().zip(s.iter_mut()) {
-                    let [b, l] = *st;
-                    let knee = b.clamp(-4.0, 4.0);
-                    let hp = (KNEE.0 - knee.abs() * KNEE.1) * knee + (y - (b * c.d + l));
-                    let b = hp * c.g + b;
-                    let l = b * c.g + l;
-                    *st = [flush(b), flush(l)];
-                    let mode = b * c.weights[1] + hp * c.weights[2] + l * c.weights[0];
-                    y += (mode - y) * c.wet;
-                }
-                *glided += (gain - *glided) * glide;
-                *x = *glided * y;
-            }
+        if io.is_empty() {
+            return;
         }
+        let ([c0, c1, c2], gain, glide) = (self.stages, self.gain, self.glide);
+        let [(mut sl, mut gl), (mut sr, mut gr)] = self.state;
+        if sl.iter().flatten().all(|&v| v == 0.0)
+            && sr.iter().flatten().all(|&v| v == 0.0)
+            && io.iter().all(|f| f[0] == 0.0 && f[1] == 0.0)
+        {
+            let decay = (1.0 - glide).powi(io.len() as i32);
+            self.state[0].1 = gain + (gl - gain) * decay;
+            self.state[1].1 = gain + (gr - gain) * decay;
+            return;
+        }
+        let settled = (gl + (gain - gl) * glide).to_bits() == gl.to_bits()
+            && (gr + (gain - gr) * glide).to_bits() == gr.to_bits();
+        contra_dsp_core::simd::filter::cascade_block(
+            io,
+            &mut sl,
+            &mut sr,
+            &mut gl,
+            &mut gr,
+            [
+                (c0.g, c0.d, c0.weights, c0.wet),
+                (c1.g, c1.d, c1.weights, c1.wet),
+                (c2.g, c2.d, c2.weights, c2.wet),
+            ],
+            gain,
+            glide,
+            settled,
+        );
+        for pair in sl.iter_mut().chain(&mut sr) {
+            pair[0] = flush(pair[0]);
+            pair[1] = flush(pair[1]);
+        }
+        self.state = [(sl, gl), (sr, gr)];
     }
 }
 

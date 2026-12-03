@@ -4,6 +4,12 @@ use crate::{read_bytes::ReadBytesExt, Error, NIFileError};
 
 use super::{ItemData, ItemHeader, ItemType};
 
+const MAX_NIS_DEPTH: usize = 64;
+/// Cap top-level NIS item bodies at 256 MiB to prevent OOM on crafted headers.
+const MAX_NIS_ITEM_BYTES: usize = 256 * 1024 * 1024;
+/// Minimum serialized bytes for one child table row (12) + child header (40).
+const MIN_NIS_CHILD_BYTES: usize = 52;
+
 /// NISound documents are made up of nested [`Item`]s.
 #[derive(Clone, Debug)]
 pub struct ItemContainer {
@@ -29,6 +35,7 @@ impl ItemContainer {
             .length
             .checked_sub(40)
             .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n <= MAX_NIS_ITEM_BYTES)
             .ok_or(Error::Static("Invalid NIS item length"))?;
         let body = reader.read_bytes(length).map_err(|e| {
             Error::context(
@@ -39,7 +46,7 @@ impl ItemContainer {
                 e,
             )
         })?;
-        Self::read_body(header, &body).map_err(|e| {
+        Self::read_body(header, &body, 0).map_err(|e| {
             Error::context(
                 format!(
                     "NIS item body at offset {}, declared body length {length}/version 1",
@@ -51,6 +58,13 @@ impl ItemContainer {
     }
 
     pub(crate) fn read_cursor(reader: &mut Cursor<&[u8]>) -> Result<Self, Error> {
+        Self::read_cursor_depth(reader, 0)
+    }
+
+    fn read_cursor_depth(reader: &mut Cursor<&[u8]>, depth: usize) -> Result<Self, Error> {
+        if depth > MAX_NIS_DEPTH {
+            return Err(Error::Static("NIS item nesting depth exceeded"));
+        }
         let at = reader.position();
         let header = ItemHeader::read(&mut *reader).map_err(|e| {
             Error::context(
@@ -64,6 +78,7 @@ impl ItemContainer {
             .length
             .checked_sub(40)
             .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n <= MAX_NIS_ITEM_BYTES)
             .ok_or(Error::Static("Invalid NIS item length"))?;
         let body = super::read_slice(reader, length).map_err(|e| {
             Error::context(
@@ -74,7 +89,7 @@ impl ItemContainer {
                 e,
             )
         })?;
-        Self::read_body(header, body).map_err(|e| {
+        Self::read_body(header, body, depth).map_err(|e| {
             Error::context(
                 format!(
                     "NIS child body at body-relative offset {}, declared length {length}/version 1",
@@ -85,10 +100,10 @@ impl ItemContainer {
         })
     }
 
-    fn read_body(header: ItemHeader, body: &[u8]) -> Result<Self, Error> {
+    fn read_body(header: ItemHeader, body: &[u8], depth: usize) -> Result<Self, Error> {
         let mut chunk_data = Cursor::new(body);
         let data = ItemData::read_cursor(&mut chunk_data)?;
-        let (children, child_headers) = Self::read_children(&mut chunk_data)?;
+        let (children, child_headers) = Self::read_children(&mut chunk_data, depth)?;
         let trailing_data = chunk_data.read_all()?;
         Ok(Self {
             header,
@@ -143,6 +158,67 @@ impl ItemContainer {
         Ok(())
     }
 
+    /// The first item of `kind` here or below, to edit.
+    fn find_mut(&mut self, kind: &ItemType) -> Option<&mut ItemContainer> {
+        if &self.data.header.item_type() == kind {
+            return Some(self);
+        }
+        self.children.iter_mut().find_map(|c| c.find_mut(kind))
+    }
+
+    /// Puts `chunk` in place of the preset's Kontakt chunk stream: its
+    /// encryption item's subtree is decoded (with `key` when encrypted) and
+    /// written back compressed and unencrypted, as a user preset is. The
+    /// preset chunk's checksum field is kept as it was.
+    pub fn set_preset_chunk(
+        &mut self,
+        chunk: &[u8],
+        key: Option<&dyn super::super::LibraryKey>,
+    ) -> Result<(), Error> {
+        let enc = self
+            .find_mut(&ItemType::EncryptionItem)
+            .ok_or(Error::Static("No EncryptionItem"))?;
+        let mut inner = super::super::EncryptionItem::read_with_key(&enc.data, key)?
+            .subtree
+            .item()?;
+        let item = inner
+            .find_mut(&ItemType::PresetChunkItem)
+            .ok_or(Error::Static("No PresetChunkItem"))?;
+        // version, checksum, version, u64 length, then the chunk stream.
+        let old = &item.data.data;
+        let size = old
+            .get(12..20)
+            .and_then(|b| b.try_into().ok())
+            .map(u64::from_le_bytes)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or(Error::Static("Invalid preset chunk item"))?;
+        let (head, tail) = old
+            .get(..12)
+            .zip(size.checked_add(20).and_then(|end| old.get(end..)))
+            .ok_or(Error::Static("Invalid preset chunk item"))?;
+        let mut data = head.to_vec();
+        data.extend((chunk.len() as u64).to_le_bytes());
+        data.extend(chunk);
+        data.extend(tail);
+        item.data.data = data;
+        let mut bytes = Vec::new();
+        inner.write(&mut bytes)?;
+        let mut subtree = Vec::new();
+        super::super::SubtreeItem { inner_data: bytes }.write_with_key(&mut subtree, true, None)?;
+        let flag = enc
+            .data
+            .data
+            .get_mut(4)
+            .ok_or(Error::Static("Invalid encryption item"))?;
+        *flag = 0;
+        enc.data
+            .inner
+            .as_mut()
+            .ok_or(Error::Static("Missing preset subtree"))?
+            .data = subtree;
+        Ok(())
+    }
+
     pub fn first_child(&self) -> Option<&ItemContainer> {
         self.children.first()
     }
@@ -191,6 +267,7 @@ impl ItemContainer {
 
     fn read_children(
         buf: &mut Cursor<&[u8]>,
+        depth: usize,
     ) -> Result<(Vec<ItemContainer>, Vec<[u8; 12]>), Error> {
         let version = buf.read_u32_le()?;
         if version != 1 {
@@ -200,13 +277,20 @@ impl ItemContainer {
             });
         }
         let num_children = buf.read_u32_le()?;
+        let remaining = buf
+            .get_ref()
+            .len()
+            .saturating_sub(usize::try_from(buf.position()).unwrap_or(usize::MAX));
+        if (num_children as usize) > remaining / MIN_NIS_CHILD_BYTES {
+            return Err(Error::Static("NIS child count exceeds remaining bytes"));
+        }
         let mut children = Vec::new();
         let mut headers = Vec::new();
         for index in 0..num_children {
             let mut header = [0; 12];
             let at = buf.position();
             buf.read_exact(&mut header).map_err(|e| Error::context(format!("NIS child table row {index}/{num_children} at body-relative offset {at}, expected 12 bytes/version {version}"), e))?;
-            children.push(ItemContainer::read_cursor(buf).map_err(|e| Error::context(format!("NIS child {index}/{num_children} after table row at body-relative offset {at}/version {version}"), e))?);
+            children.push(ItemContainer::read_cursor_depth(buf, depth + 1).map_err(|e| Error::context(format!("NIS child {index}/{num_children} after table row at body-relative offset {at}/version {version}"), e))?);
             headers.push(header);
         }
         Ok((children, headers))
@@ -234,5 +318,24 @@ mod tests {
         let item = ItemContainer::read(data)?;
         assert_eq!(item.children.len(), 1);
         Ok(())
+    }
+
+    #[test]
+    fn crafted_nis_item_length_and_child_count_are_rejected_without_oom() {
+        let mut oversized = Vec::new();
+        oversized.extend_from_slice(&u64::from(u32::MAX).to_le_bytes());
+        oversized.extend_from_slice(&1u32.to_le_bytes());
+        oversized.extend_from_slice(b"hsin");
+        oversized.extend_from_slice(&0u32.to_le_bytes());
+        oversized.extend_from_slice(&0u32.to_le_bytes());
+        oversized.extend_from_slice(&[0u8; 16]);
+        assert!(ItemContainer::read(Cursor::new(&oversized)).is_err());
+
+        let mut child_buf = Vec::new();
+        child_buf.extend_from_slice(&1u32.to_le_bytes());
+        child_buf.extend_from_slice(&u32::MAX.to_le_bytes());
+        let err =
+            ItemContainer::read_children(&mut Cursor::new(child_buf.as_slice()), 0).unwrap_err();
+        assert!(err.to_string().contains("child count"));
     }
 }

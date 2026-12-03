@@ -25,7 +25,7 @@ impl Plan {
             .slot_shapes
             .types
             .get(usize::from(ty))
-            .map(|t| t.effect)
+            .map(|t| t.effect.clone())
         else {
             return false;
         };
@@ -46,12 +46,19 @@ impl Plan {
         let Some(Some(ir::Effect {
             kind: ir::EffectKind::Convolution { impulse },
             ..
-        })) = self.slot_mut(at, slot).map(|s| *s)
+        })) = self.slot_mut(at, slot).map(|s| s.as_ref())
         else {
             return false;
         };
-        let Some(&(_, law)) = self.impulse_laws.get(usize::from(impulse)) else {
-            return false;
+        let impulse = *impulse;
+        // A script-made convolution holds no response yet: its fresh law.
+        let law = if impulse == ir::Impulse::NONE {
+            self.slot_shapes.fresh_impulse()
+        } else {
+            let Some(&(_, law)) = self.impulse_laws.get(usize::from(impulse)) else {
+                return false;
+            };
+            law
         };
         let found = (self.responses.iter()).find(|(n, _)| n.eq_ignore_ascii_case(name));
         let Some(r) =
@@ -70,11 +77,13 @@ impl Plan {
         true
     }
 
-    fn slot_mut(&mut self, at: ir::RackAt, slot: u8) -> Option<&mut Option<ir::Effect>> {
+    /// Slot `slot` of `at`, if the plan has it.
+    pub fn slot_mut(&mut self, at: ir::RackAt, slot: u8) -> Option<&mut Option<ir::Effect>> {
         let rack = match at {
             ir::RackAt::Group(g) => self.groups.get_mut(g as usize).map(|g| &mut g.inserts),
             ir::RackAt::Inserts => Some(&mut self.inserts),
             ir::RackAt::Main => Some(&mut self.main),
+            ir::RackAt::MainBus => self.buses.first_mut().map(|b| &mut b.inserts),
             ir::RackAt::Sends => Some(&mut self.sends),
             ir::RackAt::Bus(b) => self
                 .buses

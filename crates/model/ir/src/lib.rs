@@ -6,44 +6,64 @@ use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+mod address;
 mod bus;
 mod drive;
 mod effects;
 mod engine_par;
+mod generator;
+mod graph;
 mod link;
+mod model;
 mod mods;
 mod output;
 mod readout;
 mod reverb;
-mod route_names;
+mod validate;
 mod wavetable;
+pub use address::{EnvStage, LfoParam, ModRoute, ParamAddr, RouteLaw, Scope};
 pub use bus::{Bus, BusSend};
-pub use contra_law::{FormulaId, Section, Sections, Stage, common};
 pub use drive::{
-    Clipper, Crush, Curve as DriveCurve, EffectParam, KnobModel, KnobTarget, Overdrive, RackAt,
-    Shaper, SlotKnob, SlotLaw, SlotShape, SlotShapes, SlotType,
+    AmpStack, AmpVoicing, Cabinet, Clipper, ColorSat, Converter, Crush, DriveCurve, EffectParam,
+    KnobModel, KnobTarget, Overdrive, RackAt, RingMod, RingSource, Shaper, SlotKnob, SlotLaw,
+    SlotShape, SlotShapes, SlotType,
 };
 pub use effects::{
     COMB_LOWEST_HZ, Cascade, CascadeStage, Clocked, ClockedShape, Comb, CombBank, CombMode,
-    Compressor, Delay, DelayTime, Detector, ENSEMBLE_VOICES, Ensemble, EnsembleVoices, Formant,
-    IDENTITY, ImpulseCuts, ImpulseKnob, Limiter, Matrix, Notches, Phaser, Polarity, Reverb,
-    ScanShape, Transient, VowelSet,
+    Compressor, Delay, DelayTime, Detector, DualDelay, ENSEMBLE_VOICES, Ensemble, EnsembleVoices,
+    Formant, IDENTITY, ImpulseCuts, ImpulseKnob, Limiter, Matrix, Notches, Phaser, Polarity,
+    Reverb, ScanShape, Scanner, Shifter, SpectralMorph, StereoDetune, Strip, Transient, VowelSet,
+    Wah,
 };
-pub use engine_par::{Drives, EnginePar, ScriptPar, ZonePar};
-pub use link::{CcLink, Linked};
-pub use mods::{Attractor, Blend, Curve, Exp2, Factor, ModKind, Source, Term, Transfer, Wave};
+pub use engine_par::{
+    Drives, EnginePar, HeldSet, ParRole, ScriptPar, ZonePar, held_key, unit_read,
+};
+pub use generator::Generator;
+pub use graph::{AudioGraph, ChannelLayout, EffectId, GraphEdge, GraphNode, GraphNodeKind, NodeId};
+pub use contra_law::{FormulaId, Section, Sections, Stage, common};
+pub use link::{CcLink, KnobMod, Linked};
+pub use model::{
+    EffectModel, ModelId, eval_model, eval_model_effect, model, register_model, register_test_model,
+};
+pub use mods::{
+    Attractor, Blend, EnvelopeFollower, Exp2, Factor, GainCurve, GainCurve as Curve, NoteExpr,
+    Source, Term, TimeScale, Transfer, Wave,
+};
 pub use output::{Balance, Output, OutputControllers};
 pub use readout::{Form, Readout};
 pub use reverb::{
     CombNetwork, HadamardNetwork, Law, NETWORK_LINES, Network, ReverbControls, ReverbNetwork,
     ReverbPar,
 };
-pub use route_names::RouteNames;
+pub use validate::validate;
 pub use wavetable::{
-    FormShaper, Inharmonic, ModOsc, ModOscKind, Side, TableValue, Warp, WarpShape, Wavetable,
+    FormShaper, Inharmonic, ModOsc, ModOscKind, Quality, Side, TableValue, TuneUnit, Warp,
+    WarpShape, Wavetable,
 };
+// Tempo-synced slicing and rotary units, kept apart from the list above.
+pub use effects::{BeatMasher, BeatSlicer, Gater, ReverseGrain, Rotary, TransposeStretch};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Instrument {
     pub name: String,
     /// Source file, when this instrument was loaded from a path.
@@ -57,6 +77,14 @@ pub struct Instrument {
     pub scripts: Vec<Script>,
     /// Voices the instrument may sound at once.
     pub voices: u16,
+    /// Which voice makes room at [`Self::voices`], released ones first when
+    /// [`Self::steal_released_first`], fading over [`Self::steal_fade_ms`].
+    pub steal: Steal,
+    pub steal_released_first: bool,
+    pub steal_fade_ms: f32,
+    /// The key switch the instrument saved as held at load, before any key
+    /// is played; `None` falls back to the lowest switch range.
+    pub default_keyswitch: Option<u8>,
     /// Shared voice limits; [`Group::voice_group`] indexes here.
     pub voice_groups: Vec<VoiceGroup>,
     /// Effects on everything the instrument plays, by slot.
@@ -73,6 +101,12 @@ pub struct Instrument {
     /// Whether a voice stolen at [`Self::voices`] takes its note's other
     /// voices in the same group with it: a group's zones sound as one voice.
     pub steal_whole_groups: bool,
+    /// Its scripts' saved values are a preset recalled onto this
+    /// instrument after it loaded with its own: a script that keeps its
+    /// state across a recall sees them
+    /// land again after its first persistence-changed callback, and that
+    /// callback runs once more, as it would on a running instrument.
+    pub recalled: bool,
     /// Responses [`EffectKind::Convolution`] slots play.
     pub impulses: Vec<Impulse>,
     /// Responses a script may load into a convolution slot by name
@@ -84,6 +118,15 @@ pub struct Instrument {
     pub slot_models: Vec<(RackAt, u8, KnobModel)>,
     /// The filter shapes a script may switch slots to.
     pub slot_shapes: SlotShapes,
+    /// Routes that move a (Lua) script's knobs by name.
+    pub knob_mods: Vec<KnobMod>,
+    /// What [`KnobMod::source`] reads: blends and the free oscillators they
+    /// read.
+    pub knob_blends: Vec<Blend>,
+    pub knob_lfos: Vec<Lfo>,
+    /// Optional dynamic multi-channel audio routing DAG (IR vNext Phase 3).
+    /// When `None`, the engine runs the standard bus/insert/send/main racks.
+    pub graph: Option<AudioGraph>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -98,6 +141,10 @@ impl Instrument {
         buses: Vec::new(),
         scripts: Vec::new(),
         voices: 64,
+        steal: Steal::Oldest,
+        steal_released_first: true,
+        steal_fade_ms: 10.0,
+        default_keyswitch: None,
         voice_groups: Vec::new(),
         inserts: Vec::new(),
         sends: Vec::new(),
@@ -105,11 +152,16 @@ impl Instrument {
         output: Output::UNITY,
         route_pitch: Exp2::Exact,
         steal_whole_groups: false,
+        recalled: false,
         impulses: Vec::new(),
         responses: Vec::new(),
         slot_laws: Vec::new(),
         slot_models: Vec::new(),
         slot_shapes: SlotShapes::NONE,
+        knob_mods: Vec::new(),
+        knob_blends: Vec::new(),
+        knob_lfos: Vec::new(),
+        graph: None,
         diagnostics: Vec::new(),
     };
 }
@@ -133,6 +185,33 @@ pub struct Impulse {
     /// stretched without changing pitch; they part where [`ImpulseCuts`]'s
     /// crossover does, else where the decay turns diffuse.
     pub size: [f32; 2],
+    /// The share of the response kept (1 the whole of it, untouched): below
+    /// 1 its first `max(2, length·frames)` frames, faded to silence by the
+    /// raised cosine `(1 + cos(π·i/(n + 1)))/2`, before [`Self::mix`].
+    pub length: f32,
+    /// That window over the whole response too, at `length` 1. One window
+    /// either way, chosen from the length the response is prepared at now.
+    pub window_whole: bool,
+}
+
+impl Impulse {
+    /// A convolution's index before any response is loaded.
+    pub const NONE: u16 = u16::MAX;
+
+    /// A response as recorded: what a slot with none loaded prepares the
+    /// first one it loads as.
+    pub const PLAIN: Self = Self {
+        sample: 0,
+        reverse: false,
+        normalize: None,
+        predelay_ms: 0.0,
+        cuts: None,
+        envelope: None,
+        mix: None,
+        size: [1.0, 1.0],
+        length: 1.0,
+        window_whole: false,
+    };
 }
 
 /// Scales a response's channel energy toward `energy`, by at most `max_gain`;
@@ -171,139 +250,56 @@ pub struct Sample {
     pub rate: u32,
     /// Set when the bytes on disk are encrypted.
     pub keystream: Option<Keystream>,
+    /// Set when the bytes are bare PCM with no header (a SoundFont's `smpl`):
+    /// `len` bytes from `offset` hold `frames` of `channels` at `rate`.
+    pub raw: Option<RawPcm>,
 }
 
-/// XOR keying of bytes a sample file stores encrypted: decrypts (or encrypts)
-/// the file's bytes as the engine reads them. Held in memory only; `Debug`
-/// never prints the key.
-#[derive(Clone, PartialEq, Eq)]
-pub enum Keystream {
-    /// File byte `origin + n` is stored XOR `stream[n % len]`.
-    Repeat { stream: Arc<[u8]>, origin: u64 },
-    /// Each `block` bytes from `origin` are XORed with a stream of 32-bit
-    /// little-endian words. The stream restarts at every block, seeded by `key`
-    /// and the block's file offset, so any read decrypts without its neighbours.
-    Blocks { key: u64, origin: u64, block: u32 },
+/// The encoding of a headerless sample ([`Sample::raw`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RawPcm {
+    /// Signed 16-bit little-endian, interleaved.
+    I16Le,
 }
+
+/// In-memory byte transform applied to encrypted sample/container reads
+/// (XOR streams, block ciphers, vendor container transforms). Keys live
+/// strictly in memory and are never formatted by `Debug` or serialized.
+pub trait ByteTransform: Send + Sync {
+    /// Decrypts (or encrypts) `bytes` read from file offset `offset`.
+    fn apply(&self, offset: u64, bytes: &mut [u8]);
+}
+
+/// Keyed transform of bytes a sample file stores encrypted: decrypts (or
+/// encrypts) the file's bytes as the engine reads them. Held in memory only;
+/// `Debug` never prints the key.
+#[derive(Clone)]
+pub struct Keystream(Arc<dyn ByteTransform>);
 
 impl Keystream {
+    /// Wraps a format-supplied [`ByteTransform`].
+    #[must_use]
+    pub fn new(transform: Arc<dyn ByteTransform>) -> Self {
+        Self(transform)
+    }
+
     /// Decrypts (or encrypts) `bytes` read from file offset `at`.
     pub fn apply(&self, at: u64, bytes: &mut [u8]) {
-        match self {
-            Self::Repeat { stream, origin } => repeat(stream, *origin, at, bytes),
-            Self::Blocks { key, origin, block } => {
-                blocks(*key, *origin, u64::from(*block), at, bytes);
-            }
-        }
+        self.0.apply(at, bytes);
     }
 }
 
-fn repeat(stream: &[u8], origin: u64, at: u64, bytes: &mut [u8]) {
-    let len = stream.len() as u64;
-    if len == 0 {
-        return;
-    }
-    // Whole runs of the key at a time, so the XOR vectorises.
-    let mut position = (at.wrapping_sub(origin) % len) as usize;
-    let mut rest = bytes;
-    while !rest.is_empty() {
-        let key = stream.get(position..).unwrap_or_default();
-        let n = key.len().min(rest.len());
-        let (head, tail) = std::mem::take(&mut rest).split_at_mut(n);
-        head.iter_mut().zip(key).for_each(|(b, k)| *b ^= k);
-        rest = tail;
-        position = 0;
+impl PartialEq for Keystream {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
-/// The block-restarted word stream: block `n` of `origin` starts at
-/// `origin + n·block`; the stream is the one a whole-block pass would XOR.
-fn blocks(key: u64, origin: u64, block: u64, at: u64, bytes: &mut [u8]) {
-    if block == 0 {
-        return;
-    }
-    let Some(mut into) = at.checked_sub(origin) else {
-        return;
-    };
-    let mut rest = bytes;
-    while !rest.is_empty() {
-        let start = into / block * block;
-        let skip = (into - start) as usize;
-        let n = (block as usize - skip).min(rest.len());
-        let (head, tail) = std::mem::take(&mut rest).split_at_mut(n);
-        let mask = word_stream(key, origin + start, skip + n);
-        head.iter_mut()
-            .zip(mask.get(skip..).unwrap_or_default())
-            .for_each(|(b, m)| *b ^= m);
-        rest = tail;
-        into += n as u64;
-    }
-}
-
-/// The first `len` bytes of the word stream seeded by `key` and `nonce`, a
-/// multiplicative state stepped per word (uvi-file's `transform`; uvi tests it).
-fn word_stream(key: u64, nonce: u64, len: usize) -> Vec<u8> {
-    const MIX: u64 = 0xc6a4_a793_5bd1_e995;
-    const STEP: u64 = 0x5851_f42d_4c95_7f2d;
-    let mix = |value: u64| {
-        let value = value.wrapping_mul(MIX);
-        (value ^ (value >> 47)).wrapping_mul(MIX)
-    };
-    let mut state = (mix(nonce) ^ key).wrapping_mul(MIX);
-    let mut out = Vec::with_capacity(len + 4);
-    while out.len() < len {
-        let word = (((state >> 22) ^ state) >> (22 + (state >> 61))) as u32;
-        out.extend(word.to_le_bytes());
-        state = state.wrapping_mul(STEP);
-    }
-    out.truncate(len);
-    out
-}
+impl Eq for Keystream {}
 
 impl std::fmt::Debug for Keystream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Keystream(..)")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_synced_rate_moves_along_the_note_ladder_and_stays_on_it() {
-        // 2/3 of a beat is place 18; four places on is 1/4 (place 22).
-        assert!((ladder_beats(0.666_666_7, 4.0) - 0.25).abs() < 1e-6);
-        assert_eq!(ladder_beats(2.0, -40.0), 128.0);
-        assert!((ladder_beats(1.0, 0.0) - 1.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn block_keystream_reads_in_any_piece_and_undoes_itself() {
-        let plain: Vec<u8> = (0..1500u32).map(|i| (i * 7 + 3) as u8).collect();
-        let key = Keystream::Blocks {
-            key: 0x1234_5678_9abc_def0,
-            origin: 4096,
-            block: 512,
-        };
-        let mut whole = plain.clone();
-        key.apply(4096, &mut whole);
-        assert_ne!(whole, plain);
-        // A read that starts mid-block and crosses two block starts decrypts the
-        // same bytes as the whole pass.
-        let mut piece = whole[300..1100].to_vec();
-        key.apply(4096 + 300, &mut piece);
-        assert_eq!(piece, plain[300..1100]);
-        key.apply(4096, &mut whole);
-        assert_eq!(whole, plain);
-    }
-
-    /// An effect travels by value through racks and commands: an effect kind
-    /// that grows past this bound states its shared fields once instead.
-    #[test]
-    fn an_effect_stays_small() {
-        let size = std::mem::size_of::<Effect>();
-        assert!(size <= 208, "ir::Effect is {size} bytes");
     }
 }
 
@@ -325,26 +321,60 @@ pub struct Group {
     pub release_decay_db: f32,
     /// Ignores note-off and plays to the end.
     pub one_shot: bool,
-    /// Start rules folded left to right by their joins; empty always starts.
+    /// Its voices end through their release when polyphonic aftertouch on
+    /// their key rises above this value (a cymbal grab); `None`: pressure
+    /// only modulates.
+    pub pressure_stop: Option<u8>,
+    /// Shared release group: a note-off (when not `one_shot`) or polyphonic
+    /// aftertouch past `pressure_stop` on any key of a group in this release
+    /// group ends every sounding voice in the same release group.
+    pub release_group: Option<u32>,
+    /// Its voices of a key stop when that key is played again (Kontakt's
+    /// release-trigger Monophonic).
+    pub repeat_cuts: bool,
+    /// A script's start offset past a zone's `start_mod` range plays from
+    /// the zone's start instead (only that much of a streamed sample is
+    /// held ready).
+    pub offset_limited: bool,
+    /// Start rules as one unparenthesized condition: `And`/`AndNot`
+    /// bind tighter than `Or`; empty always starts.
     pub start: Vec<(Join, StartRule)>,
     /// Voices of this group that may sound at once.
     pub polyphony: Option<u16>,
-    /// Voices of this group fade when a voice of that group starts (hi-hat choke).
+    /// Voices of this group stop when a voice of that voice group (index
+    /// into [`Instrument::voice_groups`]) starts, as their own voice group
+    /// stops a voice (hi-hat choke).
     pub off_by: Option<usize>,
     pub bus: usize,
     /// Saved unloaded: no preload until a script loads it.
     pub purged: bool,
+    /// Muted (or silenced because another group is soloed): zones remain
+    /// loaded and visible to scripts, but start no voices.
+    pub muted: bool,
     /// How much of each zone's sample stays in memory; `None` keeps it whole.
     pub stream: Option<Stream>,
     /// Its zones are wavetables.
     pub wavetable: Option<Wavetable>,
+    /// Optional unified generator descriptor (real-time oscillator, granular,
+    /// or explicit PCM/wavetable override; IR vNext Phase 3).
+    pub generator: Option<Generator>,
     /// Its source stretches time: voices play at this speed (1 as
     /// recorded) at their own pitch. `None`: speed follows pitch.
     pub speed: Option<f32>,
     /// Index into [`Instrument::voice_groups`].
     pub voice_group: Option<usize>,
+    /// Saved group controls a script reads back with no processor behind
+    /// them ([`crate::EnginePar::GroupHeld`]): index (−1: the whole group),
+    /// [`crate::held_key`], raw value.
+    pub held: Vec<(i8, u32, i32)>,
+    /// Its notes slide in pitch from the note before (portamento).
+    pub glide: Option<Glide>,
     /// Effects on this group's voices, by slot.
     pub inserts: Vec<Option<Effect>>,
+    /// First insert slot that runs after the voice's amplitude envelope,
+    /// volume and pan (`0..amp_split` are pre-amp; `amp_split..` are
+    /// post-amp). Values `>= inserts.len()` place every insert pre-amp.
+    pub amp_split: u8,
     /// Shapes [`Source::Envelope`] reads, by index.
     pub envelopes: Vec<Breakpoints>,
     /// Oscillators [`Source::Lfo`] reads, by index.
@@ -353,6 +383,8 @@ pub struct Group {
     pub shapers: Vec<Transfer>,
     /// Sums [`Source::Blend`] reads, by index.
     pub blends: Vec<Blend>,
+    /// Audio-rate envelope followers on this group, by index.
+    pub followers: Vec<EnvelopeFollower>,
     /// Each modulator's route names, in route order, carried or not: what
     /// scripts find routes by.
     pub routes: Vec<Routes>,
@@ -385,22 +417,53 @@ impl Group {
         one_shot: false,
         start: Vec::new(),
         polyphony: None,
+        repeat_cuts: false,
+        offset_limited: false,
+        pressure_stop: None,
+        release_group: None,
         off_by: None,
         bus: 0,
         purged: false,
+        muted: false,
         stream: None,
         wavetable: None,
+        generator: None,
         speed: None,
         voice_group: None,
+        held: Vec::new(),
+        glide: None,
         inserts: Vec::new(),
+        amp_split: u8::MAX,
         envelopes: Vec::new(),
         lfos: Vec::new(),
         shapers: Vec::new(),
         blends: Vec::new(),
+        followers: Vec::new(),
         routes: Vec::new(),
         zones: Vec::new(),
     };
+
+    /// Slot index where the amplitude stage sits, clamped to `self.inserts.len()`.
+    #[must_use]
+    pub fn amp_split_index(&self) -> usize {
+        usize::from(self.amp_split).min(self.inserts.len())
+    }
+
+    /// Effective wavetable descriptor: prefers [`Self::generator`] when it holds
+    /// [`Generator::Wavetable`], falling back to the legacy [`Self::wavetable`] field.
+    #[must_use]
+    pub fn effective_wavetable(&self) -> Option<&Wavetable> {
+        match &self.generator {
+            Some(Generator::Wavetable(w)) => Some(w),
+            _ => self.wavetable.as_ref(),
+        }
+    }
 }
+
+const _: () = {
+    const fn assert_partial_eq<T: PartialEq>() {}
+    assert_partial_eq::<Instrument>();
+};
 
 /// A per-voice envelope of free breakpoints, 0..=1. It starts at `start`,
 /// moves through `points` in order and holds at `sustain` while the key is
@@ -520,8 +583,21 @@ pub struct Envelope {
     pub release: f32,
     /// Attack shape k of `expm1(k·t)/expm1(k)`: 0 is linear, positive starts slowly.
     pub attack_shape: f32,
-    /// Decay and release shape, the same law.
-    pub fall_shape: f32,
+    /// Decay shape k of `expm1(k·t)/expm1(k)`.
+    pub decay_shape: f32,
+    /// Release shape k of `expm1(k·t)/expm1(k)`.
+    pub release_shape: f32,
+    /// Seconds an attack stays silent before its curve runs in the rest of
+    /// the attack time; none without an attack.
+    pub lag: f32,
+    /// Silent time before the attack, independent of its duration.
+    pub delay: f32,
+    /// The voice gain is `floor + depth·level`: a volume route's intensity
+    /// below full either scales the envelope or keeps a floor under it.
+    pub floor: f32,
+    pub depth: f32,
+    /// AHD-only one-shot mode: ignores note-off, decays to 0, and ends after decay.
+    pub one_shot: bool,
 }
 
 impl Envelope {
@@ -533,7 +609,13 @@ impl Envelope {
         sustain: 1.0,
         release: 0.001_3,
         attack_shape: 0.0,
-        fall_shape: 0.0,
+        decay_shape: 0.0,
+        release_shape: 0.0,
+        lag: 0.0,
+        delay: 0.0,
+        floor: 0.0,
+        depth: 1.0,
+        one_shot: false,
     };
 }
 
@@ -548,7 +630,7 @@ pub struct Mod {
     pub target: u16,
     /// Its modulator is switched off (scripts may switch it on).
     pub bypass: bool,
-    pub kind: ModKind,
+    pub route: ModRoute,
 }
 
 /// A streamed zone's resident head: `bytes_per_channel` of stored audio
@@ -563,6 +645,7 @@ pub struct Stream {
 /// A voice limit shared by the groups that name it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VoiceGroup {
+    /// The limit; 0 none (a line a script may make mono later).
     pub voices: u16,
     pub steal: Steal,
     /// Steal released voices before held ones.
@@ -571,6 +654,103 @@ pub struct VoiceGroup {
     pub fade_ms: f32,
     /// Starting a voice fades every voice of the other voice groups in this set.
     pub exclusive: Option<u8>,
+    /// `voices` counts notes: a note past it takes every voice of the note
+    /// it steals, however many zones each sounds.
+    pub per_note: bool,
+    /// One note at a time (`voices` 1, `per_note`): a new note while the
+    /// group's note is held takes over its voices, which keep playing and
+    /// move to the new pitch (sliding with the group's glide), instead of
+    /// starting its own.
+    pub legato: bool,
+    /// Last-note priority: releasing the group's note while an older key of
+    /// it is still down brings that note back (its voices taken back when
+    /// `legato`, started again otherwise).
+    pub returns: bool,
+    /// Voices of one key the group may sound: a new one past it stops the
+    /// key's earlier voices, oldest first, or with `quieter_only` only those
+    /// started no louder than it, quietest first.
+    pub per_key: Option<u16>,
+    pub quieter_only: bool,
+    /// A voice it stops (stolen, excluded or choked) plays its release
+    /// instead of fading over `fade_ms`.
+    pub release: bool,
+}
+
+impl VoiceGroup {
+    /// No limit to speak of: oldest first, released first, a 10 ms fade.
+    pub const DEFAULT: Self = Self {
+        voices: u16::MAX,
+        steal: Steal::Oldest,
+        prefer_released: true,
+        fade_ms: 10.0,
+        exclusive: None,
+        per_note: false,
+        legato: false,
+        returns: false,
+        per_key: None,
+        quieter_only: false,
+        release: false,
+    };
+}
+
+/// Portamento: a new note's voices start at the pitch the previous note of
+/// their `scope` sounded and slide to their own, in semitones along `curve`.
+/// A script's tuning (`change_tune` loops) adds on top. docs/engine/voices.md.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Glide {
+    /// Groups with the same scope share the previous note (a layer, or the
+    /// whole instrument).
+    pub scope: u16,
+    /// The share of the interval the slide starts from: 1 the whole of it,
+    /// negative from beyond the note (overshooting into it).
+    pub depth: f32,
+    /// The most semitones of interval a slide covers before `depth`; a
+    /// wider jump slides this far and starts from there.
+    pub range: f32,
+    /// The previous note is the last one the instrument heard (a played
+    /// key, one a script ignored or replaced too), not the last that
+    /// sounded in the scope.
+    pub from_heard: bool,
+    /// How long the slide takes, or with `per_semitone` how long it takes
+    /// for each semitone of the interval (a constant rate).
+    pub seconds: f32,
+    pub per_semitone: bool,
+    /// Only while another note of the scope is held; otherwise from the
+    /// last note played, held or not.
+    pub legato: bool,
+    /// A slide cut short by the next note hands on the pitch it had reached;
+    /// otherwise the next starts from the previous note's own pitch.
+    pub resume: bool,
+    /// -1..=1, 0 straight: the share of the interval covered half way
+    /// through is `(1 - curve)/2`, along an exponential segment, so a
+    /// positive curve leaves the old pitch slowly and arrives fast.
+    pub curve: f32,
+}
+
+impl Glide {
+    /// The share of the interval covered at phase `p` (0..=1): with `k` the
+    /// share at half time and `r = (1 - k)/k`, `(r^(2p) - 1)/(r^2 - 1)`.
+    #[must_use]
+    pub fn covered(self, p: f32) -> f32 {
+        let p = p.clamp(0.0, 1.0);
+        let k = (0.5 * (1.0 - self.curve)).clamp(1e-4, 0.9999);
+        let r = (1.0 - k) / k;
+        if (r - 1.0).abs() < 1e-6 {
+            p
+        } else {
+            (r.powf(2.0 * p) - 1.0) / (r * r - 1.0)
+        }
+    }
+
+    /// How long a slide over `semitones` takes, seconds.
+    #[must_use]
+    pub fn duration(self, semitones: f32) -> f32 {
+        if self.per_semitone {
+            self.seconds * semitones.abs()
+        } else {
+            self.seconds
+        }
+    }
 }
 
 /// Which voice a full voice group gives up.
@@ -580,6 +760,7 @@ pub enum Steal {
     Newest,
     Highest,
     Lowest,
+    Quietest,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -600,6 +781,18 @@ pub enum Join {
     Or,
 }
 
+/// Which counter a [`StartRule::RoundRobin`] steps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RrScope {
+    /// One counter for the whole instrument (Kontakt default).
+    #[default]
+    Global,
+    /// One independent counter per MIDI key (SFZ / per-note round robin).
+    Key,
+    /// One counter per group.
+    Group,
+}
+
 /// A condition on which a group starts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StartRule {
@@ -609,14 +802,55 @@ pub enum StartRule {
     Keyswitch { range: RangeInclusive<u8> },
     /// The controller's value is in range.
     Controller { cc: u8, range: RangeInclusive<u8> },
-    /// Step `position` of a cycle of `length`, counted per instrument.
+    /// Step `position` of a cycle of `length`, counted per [`RrScope`].
     RoundRobin {
+        scope: RrScope,
         position: u8,
         length: u8,
         random: bool,
+        /// When `random`, exclude the previous winner so consecutive hits do not repeat.
+        no_repeat: bool,
+        /// When `random`, draw a fresh value on release triggers instead of reusing the attack's.
+        release_redraws: bool,
     },
     /// One zone slot of the group per note, in turn or at random (no repeat), per group.
     Cycle { random: bool },
+    /// Random probability window on `[0, 10_000)` (`lorand`/`hirand` × 10,000);
+    /// matches when `lo <= draw < hi`.
+    Random { lo: u16, hi: u16 },
+    /// Group `group` (an index into [`Instrument::groups`]) started a voice
+    /// less than `ms` milliseconds before this note (a fast repeat).
+    Recent { group: usize, ms: u32 },
+}
+
+/// Gain curve of a [`Crossfade`] across its ramp.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CrossfadeLaw {
+    /// Linear amplitude ramp: `t` fading in, `1 − t` fading out (Kontakt's measured law).
+    #[default]
+    Linear,
+    /// Equal-power sine/cosine ramp: `sin(π/2 · t)` fading in, `cos(π/2 · t)` fading out.
+    EqualPower,
+}
+
+/// What a [`Crossfade`] reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CrossfadeControl {
+    Velocity,
+    Key,
+    /// A MIDI CC (0..=127), evaluated live on sounding voices.
+    Cc(u8),
+}
+
+/// A crossfade over 0..=127 values of `control`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Crossfade {
+    pub control: CrossfadeControl,
+    /// Silent at or below `.0`, full at or above `.1`.
+    pub fade_in: Option<(i16, i16)>,
+    /// Full at or below `.0`, silent at or above `.1`.
+    pub fade_out: Option<(i16, i16)>,
+    pub law: CrossfadeLaw,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -632,6 +866,10 @@ pub struct Zone {
     pub velocity_fade: (u8, u8),
     /// The same over keys.
     pub key_fade: (u8, u8),
+    /// Explicit crossfades (equal-power velocity/key fades or live MIDI CC crossfades).
+    /// When present for `Velocity` or `Key`, overrides [`Self::velocity_fade`] or
+    /// [`Self::key_fade`] at prepare time.
+    pub crossfades: Vec<Crossfade>,
     pub root: u8,
     pub tune: f64,
     pub volume_db: f32,
@@ -650,24 +888,116 @@ pub struct Zone {
     /// The zone's place among the zones of its group that share its keys; a
     /// note that names a slot starts only the zones in it.
     pub slot: u16,
+    /// Per-zone sample-position envelopes read by [`Source::ZoneEnvelope`].
+    pub envelopes: Vec<ZoneEnvelope>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// A per-zone modulation envelope indexed by sample frames, bipolar −1..=1.
+/// Matches [`Source::ZoneEnvelope`] routes with the same `slot`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ZoneEnvelope {
+    pub slot: u8,
+    pub points: Vec<ZonePoint>,
+    /// Optional loop `(start, length)` in sample frames (`length > 0`).
+    pub loop_range: Option<(i32, i32)>,
+    /// When true, advances with the voice's sample playback cursor (pitch-locked);
+    /// when false, advances at one frame per output sample from the voice's start.
+    pub speed_lock: bool,
+}
+
+/// One breakpoint of a [`ZoneEnvelope`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ZonePoint {
+    /// Position in sample frames.
+    pub frame: i32,
+    /// Bipolar level, −1..=1.
+    pub value: f32,
+    /// Exponential curvature `k` of the segment starting here:
+    /// `(e^(k·t) − 1)/(e^k − 1)` (0 is linear).
+    pub curve: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Loop {
     pub start: u64,
     pub end: u64,
     /// Frames before `end` that fade linearly into the frames before `start`.
     pub crossfade: u64,
-    /// Repeats after the first pass; 0 repeats forever (or until release).
+    /// Total passes through the loop; 0 repeats forever (or until release),
+    /// 1 plays once without wrapping.
     pub count: u32,
     /// Each repeat plays the loop backwards, then forwards again.
     pub alternating: bool,
     /// Repeats until the note is released, then plays on past `end`.
     pub until_release: bool,
+    /// Linear playback-rate multiplier applied on loop repeats (1.0 untuned).
+    pub tune_ratio: f32,
+}
+
+impl Default for Loop {
+    fn default() -> Self {
+        Self {
+            start: 0,
+            end: 0,
+            crossfade: 0,
+            count: 0,
+            alternating: false,
+            until_release: false,
+            tune_ratio: 1.0,
+        }
+    }
+}
+
+/// Static table data or a heap-allocated owned copy (for dynamic or
+/// deserialized presets). Cloning never allocates, and `size_of::<Shared<T>>()`
+/// stays 16 bytes regardless of `size_of::<T>()`.
+#[derive(Clone)]
+pub enum Shared<T: 'static> {
+    Borrowed(&'static T),
+    Owned(Arc<T>),
+}
+
+impl<T: 'static> Shared<T> {
+    /// Wraps a static table with zero allocation.
+    #[must_use]
+    pub const fn borrowed(value: &'static T) -> Self {
+        Self::Borrowed(value)
+    }
+
+    /// Wraps dynamically constructed or deserialized data.
+    #[must_use]
+    pub fn owned(value: T) -> Self {
+        Self::Owned(Arc::new(value))
+    }
+}
+
+impl<T: 'static> std::ops::Deref for Shared<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        match self {
+            Self::Borrowed(v) => v,
+            Self::Owned(v) => v,
+        }
+    }
+}
+
+impl<T: PartialEq + 'static> PartialEq for Shared<T> {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl<T: Eq + 'static> Eq for Shared<T> {}
+
+impl<T: std::fmt::Debug + 'static> std::fmt::Debug for Shared<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&**self, f)
+    }
 }
 
 /// An effect slot.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Effect {
     pub kind: EffectKind,
     pub bypass: bool,
@@ -677,7 +1007,7 @@ pub struct Effect {
     pub dry: f32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum EffectKind {
     /// Linear gain.
     Gain(f32),
@@ -690,6 +1020,12 @@ pub enum EffectKind {
     Matrix([[f32; 2]; 2]),
     /// Bands in series; a 0 dB band is flat.
     Eq([Bell; 4]),
+    /// Four EQ bands plus console pass-filter bank (18 dB/oct HP, 12 dB/oct LP).
+    EqPass {
+        bands: [Bell; 4],
+        hp_hz: Option<f32>,
+        lp_hz: Option<f32>,
+    },
     /// A state-variable filter.
     Filter(Filter),
     /// A vowel formant filter.
@@ -706,18 +1042,28 @@ pub enum EffectKind {
     Overdrive(Overdrive),
     /// A diode clipper circuit (the wet path; `dry` mixes the input back).
     Clipper(Clipper),
+    /// A ring modulator or frequency shifter, its own dry mixed in.
+    RingMod(RingMod),
     /// Copies its input to send slot n at `levels[n]` (linear), passing it on.
     Sends([f32; 8]),
-    /// The input convolved with [`Instrument::impulses`] at this index (wet).
+    /// The input convolved with [`Instrument::impulses`] at this index (wet);
+    /// [`Impulse::NONE`] before a response is loaded (silent).
     Convolution { impulse: u16 },
     /// An algorithmic reverb (the wet path; `dry` mixes the input back).
     Reverb(Reverb),
     /// A compressor, in place.
     Compressor(Compressor),
+    /// A compressor into a waveshaper, in place.
+    Strip(Strip),
     /// A peak limiter, in place.
     Limiter(Limiter),
     /// An echo, chorus or flanger (the wet path; `dry` mixes the input back).
     Delay(Delay),
+    /// A scanner vibrato, its own input mixed in.
+    Scanner(Scanner),
+    /// A pitch-shifting or reversing echo (the wet path; `dry` mixes the
+    /// input back).
+    Shifter(Shifter),
     /// A phaser (the wet path; `dry` mixes the input back).
     Phaser(Phaser),
     /// A phaser of second-order allpasses, its input mixed in (`dry` 0).
@@ -730,6 +1076,32 @@ pub enum EffectKind {
     Comb(Comb),
     /// A transient shaper, in place.
     Transient(Transient),
+    /// A two-rotor rotary speaker, its input mixed in by `mix`.
+    Rotary(Rotary),
+    /// A rhythmic amplitude gater.
+    Gater(Gater),
+    /// A beat-locked loop/stutter masher.
+    BeatMasher(BeatMasher),
+    /// A beat capture that replays reordered slices.
+    BeatSlicer(BeatSlicer),
+    /// A reverse granular delay.
+    ReverseGrain(ReverseGrain),
+    /// An overlap-add pitch shifter and time stretcher.
+    TransposeStretch(TransposeStretch),
+    /// A dual independent stereo delay (the wet path; `dry` mixes the input back).
+    DualDelay(DualDelay),
+    /// A stereo pitch-detuning widener, its own dry mixed in.
+    StereoDetune(StereoDetune),
+    /// A resonant multi-stage wah filter, in place.
+    Wah(Wah),
+    /// A multi-stage amplifier or distortion/overdrive pedal, in place.
+    AmpStack(AmpStack),
+    /// A speaker cabinet and room early-reflection simulator, in place.
+    Cabinet(Cabinet),
+    /// A ten-character harmonic saturator with bass crossover and 3-band EQ.
+    ColorSat(ColorSat),
+    /// A dynamic four-band spectral/formant morphing filter, in place.
+    SpectralMorph(SpectralMorph),
     /// Not carried, an insert: audio passes unchanged (its output gain trims
     /// processing that does not run); the translator reports it.
     Other,
@@ -751,10 +1123,10 @@ pub struct Filter {
     pub ladder: Option<Ladder>,
     pub damping: [f32; 3],
     pub gain: f32,
-    /// Octaves a [`ModKind::Cutoff`] depth of 1 moves the cutoff (the range
+    /// Octaves a [`ParamAddr::FilterCutoff`] depth of 1 moves the cutoff (the range
     /// of the format's cutoff control).
     pub octaves: f32,
-    /// Octaves of Q a [`ModKind::Resonance`] depth of 1 moves the damping
+    /// Octaves of Q a [`ParamAddr::FilterResonance`] depth of 1 moves the damping
     /// (the range of the format's resonance control); 0 when it has none.
     pub q_octaves: f32,
 }
@@ -823,6 +1195,15 @@ pub struct Script {
     pub data: Vec<(String, Vec<u8>)>,
     /// MIDI controllers that move this script's controls.
     pub links: Vec<CcLink>,
+    /// The folder of the resource container this script came with (the
+    /// folder its `get_folder` resource-container kind reads), when the
+    /// translator knows it: a multi's MIDI player keeps its own when folded
+    /// into the synth.
+    pub container: Option<std::path::PathBuf>,
+    /// Folded in from a multi's MIDI player part: it runs in front of the
+    /// instrument's own scripts, but its page belongs to that player's part,
+    /// not to this instrument's performance view.
+    pub player: bool,
 }
 
 /// Something the translator could not carry over, and how much it matters.
@@ -844,4 +1225,51 @@ pub enum Impact {
     Audible,
     /// Notes are missing or wrong.
     Broken,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_synced_rate_moves_along_the_note_ladder_and_stays_on_it() {
+        // 2/3 of a beat is place 18; four places on is 1/4 (place 22).
+        assert!((ladder_beats(0.666_666_7, 4.0) - 0.25).abs() < 1e-6);
+        assert_eq!(ladder_beats(2.0, -40.0), 128.0);
+        assert!((ladder_beats(1.0, 0.0) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn keystream_delegates_to_custom_transform_and_redacts_debug() {
+        struct OffsetXor(u8);
+        impl ByteTransform for OffsetXor {
+            fn apply(&self, offset: u64, bytes: &mut [u8]) {
+                for (i, b) in bytes.iter_mut().enumerate() {
+                    *b ^= self.0.wrapping_add((offset + i as u64) as u8);
+                }
+            }
+        }
+
+        let key = Keystream::new(Arc::new(OffsetXor(0x5a)));
+        assert_eq!(format!("{key:?}"), "Keystream(..)");
+        assert_eq!(key, key.clone());
+        assert_ne!(key, Keystream::new(Arc::new(OffsetXor(0x5a))));
+
+        let plain: Vec<u8> = (0..64u8).collect();
+        let mut buf = plain.clone();
+        key.apply(100, &mut buf);
+        assert_ne!(buf, plain);
+        key.apply(100, &mut buf);
+        assert_eq!(buf, plain);
+    }
+
+    /// An effect travels by value through racks and commands: an effect kind
+    /// that grows past this bound states its shared fields once instead.
+    /// [`Strip`] (a compressor and a waveshaper, one slot) sets it: 24 bytes
+    /// more per slot, against a second slot and its routing.
+    #[test]
+    fn an_effect_stays_small() {
+        let size = std::mem::size_of::<Effect>();
+        assert!(size <= 232, "ir::Effect is {size} bytes");
+    }
 }

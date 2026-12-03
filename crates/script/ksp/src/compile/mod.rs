@@ -19,6 +19,25 @@ const MAX_ARRAY: u32 = 1_000_000;
 /// Array fills longer than this run as a loop instead of unrolled stores.
 const UNROLL: u32 = 16;
 
+const CALLBACK_KINDS: &[(&str, CallbackKind)] = &[
+    ("init", CallbackKind::Init),
+    ("note", CallbackKind::Note),
+    ("release", CallbackKind::Release),
+    ("controller", CallbackKind::Controller),
+    ("poly_at", CallbackKind::PolyAt),
+    ("ui_control", CallbackKind::UiControl),
+    ("ui_controls", CallbackKind::UiControls),
+    ("ui_update", CallbackKind::UiUpdate),
+    ("listener", CallbackKind::Listener),
+    ("pgs_changed", CallbackKind::PgsChanged),
+    ("persistence_changed", CallbackKind::PersistenceChanged),
+    ("async_complete", CallbackKind::AsyncComplete),
+    ("rpn", CallbackKind::Rpn),
+    ("nrpn", CallbackKind::Nrpn),
+    ("note_controller", CallbackKind::NoteController),
+    ("midi_in", CallbackKind::MidiIn),
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ty {
     Int,
@@ -65,14 +84,92 @@ enum Home {
     Const(Value),
 }
 
+impl Home {
+    fn scalar_load(self) -> Option<Op> {
+        match self {
+            Self::Cell(n) => Some(Op::Load(n)),
+            Self::Text(n) => Some(Op::TLoad(n)),
+            Self::Poly(n) => Some(Op::LoadPoly(n)),
+            _ => None,
+        }
+    }
+
+    fn scalar_store(self) -> Option<Op> {
+        match self {
+            Self::Cell(n) => Some(Op::Store(n)),
+            Self::Text(n) => Some(Op::TStore(n)),
+            Self::Poly(n) => Some(Op::StorePoly(n)),
+            _ => None,
+        }
+    }
+
+    fn array_load(self) -> Option<Op> {
+        match self {
+            Self::Cells { base, len } => Some(Op::LoadAt { base, len }),
+            Self::Texts { base, len } => Some(Op::TLoadAt { base, len }),
+            _ => None,
+        }
+    }
+
+    fn array_store(self) -> Option<Op> {
+        match self {
+            Self::Cells { base, len } => Some(Op::StoreAt { base, len }),
+            Self::Texts { base, len } => Some(Op::TStoreAt { base, len }),
+            _ => None,
+        }
+    }
+
+    fn cell_span(self) -> (u32, u32, i32) {
+        match self {
+            Self::Cell(n) => (n, 1, 0),
+            Self::Cells { base, len } => (base, len, 0),
+            Self::Text(n) => (n, 1, 1),
+            Self::Texts { base, len } => (base, len, 1),
+            _ => (0, 0, 0),
+        }
+    }
+
+    fn to_cells(self, ty: Ty) -> Cells {
+        match self {
+            Self::Cell(base) if ty == Ty::Real => Cells::Real { base, len: 1 },
+            Self::Cell(base) => Cells::Int { base, len: 1 },
+            Self::Cells { base, len } if ty == Ty::Real => Cells::Real { base, len },
+            Self::Cells { base, len } => Cells::Int { base, len },
+            Self::Text(base) => Cells::Text { base, len: 1 },
+            Self::Texts { base, len } => Cells::Text { base, len },
+            Self::Poly(n) => Cells::Poly(n),
+            Self::Const(_) => Cells::Const,
+        }
+    }
+}
+
 /// The UI id of variable `v`: ids count every declaration from [`FIRST_UI_ID`].
 fn ui_id(v: usize) -> i32 {
     FIRST_UI_ID.saturating_add(i32::try_from(v).unwrap_or(i32::MAX))
 }
 
+fn lookup_str<T: Copy>(table: &[(&str, T)], key: &str) -> Option<T> {
+    table.iter().find_map(|&(k, v)| (k == key).then_some(v))
+}
+
+fn cmp_op(op: Bin) -> Option<Cmp> {
+    Some(match op {
+        Bin::Eq => Cmp::Eq,
+        Bin::Ne => Cmp::Ne,
+        Bin::Lt => Cmp::Lt,
+        Bin::Gt => Cmp::Gt,
+        Bin::Le => Cmp::Le,
+        Bin::Ge => Cmp::Ge,
+        _ => return None,
+    })
+}
+
 struct Var {
     name: Box<str>,
-    /// Element type.
+    /// Where it is declared: Kontakt compiles in one pass, so a use earlier in
+    /// the text is an error (conformance `fn_before_init_later_var`,
+    /// `order_note_before_init`).
+    at: u32,
     ty: Ty,
     home: Home,
     control: Option<u32>,
@@ -99,7 +196,7 @@ struct Function {
 pub fn compile<'a>(
     items: &[Item<'a>],
     conditions: Vec<String>,
-    view_names: &[(&'a str, Span, &'a [i32])],
+    view_names: &[(&'a str, Span, Option<ControlKind>, &'a [i32])],
 ) -> Result<Script, Error> {
     let mut c = Compiler::<'a>::default();
     for item in items {
@@ -120,16 +217,13 @@ pub fn compile<'a>(
         }
     }
     for item in items {
-        let body = match item {
-            Item::Callback { body, .. } | Item::Function { body, .. } => body,
-        };
+        let (Item::Callback { body, .. } | Item::Function { body, .. }) = item;
         c.declarations(body)?;
     }
-    for &(name, span, params) in view_names {
-        c.view_control(name, span, params)?;
+    for &(name, span, kind, params) in view_names {
+        c.view_control(name, span, kind, params)?;
     }
-    let mut callbacks: Vec<Callback> = Vec::new();
-    let mut roots = Vec::new();
+    let (mut callbacks, mut roots): (Vec<Callback>, Vec<Vec<usize>>) = (Vec::new(), Vec::new());
     for item in items {
         let entry = c.here();
         c.current = None;
@@ -141,13 +235,17 @@ pub fn compile<'a>(
                 arg,
                 body,
             } => {
-                let kind = callback_kind(name)
+                let kind = lookup_str(CALLBACK_KINDS, name)
                     .ok_or_else(|| Error::new(*span, format!("unknown callback {name}")))?;
                 let control = match (kind, arg) {
                     (CallbackKind::UiControl, Some((var, at))) => {
                         let v = c.lookup(var, *at)?;
-                        let control = c.vars.get(v).and_then(|v| v.control);
-                        Some(control.ok_or_else(|| Error::new(*at, "not a UI control"))?)
+                        Some(
+                            c.vars
+                                .get(v)
+                                .and_then(|v| v.control)
+                                .ok_or_else(|| Error::new(*at, "not a UI control"))?,
+                        )
                     }
                     (CallbackKind::UiControl, None) => {
                         return Err(Error::new(*span, "ui_control needs a control"));
@@ -158,14 +256,13 @@ pub fn compile<'a>(
                     (_, None) => None,
                 };
                 // Kontakt compiles a callback defined twice (ANALOG STRINGS ships
-                // several ui_control pairs). ponytail: the later one replaces the
-                // earlier, as a table keyed by control would; unverified in Kontakt.
-                c.in_init = kind == CallbackKind::Init;
-                if c.in_init {
+                // several ui_control pairs); the later one replaces the earlier.
+                c.callback = Some(kind);
+                if kind == CallbackKind::Init {
                     c.declared_ranges();
                 }
                 c.block(body)?;
-                c.in_init = false;
+                c.callback = None;
                 c.emit(Op::Exit);
                 let callback = Callback {
                     kind,
@@ -173,18 +270,17 @@ pub fn compile<'a>(
                     entry,
                 };
                 let called = std::mem::take(&mut c.called);
-                let at = callbacks
+                let pos = callbacks
                     .iter()
                     .position(|cb| cb.kind == kind && cb.control == control);
-                match at.and_then(|at| Some((callbacks.get_mut(at)?, roots.get_mut(at)?))) {
-                    Some((cb, root)) => {
-                        *cb = callback;
-                        *root = called;
-                    }
-                    None => {
-                        callbacks.push(callback);
-                        roots.push(called);
-                    }
+                if let Some((cb, root)) =
+                    pos.and_then(|at| Some((callbacks.get_mut(at)?, roots.get_mut(at)?)))
+                {
+                    *cb = callback;
+                    *root = called;
+                } else {
+                    callbacks.push(callback);
+                    roots.push(called);
                 }
             }
             Item::Function { name, body, .. } => {
@@ -216,16 +312,7 @@ pub fn compile<'a>(
         .iter()
         .map(|v| Variable {
             name: v.name.clone(),
-            cells: match v.home {
-                Home::Cell(base) if v.ty == Ty::Real => Cells::Real { base, len: 1 },
-                Home::Cell(base) => Cells::Int { base, len: 1 },
-                Home::Cells { base, len } if v.ty == Ty::Real => Cells::Real { base, len },
-                Home::Cells { base, len } => Cells::Int { base, len },
-                Home::Text(base) => Cells::Text { base, len: 1 },
-                Home::Texts { base, len } => Cells::Text { base, len },
-                Home::Poly(n) => Cells::Poly(n),
-                Home::Const(_) => Cells::Const,
-            },
+            cells: v.home.to_cells(v.ty),
             persistence: v.persistence,
         })
         .collect();
@@ -244,6 +331,8 @@ pub fn compile<'a>(
         variables,
         symbols: c.symbols,
         conditions,
+        shows: c.shows,
+        picks: c.picks,
     })
 }
 
@@ -265,11 +354,7 @@ fn call_depths(functions: &[Function]) -> Result<Vec<usize>, Error> {
             *d = VISITING;
         }
         let mut deepest = 0;
-        for &callee in functions
-            .get(f)
-            .map(|f| f.calls.as_slice())
-            .unwrap_or_default()
-        {
+        for &callee in functions.get(f).map_or(&[][..], |f| f.calls.as_slice()) {
             deepest = deepest.max(visit(callee, functions, depth)?);
         }
         if let Some(d) = depth.get_mut(f) {
@@ -282,26 +367,6 @@ fn call_depths(functions: &[Function]) -> Result<Vec<usize>, Error> {
         visit(f, functions, &mut depth)?;
     }
     Ok(depth)
-}
-
-fn callback_kind(name: &str) -> Option<CallbackKind> {
-    Some(match name {
-        "init" => CallbackKind::Init,
-        "note" => CallbackKind::Note,
-        "release" => CallbackKind::Release,
-        "controller" => CallbackKind::Controller,
-        "poly_at" => CallbackKind::PolyAt,
-        "ui_control" => CallbackKind::UiControl,
-        "ui_controls" => CallbackKind::UiControls,
-        "ui_update" => CallbackKind::UiUpdate,
-        "listener" => CallbackKind::Listener,
-        "pgs_changed" => CallbackKind::PgsChanged,
-        "persistence_changed" => CallbackKind::PersistenceChanged,
-        "async_complete" => CallbackKind::AsyncComplete,
-        "rpn" => CallbackKind::Rpn,
-        "nrpn" => CallbackKind::Nrpn,
-        _ => return None,
-    })
 }
 
 /// Element type and whether the name is an array, from its prefix.
@@ -331,8 +396,8 @@ struct Compiler<'a> {
     /// `Call` instructions waiting for their function's entry.
     fixups: Vec<(usize, usize)>,
     current: Option<usize>,
-    /// True while `on init`'s own body compiles.
-    in_init: bool,
+    /// The callback whose own body compiles (None in a function).
+    callback: Option<CallbackKind>,
     called: Vec<usize>,
     /// `continue` targets of the enclosing loops.
     loops: Vec<u32>,
@@ -345,8 +410,12 @@ struct Compiler<'a> {
     text_depth: usize,
     max_stack: usize,
     controls: Vec<Control>,
+    /// By control, which declaration parameters are constants (bit i: parameter i).
+    constant_params: Vec<u32>,
     symbols: Vec<Box<str>>,
     symbol_ids: HashMap<&'a str, i32>,
+    shows: Vec<(u32, u32)>,
+    picks: Vec<(u32, u32)>,
 }
 
 impl<'a> Compiler<'a> {
@@ -360,13 +429,12 @@ impl<'a> Compiler<'a> {
         let (ints, texts): (isize, isize) = match op {
             Op::Int(_) | Op::Real(_) | Op::Dup | Op::Load(_) | Op::LoadPoly(_) => (1, 0),
             Op::Text(_) | Op::TLoad(_) => (0, 1),
-            Op::Pop | Op::Store(_) | Op::StorePoly(_) | Op::JumpIfZero(_) | Op::Wait => (-1, 0),
-            Op::StoreAt { .. } => (-2, 0),
-            Op::TStore(_) | Op::TConcat => (0, -1),
-            Op::TLoadAt { .. } | Op::TFromInt | Op::TFromReal => (-1, 1),
-            Op::TStoreAt { .. } => (-1, -1),
-            Op::TEq => (1, -2),
-            Op::IAdd
+            Op::Pop
+            | Op::Store(_)
+            | Op::StorePoly(_)
+            | Op::JumpIfZero(_)
+            | Op::Wait
+            | Op::IAdd
             | Op::ISub
             | Op::IMul
             | Op::IDiv
@@ -382,6 +450,10 @@ impl<'a> Compiler<'a> {
             | Op::FDiv
             | Op::ICmp(_)
             | Op::FCmp(_) => (-1, 0),
+            Op::StoreAt { .. } => (-2, 0),
+            Op::TStore(_) | Op::TConcat => (0, -1),
+            Op::TLoadAt { .. } | Op::TFromInt | Op::TFromReal => (-1, 1),
+            Op::TStoreAt { .. } => (-1, -1),
             Op::Host {
                 ints,
                 texts,
@@ -399,11 +471,43 @@ impl<'a> Compiler<'a> {
         self.code.push(op);
     }
 
+    fn emit_all(&mut self, ops: impl IntoIterator<Item = Op>) {
+        ops.into_iter().for_each(|op| self.emit(op));
+    }
+
+    /// Emits a `for i in from..len` bytecode loop using `load_i`/`store_i` as the counter.
+    fn emit_counted_loop(
+        &mut self,
+        load_i: Op,
+        store_i: Op,
+        from: i32,
+        len: i32,
+        checked: bool,
+        body: impl FnOnce(&mut Self),
+    ) {
+        self.emit_all([Op::Int(from), store_i]);
+        let top = self.here();
+        if checked {
+            self.emit(Op::LoopCheck { exit: 0 });
+        }
+        self.emit_all([load_i, Op::Int(len), Op::ICmp(Cmp::Lt)]);
+        let leave = self.here();
+        self.emit(Op::JumpIfZero(0));
+        body(self);
+        self.emit_all([load_i, Op::Int(1), Op::IAdd, store_i, Op::Jump(top)]);
+        let end = self.here();
+        if checked {
+            self.emit(Op::LoopExit);
+            self.patch(top, end);
+        }
+        self.patch(leave, end);
+    }
+
     fn patch(&mut self, at: u32, target: u32) {
         if let Some(Op::Jump(t) | Op::JumpIfZero(t) | Op::LoopCheck { exit: t }) =
             self.code.get_mut(at as usize)
         {
-            *t = target
+            *t = target;
         }
     }
 
@@ -429,31 +533,83 @@ impl<'a> Compiler<'a> {
     }
 
     fn constant(&mut self, v: Value) -> Ty {
-        match v {
-            Value::Int(n) => self.emit(Op::Int(n)),
-            Value::Real(n) => self.emit(Op::Real(n)),
-            Value::Bool(b) => self.emit(Op::Int(i32::from(b))),
-        }
+        self.emit(match v {
+            Value::Int(n) => Op::Int(n),
+            Value::Real(n) => Op::Real(n),
+            Value::Bool(b) => Op::Int(i32::from(b)),
+        });
         v.ty()
     }
 
     fn scratch_poly(&mut self) -> u16 {
-        if let Some(n) = self.scratch_poly {
-            return n;
-        }
-        let n = self.poly;
-        self.poly += 1;
-        self.scratch_poly = Some(n);
-        n
+        *self.scratch_poly.get_or_insert_with(|| {
+            let n = self.poly;
+            self.poly += 1;
+            n
+        })
+    }
+
+    fn expr_as(&mut self, e: &Expr<'a>, want: Ty) -> Result<(), Error> {
+        self.expr_as_at(e, want, e.span)
+    }
+
+    fn expr_as_at(&mut self, e: &Expr<'a>, want: Ty, span: Span) -> Result<(), Error> {
+        let got = self.expr(e)?;
+        self.convert(got, want, span)
     }
 
     // ---- Names ----
 
     fn lookup(&self, name: &str, span: Span) -> Result<usize, Error> {
-        self.names
+        let v = self
+            .names
             .get(&name.to_ascii_lowercase())
             .copied()
-            .ok_or_else(|| Error::new(span, format!("{name} is not declared")))
+            .ok_or_else(|| Error::new(span, format!("{name} is not declared")))?;
+        if self.vars.get(v).is_some_and(|var| var.at > span.start) {
+            return Err(Error::new(
+                span,
+                format!("{name} is used before it is declared"),
+            ));
+        }
+        Ok(v)
+    }
+
+    /// `(picture, control)` when `args` set one of `pars` of a literal
+    /// `get_ui_id($picture)` from a value reading exactly one control,
+    /// unindexed or as an index (Script::shows, Script::names).
+    fn binding(&self, args: &[Expr<'a>], pars: &[&str]) -> Option<(u32, u32)> {
+        let [id, par, value] = args else { return None };
+        let ExprKind::Call(f, of) = &id.kind else {
+            return None;
+        };
+        let [
+            Expr {
+                kind: ExprKind::Var(picture, None),
+                ..
+            },
+        ] = of.as_slice()
+        else {
+            return None;
+        };
+        let ExprKind::Var(par, None) = &par.kind else {
+            return None;
+        };
+        let par = par.trim_start_matches('$');
+        if !f.eq_ignore_ascii_case("get_ui_id") || !pars.iter().any(|m| m.eq_ignore_ascii_case(par))
+        {
+            return None;
+        }
+        let mut read = Vec::new();
+        reads(value, &mut read);
+        let mut controls = read.iter().filter_map(|n| {
+            let v = *self.names.get(&n.to_ascii_lowercase())?;
+            self.vars.get(v)?.control.map(|_| v)
+        });
+        let control = controls.next()?;
+        let picture = *self.names.get(&picture.to_ascii_lowercase())?;
+        (controls.all(|c| c == control) && control != picture)
+            .then_some((picture as u32, control as u32))
     }
 
     fn var(&self, v: usize) -> Result<&Var, Error> {
@@ -465,27 +621,45 @@ impl<'a> Compiler<'a> {
     // ---- Statements ----
 
     fn block(&mut self, body: &[Stmt<'a>]) -> Result<(), Error> {
-        for s in body {
-            self.statement(s)?;
-        }
-        Ok(())
+        body.iter().try_for_each(|s| self.statement(s))
     }
 
     fn statement(&mut self, s: &Stmt<'a>) -> Result<(), Error> {
         match &s.kind {
             StmtKind::Declare(d) => self.declaration(d),
             StmtKind::Assign(target, value) => self.assign(target, value),
+            // Kontakt rejects `call` in on init however the function is written
+            // or placed, and takes it in on note (conformance `call_init_*`, `call_note_after`).
+            StmtKind::Call(_) if self.callback == Some(CallbackKind::Init) => {
+                Err(Error::new(s.span, "call is not allowed in on init"))
+            }
             StmtKind::Call(name) => self.call(name, s.span),
             StmtKind::Command(name, args) => {
-                let key = name.to_ascii_lowercase();
-                if self.function_names.contains_key(&key) {
-                    if !args.is_empty() {
-                        return Err(Error::new(s.span, "functions take no arguments"));
-                    }
-                    return self.call(name, s.span);
-                }
+                // A function is called with `call`: Kontakt rejects a bare `name`.
                 let b = Builtin::from_name(name)
                     .ok_or_else(|| Error::new(s.span, format!("unknown command {name}")))?;
+                const MOVES: &[&str] = &[
+                    "CONTROL_PAR_PICTURE_STATE",
+                    "CONTROL_PAR_POS_X",
+                    "CONTROL_PAR_POS_Y",
+                ];
+                let bound = match b {
+                    Builtin::SetControlPar => self.binding(args, MOVES).map(|p| (p, false)),
+                    Builtin::SetControlParStr => self
+                        .binding(args, &["CONTROL_PAR_PICTURE"])
+                        .map(|p| (p, true)),
+                    _ => None,
+                };
+                if let Some((pair, picked)) = bound {
+                    let list = if picked {
+                        &mut self.picks
+                    } else {
+                        &mut self.shows
+                    };
+                    if !list.contains(&pair) {
+                        list.push(pair);
+                    }
+                }
                 match self.builtin(b, args, s.span)? {
                     None => {}
                     Some(Ty::Text) => {
@@ -509,16 +683,13 @@ impl<'a> Compiler<'a> {
                 self.emit(Op::JumpIfZero(0));
                 self.block(yes)?;
                 if no.is_empty() {
-                    let end = self.here();
-                    self.patch(skip, end);
+                    self.patch(skip, self.here());
                 } else {
                     let over = self.here();
                     self.emit(Op::Jump(0));
-                    let other = self.here();
-                    self.patch(skip, other);
+                    self.patch(skip, self.here());
                     self.block(no)?;
-                    let end = self.here();
-                    self.patch(over, end);
+                    self.patch(over, self.here());
                 }
                 Ok(())
             }
@@ -548,6 +719,17 @@ impl<'a> Compiler<'a> {
             .get(&name.to_ascii_lowercase())
             .copied()
             .ok_or_else(|| Error::new(span, format!("unknown function {name}")))?;
+        // "The function has to be declared before it is called" (KSP manual).
+        if self
+            .functions
+            .get(f)
+            .is_some_and(|f| f.span.start > span.start)
+        {
+            return Err(Error::new(
+                span,
+                format!("{name} is called before it is defined"),
+            ));
+        }
         self.fixups.push((self.code.len(), f));
         if !self.called.contains(&f) {
             self.called.push(f);
@@ -559,44 +741,35 @@ impl<'a> Compiler<'a> {
     /// The selector stays on the stack while cases are tested and is popped
     /// before the chosen case runs.
     fn select(&mut self, value: &Expr<'a>, cases: &[Case<'a>]) -> Result<(), Error> {
-        let got = self.expr(value)?;
-        self.convert(got, Ty::Int, value.span)?;
+        self.expr_as(value, Ty::Int)?;
         let base = self.depth;
         let mut ends = Vec::with_capacity(cases.len());
         for case in cases {
             self.depth = base;
             let mut misses = Vec::with_capacity(2);
             self.emit(Op::Dup);
-            let got = self.expr(&case.low)?;
-            self.convert(got, Ty::Int, case.low.span)?;
+            self.expr_as(&case.low, Ty::Int)?;
             if let Some(high) = &case.high {
                 self.emit(Op::ICmp(Cmp::Ge));
                 misses.push(self.here());
-                self.emit(Op::JumpIfZero(0));
-                self.emit(Op::Dup);
-                let got = self.expr(high)?;
-                self.convert(got, Ty::Int, high.span)?;
+                self.emit_all([Op::JumpIfZero(0), Op::Dup]);
+                self.expr_as(high, Ty::Int)?;
                 self.emit(Op::ICmp(Cmp::Le));
             } else {
                 self.emit(Op::ICmp(Cmp::Eq));
             }
             misses.push(self.here());
-            self.emit(Op::JumpIfZero(0));
-            self.emit(Op::Pop);
+            self.emit_all([Op::JumpIfZero(0), Op::Pop]);
             self.block(&case.body)?;
             ends.push(self.here());
             self.emit(Op::Jump(0));
             let next = self.here();
-            for miss in misses {
-                self.patch(miss, next);
-            }
+            misses.into_iter().for_each(|m| self.patch(m, next));
         }
         self.depth = base;
         self.emit(Op::Pop);
         let end = self.here();
-        for at in ends {
-            self.patch(at, end);
-        }
+        ends.into_iter().for_each(|at| self.patch(at, end));
         Ok(())
     }
 
@@ -605,64 +778,39 @@ impl<'a> Compiler<'a> {
             return Err(Error::new(target.span, "expected a variable"));
         };
         let Ok(v) = self.lookup(name, target.span) else {
-            // Kontakt takes `%CC[n] := v` as set_controller (Vista ships it).
-            if let (Some(Builtin::Cc), Some(i)) = (Builtin::from_name(name), index) {
-                let got = self.expr(i)?;
-                self.convert(got, Ty::Int, i.span)?;
-                let got = self.expr(value)?;
-                self.convert(got, Ty::Int, value.span)?;
-                self.host(Action::SetController, 2, 0, Returns::Nothing);
-                return Ok(());
+            // Kontakt takes `%CC[n] := v` as set_controller and `$EVENT_VELOCITY := v`
+            // as `change_velo($EVENT_ID, v)`.
+            match (Builtin::from_name(name), index) {
+                (Some(Builtin::Cc), Some(i)) => {
+                    self.expr_as(i, Ty::Int)?;
+                    self.expr_as(value, Ty::Int)?;
+                    self.host(Action::SetController, 2, 0, Returns::Nothing);
+                    return Ok(());
+                }
+                (Some(Builtin::EventVelocity), None) => {
+                    self.host(Action::EventId, 0, 0, Returns::Int);
+                    self.expr_as(value, Ty::Int)?;
+                    self.host(Action::ChangeVelo, 2, 0, Returns::Nothing);
+                    return Ok(());
+                }
+                (Some(_), _) => {
+                    return Err(Error::new(target.span, format!("{name} is read-only")));
+                }
+                (None, _) if self.named_constant(name).is_some() => {
+                    return Err(Error::new(target.span, format!("{name} is read-only")));
+                }
+                _ => return Err(Error::new(target.span, format!("{name} is not declared"))),
             }
-            // `$EVENT_VELOCITY` is the one system variable a script may write,
-            // and what a write means is written down in the manual's
-            // `change_velo()` entry: "Once the velocity of a particular note
-            // event is changed, it becomes the new $EVENT_VELOCITY" — the
-            // variable is the running event's velocity, not a snapshot of the
-            // incoming message. So the write is `change_velo($EVENT_ID, v)`:
-            // the event's velocity, and every later read of the variable,
-            // become v. The corpus's users clamp the variable itself
-            // (`if ($EVENT_VELOCITY > 127) $EVENT_VELOCITY := 127 end if`, Snare
-            // 1 Off and 21 more) and then read it back, which is the same thing
-            // from the other side.
-            //
-            // That is also `change_velo()`'s own window: "only allowed in the
-            // on note callback and only works before the first wait() statement.
-            // If the voice is already running, only the value of the variable
-            // changes." Past the first `wait()` the engine leaves the running
-            // voice's velocity alone, as the manual says, but it does not keep a
-            // script-side copy, so a read after that point still sees the
-            // event's velocity rather than the number that was written.
-            // Recording that copy would need storage the front end does not
-            // have; all 22 of the corpus's writers do it in `on note`
-            // (measured: one generator, 22 instruments), which is the window the
-            // manual defines.
-            if let (Some(Builtin::EventVelocity), None) = (Builtin::from_name(name), index) {
-                self.host(Action::EventId, 0, 0, Returns::Int);
-                let got = self.expr(value)?;
-                self.convert(got, Ty::Int, value.span)?;
-                self.host(Action::ChangeVelo, 2, 0, Returns::Nothing);
-                return Ok(());
-            }
-            if Builtin::from_name(name).is_some() || self.named_constant(name).is_some() {
-                return Err(Error::new(target.span, format!("{name} is read-only")));
-            }
-            return Err(Error::new(target.span, format!("{name} is not declared")));
         };
         let var = self.var(v)?;
         let (ty, home) = (var.ty, var.home);
         match (home, index) {
             (Home::Const(_), _) => Err(Error::new(target.span, format!("{name} is a constant"))),
-            (Home::Cells { base, len } | Home::Texts { base, len }, Some(i)) => {
-                let got = self.expr(i)?;
-                self.convert(got, Ty::Int, i.span)?;
+            (h, Some(i)) if let Some(store) = h.array_store() => {
+                self.expr_as(i, Ty::Int)?;
                 let got = self.expr(value)?;
-                self.convert(got, ty, value.span)?;
-                self.emit(if ty == Ty::Text {
-                    Op::TStoreAt { base, len }
-                } else {
-                    Op::StoreAt { base, len }
-                });
+                self.stored(got, ty, value.span)?;
+                self.emit(store);
                 Ok(())
             }
             (Home::Cells { .. } | Home::Texts { .. }, None) => {
@@ -671,19 +819,27 @@ impl<'a> Compiler<'a> {
             (_, Some(i)) => Err(Error::new(i.span, format!("{name} is not an array"))),
             (_, None) => {
                 let got = self.expr(value)?;
-                self.convert(got, ty, value.span)?;
+                self.stored(got, ty, value.span)?;
                 self.store_scalar(home);
                 Ok(())
             }
         }
     }
 
+    /// [`Self::convert`] for an assignment: Kontakt rejects `$x := ($t = 1)`.
+    fn stored(&mut self, got: Ty, ty: Ty, span: Span) -> Result<(), Error> {
+        if (got, ty) == (Ty::Bool, Ty::Int) {
+            return Err(Error::new(
+                span,
+                "a boolean cannot be assigned to an integer",
+            ));
+        }
+        self.convert(got, ty, span)
+    }
+
     fn store_scalar(&mut self, home: Home) {
-        match home {
-            Home::Cell(n) => self.emit(Op::Store(n)),
-            Home::Text(n) => self.emit(Op::TStore(n)),
-            Home::Poly(n) => self.emit(Op::StorePoly(n)),
-            _ => {}
+        if let Some(op) = home.scalar_store() {
+            self.emit(op);
         }
     }
 }
@@ -692,4 +848,19 @@ fn int_literal(n: u64, span: Span) -> Result<i32, Error> {
     u32::try_from(n)
         .map(|n| n as i32)
         .map_err(|_| Error::new(span, "integer out of range"))
+}
+
+/// The unindexed variables `e` reads; an indexed array element is not a
+/// control's value.
+fn reads<'a>(e: &Expr<'a>, out: &mut Vec<&'a str>) {
+    match &e.kind {
+        ExprKind::Var(name, None) => out.push(name),
+        ExprKind::Var(_, Some(i)) | ExprKind::Unary(_, i) => reads(i, out),
+        ExprKind::Call(_, args) => args.iter().for_each(|a| reads(a, out)),
+        ExprKind::Binary(_, a, b) => {
+            reads(a, out);
+            reads(b, out);
+        }
+        ExprKind::Int(_) | ExprKind::Real(_) | ExprKind::Str(_) | ExprKind::Word(_) => {}
+    }
 }

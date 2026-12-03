@@ -12,15 +12,25 @@ pub struct Bus {
     pub sends: Vec<BusSend>,
     /// Plays on the main output; otherwise it only feeds its sends.
     pub to_main: bool,
-    /// Routes moving its inserts ([`ModKind::EffectParam`], `insert` a slot
-    /// of [`Self::inserts`]) and its sends' levels ([`ModKind::Send`]), from sources no note owns (a controller, pitch
-    /// bend, a script's value for every note, or [`Source::Blend`] of
+    /// The instrument's stereo output it plays on: 0 its main (after the
+    /// instrument's racks), `n` stem `n` beside it, which skips those racks.
+    pub output: u8,
+    /// The mixer's mute as the patch was saved: it silences the bus, and
+    /// the player can lift it.
+    pub muted: bool,
+    /// The mixer's solo as the patch was saved: while any bus is soloed,
+    /// every bus that is not is silenced (the host resolves it).
+    pub solo: bool,
+    /// Routes moving its inserts ([`ParamAddr::EffectParam`], `insert` a
+    /// slot of [`Self::inserts`]) and its sends' levels
+    /// ([`ParamAddr::BusSend`]), from sources no note owns (a controller,
+    /// pitch bend, a script's value for every note, or [`Source::Blend`] of
     /// [`Self::blends`]).
     ///
-    /// [`ModKind::EffectParam`]: crate::ModKind::EffectParam
-    /// [`ModKind::Send`]: crate::ModKind::Send
+    /// [`ParamAddr::EffectParam`]: crate::ParamAddr::EffectParam
+    /// [`ParamAddr::BusSend`]: crate::ParamAddr::BusSend
     /// [`Source::Blend`]: crate::Source::Blend
-    pub mods: Vec<crate::ModKind>,
+    pub mods: Vec<crate::ModRoute>,
     pub blends: Vec<crate::Blend>,
     /// Free-running oscillators [`Source::Lfo`] reads in this bus's routes
     /// and blends, from the engine's start.
@@ -39,6 +49,9 @@ impl Bus {
             inserts: Vec::new(),
             sends: Vec::new(),
             to_main: true,
+            output: 0,
+            muted: false,
+            solo: false,
             mods: Vec::new(),
             blends: Vec::new(),
             lfos: Vec::new(),

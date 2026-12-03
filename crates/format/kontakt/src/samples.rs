@@ -5,8 +5,16 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
+use contra_format::io::ReadAt;
+use contra_format::paths::{
+    DirCache, lexical_clean, normalize_separators, resolve_case_insensitive_bounded,
+    resolve_container_path, split_container_path, split_container_reference, strip_foreign_root,
+    suffix_match_components,
+};
 use contra_ir as ir;
 use ni_file::nkr::Archive;
+
+const ARCHIVE_EXTS: &[&str] = &["nkx", "nkr"];
 
 /// A sample's bytes: a whole file, or a member of a monolith or archive.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,27 +34,50 @@ pub(crate) struct Resolver {
     monolith: HashMap<String, Location>,
     /// Each archive opened once, with its member index.
     archives: HashMap<PathBuf, Option<(File, Archive)>>,
+    /// Per-directory listing cache for fast case-insensitive lookups on Linux.
+    dir_cache: DirCache,
     /// Lower-case basename to files under `root`, built on the first miss.
     loose: Option<HashMap<String, Vec<PathBuf>>>,
-    /// The library's keystream, read on the first encrypted member.
-    key: Option<std::sync::Arc<[u8]>>,
+    /// Streams by archive folder; moved archives can belong to another library.
+    keys: HashMap<PathBuf, std::sync::Arc<[u8]>>,
     /// Each name resolved once: a large table names the same file many times.
     resolved: HashMap<String, Option<Location>>,
+    /// Files checked to be under the root (each canonicalizes it).
+    #[cfg(test)]
+    inside_checks: std::cell::Cell<usize>,
+    /// Archive member headers a lookup read (not checked beforehand).
+    #[cfg(test)]
+    header_reads: std::cell::Cell<usize>,
+    /// Names the warm searched the bases for.
+    #[cfg(test)]
+    searches: std::cell::Cell<usize>,
 }
 
-/// `path` with `.` and `..` resolved by name, without touching the disk.
-fn lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for part in path.components() {
-        match part {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other),
-        }
+/// A file read at a position of its own (`pread`), so threads share one
+/// open file: what a header check reads it through.
+struct At<'a> {
+    file: &'a File,
+    at: u64,
+}
+
+impl std::io::Read for At<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.file.read_at(self.at, buf)?;
+        self.at += n as u64;
+        Ok(n)
     }
-    out
+}
+
+impl std::io::Seek for At<'_> {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
+        self.at = match to {
+            std::io::SeekFrom::Start(at) => at,
+            std::io::SeekFrom::Current(by) => self.at.checked_add_signed(by).ok_or_else(invalid)?,
+            std::io::SeekFrom::End(_) => return Err(std::io::ErrorKind::Unsupported.into()),
+        };
+        Ok(self.at)
+    }
 }
 
 impl Resolver {
@@ -57,7 +88,10 @@ impl Resolver {
     ) -> Result<Self, String> {
         // Canonical, so an empty or `./` parent, `..` or a symlink still
         // contains its candidates.
-        let instrument = &instrument.canonicalize().map_err(|e| e.to_string())?;
+        let instrument = &instrument
+            .canonicalize()
+            .or_else(|_| std::path::absolute(instrument))
+            .map_err(|e| e.to_string())?;
         let parent = instrument.parent().unwrap_or(Path::new("/"));
         let root = crate::resources::root(instrument);
         let root = root.canonicalize().unwrap_or(root);
@@ -68,9 +102,18 @@ impl Resolver {
         let mut members = HashMap::new();
         if let Some(container) = monolith {
             for item in container.items {
+                let Some(offset) = container
+                    .file_section_offset
+                    .checked_add(item.file_start_offset)
+                else {
+                    continue;
+                };
+                if offset.checked_add(item.file_size).is_none() {
+                    continue;
+                }
                 let location = Location {
                     file: instrument.to_path_buf(),
-                    offset: container.file_section_offset + item.file_start_offset,
+                    offset,
                     size: Some(item.file_size),
                     keystream: None,
                 };
@@ -85,15 +128,29 @@ impl Resolver {
             bases,
             monolith: members,
             archives: HashMap::new(),
+            dir_cache: DirCache::new(),
             loose: None,
-            key: None,
+            keys: HashMap::new(),
             resolved: HashMap::new(),
+            #[cfg(test)]
+            inside_checks: std::cell::Cell::new(0),
+            #[cfg(test)]
+            header_reads: std::cell::Cell::new(0),
+            #[cfg(test)]
+            searches: std::cell::Cell::new(0),
         })
     }
 
     /// Whether `file`, symlinks followed, is still under the (canonical) root.
     fn inside(&self, file: &Path) -> bool {
+        #[cfg(test)]
+        self.inside_checks.set(self.inside_checks.get() + 1);
         file.canonicalize().is_ok_and(|f| f.starts_with(&self.root))
+    }
+
+    /// An archive already opened was checked when it was.
+    fn can_open_archive(&self, archive: &Path) -> bool {
+        self.archives.contains_key(archive) || self.inside(archive)
     }
 
     /// The bytes of the sample the preset names `name`, if the library has it.
@@ -107,45 +164,164 @@ impl Resolver {
     }
 
     fn find(&mut self, name: &str) -> Result<Option<Location>, String> {
-        let name = name.replace(['\\', '|'], "/");
-        if let Some(found) = self.member(&name)? {
+        let normalized = normalize_separators(name);
+        if let Some(found) = self.member(&normalized)? {
             return Ok(Some(found));
         }
+
+        // Direct moved-folder remapping on absolute or Windows-authored paths
+        // (supports both loose files and moved `.nkx`/`.nkr` archives).
+        if let Some(found) = self.try_moved(Path::new(&normalized))? {
+            return Ok(Some(found));
+        }
+
+        // Candidate relative forms to test under each library base:
+        // the normalized path itself (with any leading `/` stripped so `join`
+        // stays inside the base) plus a stripped foreign-OS prefix (`C:/...`,
+        // `/Volumes/...`, `Macintosh HD:...`) if present.
+        let mut rels: Vec<String> = Vec::with_capacity(2);
+        let stripped_leading = normalized.trim_start_matches('/');
+        if !stripped_leading.is_empty() {
+            rels.push(stripped_leading.to_owned());
+        }
+        if let Some(foreign) = strip_foreign_root(&normalized)
+            && !foreign.is_empty()
+            && !rels.iter().any(|r| r == &foreign)
+        {
+            rels.push(foreign);
+        }
+
         // Relative to the instrument folder, then each folder above it in the library.
         for at in 0..self.bases.len() {
-            // `..` is normal in Kontakt's tables, but never past the root.
-            let Some(candidate) = self.bases.get(at).map(|b| lexical(&b.join(&name))) else {
+            let Some(base) = self.bases.get(at).cloned() else {
                 break;
             };
-            // Where the player said the folder moved to, root or not.
-            let moved = contra_format::moved(&candidate);
-            if moved != candidate && moved.is_file() {
-                return Ok(Some(whole(moved)));
-            }
-            if !candidate.starts_with(&self.root) {
-                continue;
-            }
-            if let Some((archive, member)) = archive_member(&candidate, &self.archives) {
-                // An archive already opened was checked when it was.
-                if (self.archives.contains_key(&archive) || self.inside(&archive))
-                    && let Some(found) = self.archive_entry(&archive, &member)?
-                {
+            for rel in &rels {
+                // `..` is normal in Kontakt's tables, but never past the root.
+                let candidate = lexical_clean(&base.join(rel));
+                if !candidate.starts_with(&self.root) {
+                    continue;
+                }
+                if let Some(found) = self.try_moved(&candidate)? {
                     return Ok(Some(found));
                 }
-            } else if candidate.is_file() && self.inside(&candidate) {
-                return Ok(Some(whole(candidate)));
+                if let Some((archive, member)) = self.resolve_archive(&base, &candidate, rel) {
+                    if self.can_open_archive(&archive)
+                        && let Some(found) = self.archive_entry(&archive, &member)?
+                    {
+                        return Ok(Some(found));
+                    }
+                } else if candidate.is_file() && self.inside(&candidate) {
+                    return Ok(Some(whole(candidate)));
+                } else if let Some(resolved) = resolve_case_insensitive_bounded(
+                    &base,
+                    &self.root,
+                    rel,
+                    Some(&mut self.dir_cache),
+                ) && resolved.is_file()
+                    && self.inside(&resolved)
+                {
+                    return Ok(Some(whole(resolved)));
+                }
             }
         }
-        // A moved archive: find the archive by name, keep the member exact.
-        if let Some((prefix, member)) = archive_reference(&name)
+
+        // A moved or relocated archive: find the archive by name, keep the member exact.
+        if let Some((prefix, member)) = split_container_reference(&normalized, ARCHIVE_EXTS)
             && let Some(archive) = self.by_name(prefix)?
+            && self.can_open_archive(&archive)
         {
             return self.archive_entry(&archive, member);
         }
-        match self.by_name(&name)? {
-            Some(file) => Ok(Some(whole(file))),
-            None => Ok(None),
+        match self.by_name(&normalized)? {
+            Some(file) if self.inside(&file) => Ok(Some(whole(file))),
+            _ => Ok(None),
         }
+    }
+
+    /// Checks whether `candidate` remaps via `contra_format::moved_with_case`
+    /// to an existing loose file or an `.nkx`/`.nkr` archive member, while
+    /// ensuring neither `..` traversal nor symlinks can escape the matched
+    /// destination root.
+    fn try_moved(&mut self, candidate: &Path) -> Result<Option<Location>, String> {
+        let Some(cleaned) = clean_no_escape(candidate) else {
+            return Ok(None);
+        };
+        let Some(moved) = contra_format::moved_with_case(&cleaned, Some(&mut self.dir_cache))
+        else {
+            return Ok(None);
+        };
+        if moved == cleaned
+            || moved
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Ok(None);
+        }
+        let Some((moved_root_raw, moved_root)) = moved_destination_root(&cleaned, &moved) else {
+            return Ok(None);
+        };
+        let in_moved_root = |path: &Path| {
+            path.canonicalize()
+                .is_ok_and(|canon| canon.starts_with(&moved_root))
+        };
+        if let Some((archive, member)) =
+            split_container_path(&moved, ARCHIVE_EXTS, |p| self.archives.contains_key(p))
+            && in_moved_root(&archive)
+            && let Some(found) = self.archive_entry(&archive, &member)?
+        {
+            return Ok(Some(found));
+        }
+        // Handle moved archive whose path differs in case on Linux
+        let moved_str = normalize_separators(&moved.to_string_lossy());
+        if let Some((prefix, member)) = split_container_reference(&moved_str, ARCHIVE_EXTS) {
+            let prefix_path = Path::new(prefix);
+            if prefix_path.is_file()
+                && in_moved_root(prefix_path)
+                && let Some(found) = self.archive_entry(prefix_path, member)?
+            {
+                return Ok(Some(found));
+            }
+            if let Some(rel_prefix) = strip_prefix_ascii_case(prefix_path, &moved_root_raw)
+                && let Some(rel_str) = rel_prefix.to_str()
+                && let Some(found_archive) = resolve_case_insensitive_bounded(
+                    &moved_root_raw,
+                    &moved_root_raw,
+                    rel_str,
+                    Some(&mut self.dir_cache),
+                )
+                && found_archive.is_file()
+                && in_moved_root(&found_archive)
+                && let Some(found) = self.archive_entry(&found_archive, member)?
+            {
+                return Ok(Some(found));
+            }
+        }
+        if moved.is_file() && in_moved_root(&moved) {
+            return Ok(Some(whole(moved)));
+        }
+        Ok(None)
+    }
+
+    /// Resolves an archive path either directly or case-insensitively on Linux.
+    fn resolve_archive(
+        &mut self,
+        base: &Path,
+        candidate: &Path,
+        rel: &str,
+    ) -> Option<(PathBuf, String)> {
+        if let Some(found) =
+            split_container_path(candidate, ARCHIVE_EXTS, |p| self.archives.contains_key(p))
+        {
+            return Some(found);
+        }
+        resolve_container_path(
+            base,
+            &self.root,
+            rel,
+            ARCHIVE_EXTS,
+            Some(&mut self.dir_cache),
+        )
     }
 
     /// A monolith member: the exact path, else a unique match of its basename.
@@ -182,6 +358,9 @@ impl Resolver {
         let (Ok(path), Ok(file)) = (path.canonicalize(), file.try_clone()) else {
             return;
         };
+        if !path.starts_with(&self.root) {
+            return;
+        }
         self.archives
             .entry(path)
             .or_insert_with(|| Some((file, index.clone())));
@@ -199,18 +378,19 @@ impl Resolver {
         self.archives.get(archive).unwrap_or(&None)
     }
 
-    /// [`Resolver::warm`] for the samples the live zones of `zones` name.
+    /// [`Resolver::warm`] for the samples the zones of `zones` name.
     pub(crate) fn warm_zones(
         &mut self,
         zones: &ni_file::kontakt::objects::ZoneList,
-        muted: &[bool],
         table: &HashMap<u32, String>,
     ) {
-        let used: std::collections::BTreeSet<u32> = (zones.zones().iter().zip(&zones.group_ids))
-            .filter_map(|(zone, &group)| {
+        let used: std::collections::BTreeSet<u32> = zones
+            .zones()
+            .iter()
+            .filter_map(|zone| {
                 let z = zone.params().ok()?;
-                let live = z.sample_present && !muted.get(group as usize).copied().unwrap_or(true);
-                live.then(|| u32::try_from(z.filename_id).unwrap_or(u32::MAX))
+                z.sample_present
+                    .then(|| u32::try_from(z.filename_id).unwrap_or(u32::MAX))
             })
             .collect();
         self.warm(
@@ -219,26 +399,83 @@ impl Resolver {
         );
     }
 
-    /// Reads the member headers of `names` in parallel, so the lookups that
-    /// follow find them in the page cache: on a cold disk each is a random
-    /// read, and one at a time they dominate the load.
+    /// Reads and checks the member headers of `names` in parallel (on a
+    /// cold disk each is a random read, and one at a time they dominate the
+    /// load), and resolves each name it found in an archive, so the lookups
+    /// that follow are found already.
     fn warm<'a>(&mut self, names: impl Iterator<Item = &'a str>) {
-        let mut named: Vec<(PathBuf, String)> = Vec::new();
+        let phase = contra_format::timing::span("warm: names");
+        let mut named: Vec<(&str, PathBuf, String)> = Vec::new();
+        // Each archive checked once (whether it may be opened): a library's
+        // thousands of samples sit in a few archives, and each check stats
+        // and canonicalizes it.
+        let mut checked: HashMap<PathBuf, bool> = HashMap::new();
+        // The archive (or none) each container prefix (`../Samples/a.nkx`)
+        // found: it depends on the prefix alone, so the names after the
+        // first in an archive skip the search.
+        let mut by_prefix: HashMap<String, Option<PathBuf>> = HashMap::new();
         for name in names {
-            let name = name.replace(['\\', '|'], "/");
-            let found = self.bases.iter().find_map(|base| {
-                let candidate = lexical(&base.join(&name));
-                if !candidate.starts_with(&self.root) {
-                    return None;
-                }
-                archive_member(&candidate, &self.archives)
+            let normalized = normalize_separators(name);
+            let rel = normalized.trim_start_matches('/');
+            // Only a plain member (no `.`/`..`/empty part, no archive in it)
+            // reads the same however its path is cleaned.
+            let plain = split_container_reference(rel, ARCHIVE_EXTS).filter(|(_, member)| {
+                member
+                    .split('/')
+                    .all(|p| !p.is_empty() && p != "." && p != "..")
+                    && split_container_reference(&format!("{member}/x"), ARCHIVE_EXTS).is_none()
             });
+            if let Some((prefix, member)) = plain
+                && let Some(archive) = by_prefix.get(prefix)
+            {
+                named.extend(archive.clone().map(|a| (name, a, member.to_owned())));
+                continue;
+            }
+            #[cfg(test)]
+            self.searches.set(self.searches.get() + 1);
+            let mut found = None;
+            for at in 0..self.bases.len() {
+                let Some(base) = self.bases.get(at).cloned() else {
+                    break;
+                };
+                let candidate = lexical_clean(&base.join(rel));
+                if !candidate.starts_with(&self.root) {
+                    continue;
+                }
+                let known = split_container_path(&candidate, ARCHIVE_EXTS, |p| {
+                    checked.contains_key(p) || self.archives.contains_key(p)
+                });
+                let Some((archive, member)) =
+                    known.or_else(|| self.resolve_archive(&base, &candidate, rel))
+                else {
+                    continue;
+                };
+                let open = match checked.get(&archive) {
+                    Some(&open) => open,
+                    None => *checked
+                        .entry(archive.clone())
+                        .or_insert(self.can_open_archive(&archive)),
+                };
+                if open {
+                    found = Some((name, archive, member));
+                    break;
+                }
+            }
+            if let Some((prefix, member)) = plain
+                && found
+                    .as_ref()
+                    .is_none_or(|f: &(&str, PathBuf, String)| f.2 == member)
+            {
+                by_prefix.insert(prefix.to_owned(), found.as_ref().map(|f| f.1.clone()));
+            }
             named.extend(found);
         }
+        drop(phase);
+        let phase = contra_format::timing::span("warm: archive indexes");
         // Open the archives (each reads its directory) side by side.
         let mut missing: Vec<&PathBuf> = named
             .iter()
-            .map(|(archive, _)| archive)
+            .map(|(_, archive, _)| archive)
             .filter(|a| !self.archives.contains_key(*a))
             .collect();
         missing.sort();
@@ -259,32 +496,71 @@ impl Resolver {
             handles.into_iter().filter_map(|h| h.join().ok()).collect()
         });
         self.archives.extend(opened);
-        let mut wanted: Vec<(PathBuf, u64)> = (named.iter())
-            .filter_map(|(archive, member)| {
+        drop(phase);
+        let _phase = contra_format::timing::span("warm: headers");
+        // Each member's header is checked here, side by side, and kept in
+        // its index: the lookups that follow read nothing more.
+        let mut wanted: Vec<(u64, &PathBuf, &str)> = (named.iter())
+            .filter_map(|(_, archive, member)| {
                 let (_, index) = self.archives.get(archive)?.as_ref()?;
-                Some((archive.clone(), index.find(member)?.header_offset))
+                let entry = index.find(member).filter(|e| !e.checked)?;
+                Some((entry.header_offset, archive, member.as_str()))
             })
             .collect();
-        wanted.sort();
+        wanted.sort_unstable();
         let archives = &self.archives;
         let lanes = 16;
-        std::thread::scope(|scope| {
-            for lane in 0..lanes {
-                let wanted = &wanted;
-                scope.spawn(move || {
-                    let mut header = [0u8; 31];
-                    for (archive, offset) in wanted.iter().skip(lane).step_by(lanes) {
-                        if let Some(Some((file, _))) = archives.get(archive) {
-                            // Only the page cache matters; a short or failed read is fine.
-                            let _ = read_at(file, &mut header, *offset);
+        let checked: Vec<(PathBuf, ni_file::nkr::Entry)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..lanes)
+                .map(|lane| {
+                    let wanted = &wanted;
+                    scope.spawn(move || {
+                        let mut checked = Vec::new();
+                        for &(_, archive, member) in wanted.iter().skip(lane).step_by(lanes) {
+                            if let Some(Some((file, index))) = archives.get(archive)
+                                // A failed read leaves it to its lookup.
+                                && let Ok(Some(entry)) = index.member(At { file, at: 0 }, member)
+                            {
+                                checked.push((archive.clone(), entry));
+                            }
                         }
-                    }
-                });
-            }
+                        checked
+                    })
+                })
+                .collect();
+            (handles.into_iter())
+                .filter_map(|h| h.join().ok())
+                .flatten()
+                .collect()
         });
+        for (archive, entry) in checked {
+            if let Some(Some((_, index))) = self.archives.get_mut(&archive) {
+                index.keep(entry);
+            }
+        }
+        // What [`Resolver::find`] would answer, found here: its first base
+        // whose archive opens and holds the member. Only when nothing comes
+        // before an archive there (a monolith's own members, a moved
+        // folder); a name not found, or found damaged, is left to it.
+        if !self.monolith.is_empty() || contra_format::any_moved() {
+            return;
+        }
+        for (name, archive, member) in named {
+            if !self.resolved.contains_key(name)
+                && let Ok(Some(at)) = self.archive_entry(&archive, &member)
+            {
+                self.resolved.insert(name.to_owned(), Some(at));
+            }
+        }
     }
 
     fn archive_entry(&mut self, archive: &Path, member: &str) -> Result<Option<Location>, String> {
+        #[cfg(test)]
+        if let Some(Some((_, index))) = self.archives.get(archive)
+            && index.find(member).is_some_and(|e| !e.checked)
+        {
+            self.header_reads.set(self.header_reads.get() + 1);
+        }
         let index = self.open(archive);
         let Some((file, index)) = index else {
             return Ok(None);
@@ -298,16 +574,24 @@ impl Resolver {
         let keystream = match (entry.encoded, entry.key_index) {
             (false, _) | (true, 0xff) => None,
             (true, 0x100) => {
-                let stream = match &self.key {
-                    Some(key) => key.clone(),
-                    None => self.key.insert(crate::access::keystream(archive)?).clone(),
+                let stream = match self
+                    .keys
+                    .entry(archive.parent().unwrap_or(archive).to_path_buf())
+                {
+                    std::collections::hash_map::Entry::Occupied(key) => key.get().clone(),
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        let key = crate::access::keystream(archive)
+                            .map_err(|e| format!("protected archive (Native Access): {e}"))?;
+                        slot.insert(key).clone()
+                    }
                 };
-                Some(ir::Keystream::Repeat {
-                    stream,
-                    origin: entry.offset,
-                })
+                Some(crate::access::repeat_keystream(stream, entry.offset))
             }
-            (true, other) => return Err(format!("archive cipher {other:#x}")),
+            (true, other) => {
+                return Err(format!(
+                    "protected archive (Native Access): unsupported archive cipher {other:#x}"
+                ));
+            }
         };
         Ok(Some(Location {
             file: archive.to_path_buf(),
@@ -318,14 +602,17 @@ impl Resolver {
     }
 
     /// A file under the root with this name: the only one, else the one whose
-    /// folders match the most trailing components of `name`.
+    /// folders match the most trailing components of `name` (respecting
+    /// path-component boundaries).
     fn by_name(&mut self, name: &str) -> Result<Option<PathBuf>, String> {
-        let base = name.rsplit('/').next().unwrap_or(name).to_lowercase();
+        let base = name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
         let root = &self.root;
         let loose = self.loose.get_or_insert_with(|| {
             let mut index = HashMap::<String, Vec<PathBuf>>::new();
             walk(root, &mut |file| {
-                let key = file.file_name().map(|n| n.to_string_lossy().to_lowercase());
+                let key = file
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_ascii_lowercase());
                 index.entry(key.unwrap_or_default()).or_default().push(file);
             });
             index
@@ -338,17 +625,15 @@ impl Resolver {
         }
         let parts: Vec<_> = name
             .split('/')
-            .filter(|s| !s.is_empty() && *s != "..")
+            .filter(|s| !s.is_empty() && *s != ".." && *s != ".")
             .collect();
         for n in (2..=parts.len()).rev() {
-            let suffix = parts
-                .get(parts.len() - n..)
-                .unwrap_or_default()
-                .join("/")
-                .to_lowercase();
+            let Some(suffix) = parts.get(parts.len() - n..) else {
+                continue;
+            };
             let mut found = matches
                 .iter()
-                .filter(|p| p.to_string_lossy().to_lowercase().ends_with(&suffix));
+                .filter(|p| suffix_match_components(p, suffix));
             if let (Some(only), None) = (found.next(), found.next()) {
                 return Ok(Some(only.clone()));
             }
@@ -366,35 +651,76 @@ fn whole(file: PathBuf) -> Location {
     }
 }
 
-/// `…/x.nkx/member` split into the archive and its member, when x.nkx is a file.
-/// An archive already opened is a file: no stat to say so again.
-fn archive_member(
-    path: &Path,
-    opened: &HashMap<PathBuf, Option<(File, Archive)>>,
-) -> Option<(PathBuf, String)> {
-    path.ancestors().skip(1).find_map(|parent| {
-        let is_archive = parent
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("nkx") || e.eq_ignore_ascii_case("nkr"));
-        (is_archive && (opened.contains_key(parent) || parent.is_file())).then(|| {
-            let member = path
-                .strip_prefix(parent)
-                .ok()?
-                .to_string_lossy()
-                .replace('\\', "/");
-            Some((parent.to_path_buf(), member))
-        })?
-    })
+/// Cleans `.` and `..` components without allowing `..` to escape past the
+/// root, Windows drive prefix, or relative start.
+fn clean_no_escape(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    let mut depth: usize = 0;
+    let mut first_normal = true;
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::Prefix(_) | Component::RootDir => {
+                out.push(part);
+                first_normal = false;
+            }
+            Component::Normal(seg) => {
+                // Treat a leading Windows drive component (`C:`) on Unix as an
+                // anchor that `..` must never pop past.
+                let is_drive = first_normal
+                    && seg.to_str().is_some_and(
+                        |s| matches!(s.as_bytes(), [c, b':'] if c.is_ascii_alphabetic()),
+                    );
+                first_normal = false;
+                out.push(seg);
+                if !is_drive {
+                    depth += 1;
+                }
+            }
+            Component::ParentDir => {
+                if depth == 0 {
+                    return None;
+                }
+                out.pop();
+                depth -= 1;
+            }
+        }
+    }
+    Some(out)
 }
 
-fn archive_reference(name: &str) -> Option<(&str, &str)> {
-    name.match_indices('/').find_map(|(at, _)| {
-        let (prefix, rest) = (name.get(..at)?, name.get(at + 1..)?);
-        Path::new(prefix)
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("nkx") || e.eq_ignore_ascii_case("nkr"))
-            .then_some((prefix, rest))
-    })
+/// Discovers the destination root `(raw, canonical)` of the moved-folder rule
+/// that remapped `cleaned` to `moved`.
+fn moved_destination_root(cleaned: &Path, moved: &Path) -> Option<(PathBuf, PathBuf)> {
+    let mut root = None;
+    for ancestor in cleaned.ancestors() {
+        let Some(mapped) = contra_format::moved_with_case(ancestor, None) else {
+            break;
+        };
+        if strip_prefix_ascii_case(moved, &mapped).is_some() {
+            root = Some(mapped);
+        } else {
+            break;
+        }
+    }
+    let raw = root?;
+    let canon = raw.canonicalize().ok()?;
+    Some((raw, canon))
+}
+
+fn strip_prefix_ascii_case(path: &Path, prefix: &Path) -> Option<PathBuf> {
+    let mut parts = path.components();
+    for expected in prefix.components() {
+        if !parts
+            .next()?
+            .as_os_str()
+            .eq_ignore_ascii_case(expected.as_os_str())
+        {
+            return None;
+        }
+    }
+    Some(parts.collect())
 }
 
 fn walk(dir: &Path, found: &mut impl FnMut(PathBuf)) {
@@ -410,14 +736,260 @@ fn walk(dir: &Path, found: &mut impl FnMut(PathBuf)) {
     }
 }
 
-/// Reads at `at` without moving the file's cursor, so lanes can share a file.
-#[cfg(unix)]
-fn read_at(file: &std::fs::File, out: &mut [u8], at: u64) -> std::io::Result<usize> {
-    std::os::unix::fs::FileExt::read_at(file, out, at)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Reads at `at` (Windows moves the cursor; header warming never uses it).
-#[cfg(windows)]
-fn read_at(file: &std::fs::File, out: &mut [u8], at: u64) -> std::io::Result<usize> {
-    std::os::windows::fs::FileExt::seek_read(file, out, at)
+    /// An archive of `n` plain members `0.ncw`..: a directory, then each
+    /// member's 22-byte header and 4 bytes.
+    fn archive(n: u32) -> Vec<u8> {
+        let names: Vec<Vec<u8>> = (0..n)
+            .map(|m| {
+                format!("{m}.ncw")
+                    .encode_utf16()
+                    .chain([0])
+                    .flat_map(u16::to_le_bytes)
+                    .collect()
+            })
+            .collect();
+        let directory = 22 + names.iter().map(|b| 8 + b.len()).sum::<usize>();
+        let mut bytes = 0x5e70_ac54u32.to_le_bytes().to_vec();
+        bytes.extend(0x110u16.to_le_bytes());
+        bytes.extend([0; 8]);
+        bytes.extend(n.to_le_bytes());
+        bytes.extend([0; 4]);
+        for (m, name) in (0u32..).zip(&names) {
+            let at = directory as u32 + m * 26;
+            bytes.extend((8 + name.len() as u16).to_le_bytes());
+            bytes.extend(at.to_le_bytes());
+            bytes.extend(0u16.to_le_bytes());
+            bytes.extend(name);
+        }
+        for _ in 0..n {
+            bytes.extend(0x2ae9_05fau32.to_le_bytes());
+            bytes.extend(0x110u16.to_le_bytes());
+            bytes.extend([0; 4]);
+            bytes.extend(0xffu32.to_le_bytes());
+            bytes.extend(4u32.to_le_bytes());
+            bytes.extend([0; 4]);
+            bytes.extend([1, 2, 3, 4]);
+        }
+        bytes
+    }
+
+    /// Held by the tests that set or rely on the process's moved folders.
+    static MOVED: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// The headers a warm checked stay checked and its names resolved:
+    /// resolving every sample then reads no member header again.
+    #[test]
+    fn a_warmed_archive_resolves_its_samples_without_reading_headers() {
+        let _moved = MOVED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = std::env::temp_dir().join(format!("contra-headers-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Samples")).unwrap();
+        std::fs::write(dir.join("Samples/pack.nkx"), archive(200)).unwrap();
+        let instrument = dir.join("x.nki");
+        std::fs::write(&instrument, b"").unwrap();
+        let mut resolver = Resolver::new(&instrument, None).unwrap();
+        let names: Vec<String> = (0..200)
+            .map(|n| format!("Samples/pack.nkx/{n}.ncw"))
+            .collect();
+        resolver.warm(names.iter().map(String::as_str));
+        assert_eq!(resolver.resolved.len(), 200, "every name found by the warm");
+        assert_eq!(resolver.searches.get(), 1, "one search for the archive");
+        for name in &names {
+            let at = resolver.resolve(name).unwrap().expect(name);
+            assert_eq!(at.size, Some(4), "{name}");
+        }
+        assert_eq!(resolver.header_reads.get(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A library's samples sit in a few archives: warming thousands of
+    /// names checks each archive once, not once per name.
+    #[test]
+    fn warming_many_names_checks_their_archive_once() {
+        let dir = std::env::temp_dir().join(format!("contra-warm-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Samples")).unwrap();
+        std::fs::write(dir.join("Samples/pack.nkx"), b"").unwrap();
+        let instrument = dir.join("x.nki");
+        std::fs::write(&instrument, b"").unwrap();
+        let mut resolver = Resolver::new(&instrument, None).unwrap();
+        let names: Vec<String> = (0..1000)
+            .map(|n| format!("Samples/pack.nkx/{n}.ncw"))
+            .collect();
+        resolver.warm(names.iter().map(String::as_str));
+        assert_eq!(resolver.inside_checks.get(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn resolves_case_insensitive_windows_and_foreign_paths_on_linux() {
+        let root =
+            std::env::temp_dir().join(format!("contra-samples-linux-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Instruments")).unwrap();
+        std::fs::create_dir_all(root.join("Samples/Close")).unwrap();
+        std::fs::create_dir_all(root.join("Samples/NotClose")).unwrap();
+        let inst = root.join("Instruments/Patch.nki");
+        std::fs::write(&inst, b"").unwrap();
+        let close_wav = root.join("Samples/Close/C4.WAV");
+        let not_close_wav = root.join("Samples/NotClose/C4.WAV");
+        std::fs::write(&close_wav, b"riff").unwrap();
+        std::fs::write(&not_close_wav, b"riff").unwrap();
+
+        let mut resolver = Resolver::new(&inst, None).unwrap();
+
+        // Case-insensitive relative Windows path with backslashes
+        let found = resolver
+            .resolve(r"..\samples\close\c4.wav")
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.file, close_wav.canonicalize().unwrap());
+
+        // Windows drive-letter absolute path falling back to component-boundary suffix
+        let found = resolver
+            .resolve(r"D:\OldDrive\MyLib\Samples\Close\c4.wav")
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.file, close_wav.canonicalize().unwrap());
+
+        // Component boundary check: `Close/c4.wav` must NOT falsely match `NotClose/C4.WAV`
+        let found = resolver.resolve("Close/c4.wav").unwrap().unwrap();
+        assert_eq!(found.file, close_wav.canonicalize().unwrap());
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn resolves_samples_in_non_standard_samples_folder_name() {
+        let root =
+            std::env::temp_dir().join(format!("contra-samples-altroot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Instruments")).unwrap();
+        std::fs::create_dir_all(root.join("Morphology Samples/Drones")).unwrap();
+        let inst = root.join("Instruments/Patch.nki");
+        std::fs::write(&inst, b"").unwrap();
+        let wav = root.join("Morphology Samples/Drones/Pad.WAV");
+        std::fs::write(&wav, b"riff").unwrap();
+
+        let mut resolver = Resolver::new(&inst, None).unwrap();
+        let found = resolver
+            .resolve(r"..\morphology samples\drones\pad.wav")
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.file, wav.canonicalize().unwrap());
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn try_moved_blocks_path_traversal_and_symlink_escapes() {
+        let base =
+            std::env::temp_dir().join(format!("contra-samples-traversal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let lib = base.join("Lib");
+        let moved_dest = base.join("MovedDest");
+        let outside = base.join("Outside");
+        let other_moved = base.join("OtherMoved");
+        std::fs::create_dir_all(lib.join("Instruments")).unwrap();
+        std::fs::create_dir_all(lib.join("Samples")).unwrap();
+        std::fs::create_dir_all(moved_dest.join("Samples")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&other_moved).unwrap();
+
+        let inst = lib.join("Instruments/Patch.nki");
+        std::fs::write(&inst, b"").unwrap();
+        let legit = moved_dest.join("Samples/C4.WAV");
+        std::fs::write(&legit, b"riff").unwrap();
+        let secret = outside.join("secret.wav");
+        std::fs::write(&secret, b"secret").unwrap();
+        let other_secret = other_moved.join("other.wav");
+        std::fs::write(&other_secret, b"other").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&secret, moved_dest.join("Samples/escape.wav")).unwrap();
+        }
+
+        let old_prefix = base.join("OldLocation/MyLib");
+        let other_old = base.join("OtherLib");
+        let _moved = MOVED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        contra_format::set_moved(&[
+            (old_prefix.clone(), moved_dest.clone()),
+            (PathBuf::from("C:/OldLib"), moved_dest.clone()),
+            (other_old, other_moved),
+        ]);
+
+        let mut resolver = Resolver::new(&inst, None).unwrap();
+
+        // An archive member is not a filesystem path, so only its ancestor is case-corrected.
+        let archive = moved_dest.join("Samples/Library.NKX");
+        std::fs::write(&archive, b"not an archive").unwrap();
+        let requested = old_prefix.join("samples/library.nkx/member.wav");
+        let mapped = contra_format::moved_with_case(&requested, None).unwrap();
+        let (raw_root, canonical_root) = moved_destination_root(&requested, &mapped).unwrap();
+        assert_eq!(raw_root, moved_dest);
+        assert_eq!(canonical_root, moved_dest.canonicalize().unwrap());
+        let archive_prefix = mapped.parent().unwrap();
+        let relative = strip_prefix_ascii_case(archive_prefix, &raw_root).unwrap();
+        let resolved = resolve_case_insensitive_bounded(
+            &raw_root,
+            &raw_root,
+            relative.to_str().unwrap(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(resolved, archive);
+
+        // Legitimate moved sample resolves cleanly (including case-insensitive lookup).
+        let ok = resolver
+            .resolve(&format!("{}/samples/c4.wav", old_prefix.display()))
+            .unwrap();
+        assert_eq!(ok.map(|l| l.file), Some(legit.clone()));
+
+        // Legitimate internal `..` that stays within the moved prefix resolves cleanly.
+        let ok_internal = resolver
+            .resolve(&format!(
+                "{}/Instruments/../Samples/C4.WAV",
+                old_prefix.display()
+            ))
+            .unwrap();
+        assert_eq!(ok_internal.map(|l| l.file), Some(legit));
+
+        // Traversal via `..` escaping the moved destination root is rejected.
+        let escaped_posix = resolver
+            .resolve(&format!(
+                "{}/../../Outside/secret.wav",
+                old_prefix.display()
+            ))
+            .unwrap();
+        assert_eq!(escaped_posix, None);
+
+        // Windows-style drive prefix traversal escaping the moved root is rejected.
+        let escaped_win = resolver
+            .resolve(r"C:\OldLib\..\..\Outside\secret.wav")
+            .unwrap();
+        assert_eq!(escaped_win, None);
+
+        // Relative `..` escaping the library root cannot trigger another library's moved rule.
+        let escaped_rel = resolver.resolve("../../OtherLib/other.wav").unwrap();
+        assert_eq!(escaped_rel, None);
+
+        // Symlink inside moved destination pointing outside the moved root is rejected.
+        #[cfg(unix)]
+        {
+            let escaped_symlink = resolver
+                .resolve(&format!("{}/Samples/escape.wav", old_prefix.display()))
+                .unwrap();
+            assert_eq!(escaped_symlink, None);
+        }
+
+        contra_format::set_moved(&[]);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 }

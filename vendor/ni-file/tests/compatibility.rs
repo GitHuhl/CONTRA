@@ -1112,7 +1112,7 @@ mod modulation {
         assert_eq!(velocity.source, ModSource::Velocity);
         let target = &velocity.targets[0];
         assert_eq!(
-            (target.param.as_str(), target.slot, target.invert),
+            (target.param.as_str(), target.slot, target.table_open),
             ("volume", None, false)
         );
         assert_eq!((target.intensity, target.lag_ms), (0.5, 250));
@@ -1124,7 +1124,7 @@ mod modulation {
         assert_eq!(cc.source, ModSource::MidiCc(11));
         let target = &cc.targets[0];
         assert_eq!(
-            (target.param.as_str(), target.slot, target.invert),
+            (target.param.as_str(), target.slot, target.table_open),
             ("eqGain1", Some(2), true)
         );
         let shaper = target.shaper.as_ref().unwrap();
@@ -1133,7 +1133,7 @@ mod modulation {
     }
 
     #[test]
-    fn unassigned_external_mod_has_a_shorter_tail() {
+    fn zone_envelope_external_mod_has_a_shorter_tail() {
         let mut data = 1u32.to_le_bytes().to_vec();
         target_header(&mut data, "volume", None, false);
         data.push(0);
@@ -1143,7 +1143,7 @@ mod modulation {
         data.extend(33u32.to_le_bytes());
         let chunk = structured(0x0C, 0x101, &data, &[], &[]);
         let params = ExternalMod::try_from(&chunk).unwrap().params().unwrap();
-        assert_eq!(params.source, ModSource::Unassigned);
+        assert_eq!(params.source, ModSource::ZoneEnvelope);
         assert_eq!(params.unknown_id, 33);
     }
 

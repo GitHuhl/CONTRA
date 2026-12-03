@@ -2,29 +2,43 @@ pub mod audio_tap;
 pub mod buffer;
 pub mod bus;
 pub mod bus_routing;
+pub mod c_abi_driver;
 pub mod chunked_process;
 pub mod config;
 pub mod custom_state;
+pub mod delay;
 pub mod denormal;
 pub mod editor;
 pub mod events;
 pub mod export;
+pub mod gesture_mailbox;
+pub mod heap_init;
+pub mod host_queue;
 pub mod info;
+pub mod local_params;
+pub mod main_thread;
 pub mod meters;
 pub mod midi;
+pub mod param_batch;
 pub mod plugin;
+pub mod prefs;
 pub mod presets;
 pub mod process;
 pub mod rt;
+pub mod rt_pool;
 pub mod screenshot;
 pub mod snapshot;
 pub mod state;
+mod sync;
 pub mod tasks;
+pub mod thread;
 pub mod transport;
 pub mod ump;
+pub mod undo;
 pub mod util;
 pub mod wrapper;
 
+pub use audio_tap::{AudioTap, TelemetrySlot};
 pub use buffer::{AudioBuffer, RawBufferScratch};
 pub use bus::{BusConfig, BusKind, BusLayout, ChannelConfig};
 pub use bus_routing::{
@@ -32,7 +46,10 @@ pub use bus_routing::{
     bus_layouts_fit_routing,
 };
 pub use config::{AudioConfig, ProcessMode};
-pub use editor::{Editor, EditorBuilder, IntoEditor, PluginContext};
+pub use editor::{
+    Editor, EditorBuilder, EditorFeedback, HostContext, IntoEditor, NoEditor, ParamModulation,
+    PluginContext,
+};
 pub use events::{
     AuEventMetadata, Event, EventBody, EventList, ExactAddress, ExactEvent, ExactEventBody,
     ExactEventMetadata, ExactEventQualifiers, ExactEventRef, ExactEventToken, ExactNoteAddress,
@@ -40,12 +57,20 @@ pub use events::{
     RawUmp, SYSEX_POOL_PREALLOC, TransportInfo, Vst3EventMetadata,
 };
 pub use export::PluginExport;
-pub use info::{AutomationConfig, MidiDialect, PluginCategory, PluginInfo};
+pub use gesture_mailbox::{EditorHostOps, GestureEvent, GestureMailbox, SharedEditorView};
+pub use heap_init::{HeapInit, heap_box_array_init};
+pub use host_queue::InstanceRef;
+pub use info::{Automation, HostFormat, HostIdentity, MidiDialect, PluginCategory, PluginInfo};
+pub use main_thread::ProcessWaker;
 pub use meters::MeterStore;
+pub use param_batch::{ParamBatch, ParamBatchQueue};
 pub use plugin::PluginRuntime;
 pub use process::{ProcessContext, ProcessStatus};
-pub use rt::{RtSection, allow_alloc};
+pub use rt::{RtSection, RtWorkerSection, allow_alloc};
+pub use rt_pool::{ParallelHint, RtWorkerPool};
 pub use snapshot::SnapshotSlot;
+pub use tasks::InstanceContext;
+pub use undo::{Delta, UndoLog};
 
 #[cfg(feature = "rt-paranoid")]
 pub use rt::RtCheckAlloc;
@@ -61,7 +86,7 @@ pub use util::{db_to_linear, linear_to_db, meter_display, midi_note_to_freq};
 
 // `cast`, `shell_sidecar`, and `slugify` are hosted in `moose-utils`
 // (a dependency-free crate) so build-time consumers like `cargo-moose`
-// can use them without inheriting `moose-core`'s `moose-params` + `png`
-// publish chain. Re-exported here under `moose_core::cast::*` etc.
-// for callers that already depend on moose-core.
+// can use them without inheriting `moose-core`'s `moose-params` and
+// runtime concurrency chain. Re-exported here under `moose_core::cast::*`
+// etc. for callers that already depend on moose-core.
 pub use moose_utils::{cast, shell_sidecar, slugify};

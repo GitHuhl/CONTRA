@@ -15,5 +15,5 @@ contra-host = { path = "../../crates/app/host" }
 contra-stream = { path = "../../crates/engine/stream" }
 contra-ui = { path = "../../crates/app/ui" }
 contra-ui-model = { path = "../../crates/model/ui-model" }
-mui = { workspace = true }
-mui-headless = { workspace = true }
+morf = { workspace = true }
+morf-headless = { workspace = true }

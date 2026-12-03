@@ -19,11 +19,28 @@ impl Engine {
                     .and_then(|k| self.poly_at.get(k))
                     .map_or(0, |&v| i32::from(v)),
             ),
+            Action::NcNum => HostValue::Int(
+                self.running
+                    .note_controller()
+                    .map_or(0, |(cc, _, _)| i32::from(cc)),
+            ),
+            Action::NcNote => HostValue::Int(
+                self.running
+                    .note_controller()
+                    .map_or(0, |(_, note, _)| i32::from(note)),
+            ),
+            Action::NcValue => {
+                HostValue::Int(self.running.note_controller().map_or(0, |(_, _, v)| v))
+            }
+            Action::MidiCommand => HostValue::Int(i32::from(self.running.midi()[0])),
+            Action::MidiByte1 => HostValue::Int(i32::from(self.running.midi()[2])),
+            Action::MidiByte2 => HostValue::Int(i32::from(self.running.midi()[3])),
             // Kept across a wait (the resumed callback is still poly_at's).
             Action::PolyAtNum => {
-                let key = match self.running.kind {
-                    Kind::PolyAt => self.running.controller,
-                    _ => 0,
+                let key = if self.running.is(Kind::PolyAt) {
+                    self.running.controller()
+                } else {
+                    0
                 };
                 HostValue::Int(i32::from(key))
             }
@@ -37,9 +54,11 @@ impl Engine {
                 self.timer_at = self.now;
                 HostValue::Nothing
             }
-            // ponytail: with no editor, the first group is the one selected
-            // (unmeasured); only developer tools in the corpus read it.
-            Action::GroupsSelected => flag(int(0) == 0),
+            // With no edit view every group reads selected (the reference 8.13 in `on
+            // init`, conformance unit init_groups_selected).
+            Action::GroupsSelected => {
+                flag(usize::try_from(int(0)).is_ok_and(|g| g < self.plan.groups.len()))
+            }
             // Every live event id, then a 0 when they do not fill the array.
             Action::GetEventIds => {
                 let (base, len) = (usize::try_from(int(0)), usize::try_from(int(1)));
@@ -52,8 +71,8 @@ impl Engine {
                 HostValue::Nothing
             }
             // What only a host, NI hardware or Kontakt's own editor shows:
-            // NKS navigation, exposed controls, a native UI, waveform looks, a
-            // file browser's place, automation names and the release-trigger
+            // NKS navigation, exposed controls, a native UI, waveform looks,
+            // automation names and the release-trigger
             // system script's never-ending events, the instrument header's icon
             // and a zone's machine mode. CONTRA has none of them.
             Action::SetNksNavName
@@ -63,8 +82,6 @@ impl Engine {
             | Action::LoadNativeUi
             | Action::SetUiWfProperty
             | Action::AttachZone
-            | Action::FsNavigate
-            | Action::SetControlParStrArr
             | Action::WillNeverTerminate
             | Action::HideInstIcon
             | Action::SetMapEditorEventColor
@@ -85,20 +102,24 @@ impl Engine {
             // (Kontakt 8.13.1, Morphology: "warmth" finds nothing).
             Action::FindZone => {
                 let name = call.texts.first().map_or("", Text::as_str);
-                let found = self.plan.zone_facts.iter().find(|z| &*z.name == name);
-                HostValue::Int(found.map_or(-1, |z| i32::try_from(z.id).unwrap_or(-1)))
+                HostValue::Int(
+                    self.plan
+                        .find_zone(name)
+                        .map_or(-1, |id| i32::try_from(id).unwrap_or(-1)),
+                )
             }
             // A zone that is not there reads -1 for every parameter (measured).
             Action::GetZonePar => {
-                let zone =
-                    (self.plan.zone_facts.iter()).find(|z| i64::from(z.id) == i64::from(int(0)));
-                match (zone, self.engine_par(int(1))) {
-                    (None, _) => HostValue::Int(-1),
-                    (Some(z), Some(crate::EnginePar::Zone(par))) => HostValue::Int(z.get(par)),
-                    (Some(_), _) => {
+                let id = u32::try_from(int(0)).ok();
+                match (id, self.engine_par(int(1))) {
+                    (Some(id), Some(crate::EnginePar::Zone(par))) => {
+                        HostValue::Int(self.plan.zone_par(id, par).unwrap_or(-1))
+                    }
+                    (Some(id), _) if self.plan.zone_group(id).is_some() => {
                         self.count_unhandled(Action::GetZonePar);
                         HostValue::Int(0)
                     }
+                    _ => HostValue::Int(-1),
                 }
             }
             Action::SetZonePar => match (u32::try_from(int(0)), self.engine_par(int(1))) {
@@ -109,7 +130,23 @@ impl Engine {
             },
             // Time Machine Pro's own voice pools: CONTRA's stretch draws on
             // the engine's voices, so the change is done at once.
-            Action::SetVoiceLimit => HostValue::Int(self.start_async(Exit::Done)),
+            Action::SetVoiceLimit => {
+                let slot = usize::from(int(0) == contra_vm::midi::VL_HQ);
+                if let Some(limit) = self.voice_limits.get_mut(slot) {
+                    *limit = int(1).max(1);
+                }
+                HostValue::Int(self.start_async(Exit::Done))
+            }
+            Action::GetVoiceLimit => HostValue::Int(
+                self.voice_limits
+                    .get(usize::from(int(0) == contra_vm::midi::VL_HQ))
+                    .copied()
+                    .unwrap_or(0),
+            ),
+            Action::FsNavigate => {
+                self.navigate(self.running.slot, int(0), int(1));
+                HostValue::Nothing
+            }
             // No file is picked in a browser CONTRA does not show.
             Action::FsGetFilename => {
                 *call.text_out = Text::EMPTY;

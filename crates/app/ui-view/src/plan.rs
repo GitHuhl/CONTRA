@@ -30,23 +30,33 @@ pub(super) struct Widget<'a> {
     pub source: &'a model::Widget,
     pub rect: model::Rect,
     pub picture: Option<Picture<'a>>,
+    /// Overlay highlight image drawn on top of `picture` while hovered or pressed.
+    pub highlight: Option<Picture<'a>>,
+    /// Opacity of `highlight` (`0.0` idle, `0.65` hovered, `1.0` pressed).
+    pub highlight_alpha: f32,
+    /// RGB brighten boost applied to `picture` while hovered or pressed (`0` idle).
+    pub boost: u8,
     /// A slider's handle, drawn over its picture at its value.
     pub handle: Option<Picture<'a>>,
+    pub style_ref: Option<model::StyleRef>,
     pub style: Option<&'a model::TextStyle>,
+    pub text_shift: bool,
     pub position: f64,
     pub look: Option<stock::Look>,
     pub stock: bool,
     pub words: String,
+    /// Drawn in CONTRA's look, without the pictures its controls replace.
+    pub bare: bool,
 }
 
 /// Project `page` from `tree` using its resolved geometry. `bare` selects
-/// the Vector presentation; the same bounds, stacking and visibility apply.
+/// the CONTRA presentation; the same bounds, stacking and visibility apply.
 pub(super) fn page<'a>(
     tree: &'a Interface,
     page: PageRef,
     bare: bool,
     scale: f64,
-    pressed: &[WidgetRef],
+    (pressed, hovered): (&[WidgetRef], &[WidgetRef]),
 ) -> Option<Page<'a>> {
     let source = tree.pages.get(page.0)?;
     let above = f64::from(source.background.above);
@@ -63,64 +73,134 @@ pub(super) fn page<'a>(
         .into_iter()
         .filter_map(|index| {
             let raw = tree.page_rect(index);
+            let over = hovered.binary_search(&index).is_ok();
             let w = tree.widgets.get(index.0)?;
-            if !tree.visible(index) || (!on_page(raw) && tree.scroller(index).is_none()) {
+            // CONTRA's control shows the value this picture showed, while
+            // the control is shown.
+            let shown_elsewhere = bare && w.shows.is_some_and(|c| tree.visible(c));
+            // What it spelled stays, as words in its place.
+            let menu = (w.spells.filter(|_| shown_elsewhere)).and_then(|m| tree.widgets.get(m.0));
+            let spelled = menu.map(caption);
+            if (shown_elsewhere && spelled.is_none())
+                || !tree.visible(index)
+                || (!on_page(raw) && tree.scroller(index).is_none())
+            {
                 return None;
             }
+            let held = pressed.binary_search(&index).is_ok();
+            // A wordless button's picture is its label: it keeps it
+            // (Interface::needed_assets).
+            let bare = bare && !w.label_in_image();
             let picture = |use_: &ImageUse| {
                 let (path, meta) = image_asset(tree, use_.asset)?;
                 Some(Picture {
                     use_: *use_,
                     path,
                     meta,
-                    frame: frame(
-                        w,
-                        use_,
-                        meta.frames as usize,
-                        pressed.binary_search(&index).is_ok(),
-                    ),
+                    frame: frame(w, use_, meta.frames as usize, held, over),
                     size: {
-                        // A handle keeps its own size to ride its track.
+                        // A handle keeps its own size to ride its track; a
+                        // picture stretched across its control takes the
+                        // control's snapped edges, so neighbours never overlap.
                         let size = match (use_.role, meta.size) {
-                            (Role::Handle, Some(own)) => own,
+                            (Role::Handle | Role::Highlight, Some(own)) => own,
                             _ => drawn(raw, meta),
                         };
+                        let edges = snapped(raw.x, raw.y + above, raw.width, raw.height, scale);
+                        let fills = |own: f64, of: f64| (own - of).abs() < 1e-9;
+                        let stretched = !matches!(use_.role, Role::Handle | Role::Highlight);
                         model::Size {
-                            width: size.width * scale,
-                            height: size.height * scale,
+                            width: if stretched && fills(size.width, raw.width) {
+                                edges.width
+                            } else {
+                                size.width * scale
+                            },
+                            height: if stretched && fills(size.height, raw.height) {
+                                edges.height
+                            } else {
+                                size.height * scale
+                            },
                         }
                     },
                 })
             };
-            let (handles, faces): (Vec<&ImageUse>, Vec<&ImageUse>) =
-                w.images.iter().partition(|u| u.role == Role::Handle);
+            let mut handles = Vec::new();
+            let mut highlights = Vec::new();
+            let mut faces = Vec::new();
+            for u in &w.images {
+                match u.role {
+                    Role::Handle => handles.push(u),
+                    Role::Highlight => highlights.push(u),
+                    _ => faces.push(u),
+                }
+            }
             let handle = handles.first().filter(|_| !bare).and_then(|u| picture(u));
-            let picture = faces.first().filter(|_| !bare).and_then(|u| picture(u));
-            let style = w.style.and_then(|s| tree.styles.get(s.0));
-            let position = w.position();
-            let look = stock::Look::of(tree, w, position, readout(w), knob_name(w), bare);
-            let stock = look.is_none() && stock::shows(tree, w, bare);
-            let words = if look.is_some() {
-                String::new()
+            let highlight = highlights.first().and_then(|u| picture(u));
+            let highlight_alpha = if held {
+                1.0
+            } else if over {
+                0.65
             } else {
-                caption(w, tree.source)
+                0.0
+            };
+            let boost = if held {
+                w.highlight_boost
+            } else if over {
+                (u16::from(w.highlight_boost) * 2 / 3) as u8
+            } else {
+                0
+            };
+            // Under the pointer, the script's hover picture for its state.
+            let hover = if w.number() != 0. {
+                Role::HoverPressed
+            } else {
+                Role::Hover
+            };
+            let shown = (faces.iter())
+                .find(|u| over && u.role == hover)
+                .or(faces.first());
+            let picture = (shown.filter(|u| !bare || !u.role.replaced_by_vector()))
+                .filter(|_| spelled.is_none())
+                .and_then(|u| picture(u));
+            // Spelled in the menu's own font, as the instrument writes it there.
+            let style_ref = resolve_style(menu.unwrap_or(w), held, over);
+            let style = style_ref.and_then(|s| tree.styles.get(s.0));
+            let text_shift = held
+                && w.text_shift_on_press
+                && matches!(w.kind, Kind::Button { .. } | Kind::Switch);
+            let position = w.position();
+            let look = stock::Look::of(
+                tree,
+                w,
+                position,
+                readout(w),
+                knob_name(w),
+                bare,
+                text_shift,
+            );
+            let stock = look.is_none() && stock::shows(tree, w, bare);
+            let words = match spelled {
+                Some(words) => words,
+                None if look.is_some() => String::new(),
+                None => caption(w),
             };
             Some(Widget {
                 index,
                 source: w,
-                rect: model::Rect {
-                    x: raw.x * scale,
-                    y: (raw.y + above) * scale,
-                    width: raw.width * scale,
-                    height: raw.height * scale,
-                },
+                rect: snapped(raw.x, raw.y + above, raw.width, raw.height, scale),
                 picture,
+                highlight,
+                highlight_alpha,
+                boost,
                 handle,
+                style_ref,
                 style,
+                text_shift,
                 position,
                 look,
                 stock,
                 words,
+                bare,
             })
         })
         .collect();
@@ -134,20 +214,51 @@ pub(super) fn page<'a>(
     })
 }
 
+/// Selects the active text style for `w` across Kontakt's 6 control states
+/// (`[off, on, off_pressed, on_pressed, off_hover, on_hover]`), falling back
+/// to the on/off base state, slot 0, and finally `w.style`.
+fn resolve_style(w: &model::Widget, held: bool, over: bool) -> Option<model::StyleRef> {
+    let toggle = matches!(w.kind, Kind::Button { .. } | Kind::Switch);
+    let on = usize::from(toggle && w.number() != 0.);
+    let state = if held {
+        2 + on
+    } else if over {
+        4 + on
+    } else {
+        on
+    };
+    w.state_styles
+        .get(state)
+        .copied()
+        .flatten()
+        .or_else(|| w.state_styles.get(on).copied().flatten())
+        .or(w.state_styles[0])
+        .or(w.style)
+}
+
 /// The frame `w` shows of a picture with `frames`: the script's
-/// `PICTURE_STATE`, else the one its value selects.
-fn frame(w: &model::Widget, u: &ImageUse, frames: usize, held: bool) -> usize {
+/// `PICTURE_STATE`, else the strip mode's rule.
+fn frame(w: &model::Widget, u: &ImageUse, frames: usize, held: bool, over: bool) -> usize {
     if let Some(f) = u.frame {
         return f as usize;
     }
-    match (&w.kind, u.role) {
-        (Kind::Knob { .. } | Kind::Slider { .. } | Kind::ValueEdit { .. }, Role::Strip) => {
-            (w.position() * frames.saturating_sub(1) as f64).round() as usize
+    match u.strip_mode {
+        model::StripMode::Fixed(f) => f as usize,
+        model::StripMode::SixStateKontakt => {
+            kontakt_picture_frame(w.number() != 0., held, over, frames)
         }
-        (Kind::Button { .. } | Kind::Switch, Role::Strip) => {
-            kontakt_picture_frame(w.number() != 0., held, false, frames)
+        model::StripMode::TwoStateToggle => {
+            usize::from(w.number() != 0.).min(frames.saturating_sub(1))
         }
-        _ => 0,
+        model::StripMode::Value => match (&w.kind, u.role) {
+            (Kind::Knob { .. } | Kind::Slider { .. } | Kind::ValueEdit { .. }, Role::Strip) => {
+                (w.position() * frames.saturating_sub(1) as f64).round() as usize
+            }
+            (Kind::Button { .. } | Kind::Switch, Role::Strip) => {
+                usize::from(w.number() != 0.).min(frames.saturating_sub(1))
+            }
+            _ => 0,
+        },
     }
 }
 
@@ -166,7 +277,7 @@ fn drawn(r: model::Rect, m: model::ImageMeta) -> model::Size {
 
 /// The words a widget shows: a label's or button's text, a menu's item,
 /// a value edit's title and value.
-pub(super) fn caption(w: &model::Widget, source: model::Source) -> String {
+pub(super) fn caption(w: &model::Widget) -> String {
     if w.label_in_image() {
         return String::new();
     }
@@ -178,28 +289,33 @@ pub(super) fn caption(w: &model::Widget, source: model::Source) -> String {
         return String::new();
     }
     match &w.kind {
-        // Kontakt's label tabs advance without drawing a missing-glyph box.
-        Kind::Label if matches!(source, model::Source::Ksp { .. }) => w.text.replace('\t', "  "),
         Kind::Label | Kind::Button { .. } | Kind::Switch | Kind::TextEdit => w.text.clone(),
         Kind::Menu { items } => {
             let at = match w.value {
                 Some(model::Value::Integer(v)) => v,
                 _ => w.initial_value as i32,
             };
-            items
+            let text = items
                 .iter()
                 .find(|i| i.value == at)
-                .map_or(String::new(), |i| i.text.clone())
+                .map(|i| i.text.as_str());
+            // A sub-menu's item names its leaf, as UVI's closed menu does
+            // (Augmented Orchestra's IRs are "Spaces/Church/04 Chapelle").
+            let text = match (text, &w.menu_hierarchy) {
+                (Some(t), Some(_)) => t.rsplit('/').next(),
+                (t, None) => t,
+                (None, Some(_)) => None,
+            };
+            text.map_or(String::new(), str::to_owned)
         }
         _ => String::new(),
     }
 }
 
 /// Geometry and ink of a label, in view points. Explicit line breaks keep
-/// their empty rows and use the source's measured line pitch. A Kontakt
-/// label's words start at its top however tall it is (Areia's 18- and
-/// 22-point labels both ink from 3.3 points down in Kontakt 8); anything
-/// else's single line sits in its middle.
+/// their empty rows and use [`model::TextPolicy::line_pitch`]. Vertical
+/// anchoring and horizontal insets follow [`model::TextPolicy`] (with optional
+/// per-style inset overrides).
 pub(super) struct Text {
     pub size: f64,
     pub line: f64,
@@ -216,37 +332,56 @@ pub(super) fn text(
     style: Option<&model::TextStyle>,
     widget: &model::Widget,
     (height, scale, em): (f64, f64, f64),
-    _source: model::Source,
+    policy: &model::TextPolicy,
 ) -> Text {
     let multiline = words.contains('\n');
-    let lua = false;
-    let menu = lua && matches!(widget.kind, model::Kind::Menu { .. });
+    let middle = policy.vertical_align == model::VerticalAlign::Middle;
     let size = style.and_then(|s| s.size).map_or(super::TEXT, f64::from) * scale;
-    // Lines a UVI size apart (JUCE's font height, `size` at `em` per unit), Kontakt's 13/11.
-    let pitch = if lua { 1. / em } else { 13. / 11. };
-    // JUCE fits one line by width only: it sits in the middle however tall it runs.
-    let line = match (multiline, lua) {
+    let pitch = match policy.line_pitch {
+        model::LinePitch::FontLineHeight => 1. / em,
+        model::LinePitch::Ratio(r) => r,
+    };
+    let line = match (multiline, middle) {
         (true, _) => size * pitch,
         (false, true) => (size * 1.5).max(height),
         (false, false) => size * 1.25,
     };
-    let (align, top) = placed(words, style, widget, (height, line, scale), !lua);
-    let label = matches!(widget.kind, model::Kind::Label);
+    let (align, top) = placed(words, style, widget, (height, line, scale), !middle);
     Text {
         size,
         line,
-        top: if lua { top } else { top.max(0.) },
-        // A UVI label is JUCE's, inset 5 by its border; a UVI menu's sits
-        // at 1 in a combo, clear of its h − 3 arrow box (JUCE V2 positionComboBoxText).
-        inset: match (label, lua, menu) {
-            (_, _, true) => (6. * scale, height + scale),
-            (true, true, _) => (5. * scale, 5. * scale),
-            (true, false, _) => (7. * scale, 7. * scale),
-            (false, ..) => (2. * scale, 2. * scale),
-        },
+        top: if middle { top } else { top.max(0.) },
+        inset: text_insets(style, widget, (height, scale), policy),
         align,
         color: style.map(|s| s.color),
         multiline,
+    }
+}
+
+pub(super) fn text_insets(
+    style: Option<&model::TextStyle>,
+    widget: &model::Widget,
+    (height, scale): (f64, f64),
+    policy: &model::TextPolicy,
+) -> (f64, f64) {
+    if let Some([left, right]) = style.and_then(|s| s.inset) {
+        (f64::from(left) * scale, f64::from(right) * scale)
+    } else {
+        match widget.kind {
+            model::Kind::Menu { .. } => (
+                f64::from(policy.menu_inset[0]) * scale,
+                f64::from(policy.menu_inset[1]) * scale
+                    + height * f64::from(policy.menu_arrow_height_factor),
+            ),
+            model::Kind::Label => (
+                f64::from(policy.label_inset[0]) * scale,
+                f64::from(policy.label_inset[1]) * scale,
+            ),
+            _ => (
+                f64::from(policy.control_inset[0]) * scale,
+                f64::from(policy.control_inset[1]) * scale,
+            ),
+        }
     }
 }
 
@@ -415,9 +550,10 @@ pub(super) fn label_fits(
     glyphs: &contra_ui_pictures::Glyphs,
     width: f64,
     scale: f64,
+    (left, right): (f64, f64),
+    space: u32,
 ) -> bool {
-    // The pixel font spaces 3 and insets 5 a side.
-    let (space, inset) = (3., 5.);
+    let space = f64::from(space);
     let advance: f64 = text
         .chars()
         .map(|c| {
@@ -430,7 +566,20 @@ pub(super) fn label_fits(
             }
         })
         .sum();
-    advance * scale <= (width - 2. * inset * scale).max(0.)
+    advance * scale <= (width - left - right).max(0.)
+}
+
+/// A control's place in device pixels, its edges on whole pixels, so a
+/// picture resampled to the device lands on the grid instead of being
+/// filtered a second time at a half-pixel offset.
+fn snapped(x: f64, y: f64, width: f64, height: f64, scale: f64) -> model::Rect {
+    let (x0, y0) = ((x * scale).round(), (y * scale).round());
+    model::Rect {
+        x: x0,
+        y: y0,
+        width: ((x + width) * scale).round() - x0,
+        height: ((y + height) * scale).round() - y0,
+    }
 }
 
 #[cfg(test)]
@@ -438,15 +587,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_kontakt_label_starts_at_its_top() {
+    fn a_kontakt_label_starts_at_its_top_and_a_lua_one_sits_in_its_middle() {
         let label = model::Widget::new(
             "$label",
             PageRef(0),
             model::Rect::new(0, 0, 50, 22),
             model::Kind::Label,
         );
-        let at = |source| text("Sordino", None, &label, (22., 1., 1.), source);
-        assert_eq!(at(model::Source::Ksp { slot: 0 }).top, 0.);
+        let at = |policy: &model::TextPolicy| text("Sordino", None, &label, (22., 1., 1.), policy);
+        assert_eq!(at(&model::TextPolicy::KONTAKT).top, 0.);
+        let lua = at(&model::TextPolicy::FALCON_LUA);
+        assert_eq!(lua.top + lua.line / 2., 11.);
         let mut button = label.clone();
         button.kind = model::Kind::Button { momentary: false };
         assert!(
@@ -455,7 +606,7 @@ mod tests {
                 None,
                 &button,
                 (22., 1., 1.),
-                model::Source::Ksp { slot: 0 }
+                &model::TextPolicy::KONTAKT
             )
             .top > 0.
         );
@@ -463,10 +614,7 @@ mod tests {
 
     #[test]
     fn a_held_button_selects_its_pressed_picture_in_the_plan() {
-        let mut tree = Interface {
-            source: model::Source::Ksp { slot: 0 },
-            ..Default::default()
-        };
+        let mut tree = Interface::default();
         tree.pages.push(model::Page {
             size: model::Size {
                 width: 100.,
@@ -487,11 +635,12 @@ mod tests {
             model::Rect::new(1, 2, 40, 30),
             model::Kind::Button { momentary: false },
         );
-        w.images
-            .push(model::ImageUse::new(model::AssetRef(0), model::Role::Strip));
+        let mut img = model::ImageUse::new(model::AssetRef(0), model::Role::Strip);
+        img.strip_mode = model::StripMode::SixStateKontakt;
+        w.images.push(img);
         tree.widgets.push(w);
         let frame = |pressed: &[WidgetRef]| {
-            page(&tree, PageRef(0), false, 1., pressed)
+            page(&tree, PageRef(0), false, 1., (pressed, &[]))
                 .and_then(|p| p.widgets.into_iter().next()?.picture.map(|p| p.frame))
         };
         assert_eq!(frame(&[]), Some(0));
@@ -500,9 +649,51 @@ mod tests {
 
     /// A UVI label's lines are its authored size apart (JUCE's font
     /// height); a Kontakt one's keep Kontakt's measured 13/11.
+    #[test]
+    fn a_uvi_label_pitches_its_lines_at_its_size() {
+        let w = model::Widget::new(
+            "l",
+            PageRef(0),
+            model::Rect::new(0, 0, 80, 60),
+            model::Kind::Label,
+        );
+        let style = model::TextStyle {
+            font: model::Font::Default,
+            size: Some(22.),
+            color: model::Rgba::default(),
+            align: model::Align::Left,
+            ..model::TextStyle::default()
+        };
+        // 22 at 0.8 em per unit of height: authored 27.5, as `words_el` gives it.
+        let line = |policy: &model::TextPolicy| {
+            text("a\nb", Some(&style), &w, (60., 1., 0.8), policy).line
+        };
+        assert_eq!(line(&model::TextPolicy::FALCON_LUA), 27.5);
+        assert_eq!(line(&model::TextPolicy::KONTAKT), 26.);
+    }
 
     /// A UVI menu's words sit in JUCE's combo label: 1 + 5 in, clear of the
     /// h − 3 arrow box; one line is never fitted down by its height.
+    #[test]
+    fn a_uvi_menu_keeps_its_words_off_the_arrow() {
+        let w = model::Widget::new(
+            "m",
+            PageRef(0),
+            model::Rect::new(0, 0, 120, 20),
+            model::Kind::Menu { items: Vec::new() },
+        );
+        let t = text(
+            "Mode",
+            None,
+            &w,
+            (20., 1., 1.),
+            &model::TextPolicy::FALCON_LUA,
+        );
+        assert_eq!(t.inset, (6., 21.));
+        assert!(t.line >= t.size * 1.25);
+        let k = text("Mode", None, &w, (20., 1., 1.), &model::TextPolicy::KONTAKT);
+        assert_eq!(k.inset, (2., 2.));
+    }
 
     /// A page that shows rows above its y 0 draws a label placed there
     /// (Pacific's headings at y -5) in that band, and grows by it.
@@ -526,7 +717,7 @@ mod tests {
             model::Rect::new(0, -5, 60, 18),
             model::Kind::Label,
         ));
-        let p = page(&tree, PageRef(0), false, 2., &[]).unwrap();
+        let p = page(&tree, PageRef(0), false, 2., (&[], &[])).unwrap();
         assert_eq!(p.size.height, 108.);
         assert_eq!(p.widgets.first().map(|w| w.rect.y), Some(-2.));
     }

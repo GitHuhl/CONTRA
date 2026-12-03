@@ -48,16 +48,29 @@ pub fn event(e: &moose::prelude::Event) -> Option<Event> {
             velocity,
             ..
         } => on(channel, note, f64::from(velocity) / 127.0),
-        EventBody::NoteOn2 {
-            channel,
-            note,
-            velocity,
-            ..
-        } => on(channel, note, f64::from(velocity) / 65535.0),
         _ => {
             let [a, b, ..] = encode_ump_channel_voice_1(&e.body)
                 .or_else(|| encode_ump_channel_voice_2(&e.body))?;
-            Event::Ump([a, b])
+            // The port rides as the packet's group.
+            let group = u32::from(port & 15) << 24;
+            let words = [a & !(15 << 24) | group, b];
+            // MIDI 2.0 voice packets become notes, expressions and MIDI 1.0
+            // controllers the engine plays.
+            // The group is 4 bits, so a note-on takes back its full port to
+            // match its note-off.
+            match Event::midi2(words) {
+                Some(Event::NoteOn {
+                    note,
+                    velocity,
+                    tune,
+                }) => Event::NoteOn {
+                    note: HostNote { port, ..note },
+                    velocity,
+                    tune,
+                },
+                Some(x) => x,
+                None => Event::Ump(words),
+            }
         }
     })
 }
@@ -90,7 +103,7 @@ pub fn exact(e: ExactEventRef<'_>) -> Option<Event> {
             f64::from(tuning) / 100.0,
         ),
         // CLAP: 0 volume (linear 0..=4), 1 pan (0..=1), 2 tuning (semitones),
-        // 5 brightness, 6 pressure.
+        // 3 vibrato, 4 expression, 5 brightness, 6 pressure.
         ExactEventBody::NoteExpression {
             expression_id,
             address,
@@ -102,13 +115,15 @@ pub fn exact(e: ExactEventRef<'_>) -> Option<Event> {
                 0 if (0.0..=4.0).contains(&value) => Some(NoteExpression::Gain(value)),
                 1 => unit(value).map(|v| NoteExpression::Pan(v * 2.0 - 1.0)),
                 2 if (-120.0..=120.0).contains(&value) => Some(NoteExpression::Tune(value)),
+                3 => unit(value).map(NoteExpression::Vibrato),
+                4 => unit(value).map(NoteExpression::Expression),
                 5 => unit(value).map(NoteExpression::Brightness),
                 6 => unit(value).map(NoteExpression::Pressure),
                 _ => None,
             },
         ),
         // VST3, normalized: 0 volume (0.25 unity, 1 is +12 dB), 1 pan,
-        // 2 tuning (0.5 centre, ±120 semitones), 5 brightness.
+        // 2 tuning (0.5 centre, ±120 semitones), 3 vibrato, 4 expression, 5 brightness.
         ExactEventBody::NormalizedNoteExpression {
             expression_id,
             address,
@@ -120,6 +135,8 @@ pub fn exact(e: ExactEventRef<'_>) -> Option<Event> {
                 0 => Some(NoteExpression::Gain(v * 4.0)),
                 1 => Some(NoteExpression::Pan(v * 2.0 - 1.0)),
                 2 => Some(NoteExpression::Tune((v - 0.5) * 240.0)),
+                3 => Some(NoteExpression::Vibrato(v)),
+                4 => Some(NoteExpression::Expression(v)),
                 5 => Some(NoteExpression::Brightness(v)),
                 _ => None,
             }),
@@ -196,6 +213,23 @@ mod tests {
     use super::*;
     use moose::prelude::Event as HostEvent;
 
+    /// Raw MIDI 1.0 from a host or a MIDI port (CLAP/VST3 bytes, the
+    /// standalone's input) is typed by moose before it reaches here, so a
+    /// note-off (0x80) and a note-on at velocity 0 both end the note: no
+    /// raw note packet ever reaches the engine, which plays notes only as
+    /// [`Event::NoteOn`] / [`Event::NoteOff`].
+    #[test]
+    fn a_raw_midi_1_note_off_or_zero_velocity_note_on_ends_the_note() {
+        for bytes in [[0x83, 60, 64], [0x93, 60, 0]] {
+            let body = moose::core::midi::parse_midi1(0, &bytes).unwrap();
+            let e = event(&HostEvent::new(0, body));
+            assert!(
+                matches!(e, Some(Event::NoteOff(p)) if (p.channel, p.key) == (3, 60)),
+                "{bytes:02x?} → {e:?}"
+            );
+        }
+    }
+
     #[test]
     fn notes_become_notes_and_controllers_packets() {
         let note = |velocity| {
@@ -235,6 +269,54 @@ mod tests {
     }
 
     #[test]
+    fn midi2_note_on_carries_pitch_attribute_and_velocity() {
+        let plain = event(&HostEvent::new(
+            0,
+            EventBody::NoteOn2 {
+                group: 0,
+                channel: 4,
+                note: 60,
+                velocity: 0x8000,
+                attribute_type: 0,
+                attribute: 0,
+            },
+        ));
+        let Some(Event::NoteOn {
+            note,
+            velocity,
+            tune,
+        }) = plain
+        else {
+            panic!("{plain:?}");
+        };
+        assert_eq!((note.channel, note.key), (4, 60));
+        assert!((velocity - f64::from(0x8000u16) / f64::from(u16::MAX)).abs() < 1e-12);
+        assert_eq!(tune, 0.0);
+
+        let pitched = event(&HostEvent::new(
+            0,
+            EventBody::NoteOn2 {
+                group: 0,
+                channel: 4,
+                note: 60,
+                velocity: 0,
+                attribute_type: 3,
+                attribute: (60 << 9) + 256,
+            },
+        ));
+        let Some(Event::NoteOn {
+            note,
+            velocity,
+            tune,
+        }) = pitched
+        else {
+            panic!("{pitched:?}");
+        };
+        assert_eq!((note.channel, note.key, velocity), (4, 60, 0.0));
+        assert!((tune - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
     fn native_notes_keep_their_id_and_expressions() {
         use moose::core::{EventList, ExactEvent, LosslessEventRef};
         let decode = |body| {
@@ -266,6 +348,24 @@ mod tests {
         assert!(
             matches!(tune, Some(Event::Expression(p, NoteExpression::Tune(t))) if p.id == 117 && t == -1.5),
             "{tune:?}"
+        );
+        let vibrato = decode(ExactEventBody::NoteExpression {
+            expression_id: 3,
+            address,
+            value: 0.65,
+        });
+        assert!(
+            matches!(vibrato, Some(Event::Expression(p, NoteExpression::Vibrato(v))) if p.id == 117 && (v - 0.65).abs() < 1e-6),
+            "{vibrato:?}"
+        );
+        let expr = decode(ExactEventBody::NormalizedNoteExpression {
+            expression_id: 4,
+            address,
+            value: 0.4,
+        });
+        assert!(
+            matches!(expr, Some(Event::Expression(p, NoteExpression::Expression(v))) if p.id == 117 && (v - 0.4).abs() < 1e-6),
+            "{expr:?}"
         );
         let vst3 = decode(ExactEventBody::DetailedNote {
             kind: ExactNoteKind::On,

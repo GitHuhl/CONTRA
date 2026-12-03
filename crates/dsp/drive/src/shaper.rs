@@ -4,8 +4,9 @@
 //! again (an optional one-pole low-pass, a second-order Butterworth
 //! high-pass, [`Stage::Out`] sections). The curves are ported from v2
 //! sampler-core dsp/color/{shaping,distortion}.rs and checked against v1's
-//! measured transfer vectors (tests/drive.rs); the format translators carry
-//! their provenance and knob laws.
+//! measured transfer vectors (tests/drive.rs), except Tube, which is
+//! reference measured tube curves (`tube.rs`); the format translators
+//! carry their provenance and knob laws.
 //!
 //! Twice the rate because it is audible and cheap: a full-scale 1.76 kHz
 //! tone through `Tube(1.0)` at 48 kHz aliases at −30 dB under its
@@ -15,16 +16,17 @@
 //! The shaper is two parts so a voice rack can hold it: the oversampled
 //! [`Core`] lives in the rack's unit enum, the base-rate [`Outer`] beside it.
 
-use contra_dsp_core::{Biquad, Biquad32, Halfband, Section, Sections, Stage};
+use std::borrow::Cow;
+
+use contra_dsp_core::simd::drive::Halfband2x;
+use contra_dsp_core::{Biquad, Biquad32, Section, Sections, Stage};
 
 /// A transfer curve and its amount.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Curve {
     /// −1..=1: above 0 a soft clip `2|x| − x²` blended in (fully at 0.25,
     /// with gain up to 4 beyond); below 0 a cubic expansion `(x² + q)x/(1 + q)`.
     Soft(f32),
-    /// 0..=1: an asymmetric rational clip, harder on the positive half.
-    Tube(f32),
     /// 0..=1: a power law on small signals (|x| < 0.25) that thins the
     /// negative half and thickens the positive one.
     Power(f32),
@@ -42,7 +44,22 @@ pub enum Curve {
     /// An odd curve from `points` spread evenly over 0..=1, read at `d·|x|`
     /// (held at the last point beyond 1) with linear interpolation, scaled
     /// by `1 / (d·slope at 0)` so small signals pass at unity.
-    Table { drive: f32, points: &'static [f32] },
+    Table {
+        drive: f32,
+        points: Cow<'static, [f32]>,
+    },
+    /// Two measured odd curves, `rows` the lower then the upper (half its
+    /// points each), each spread evenly over inputs 0..=1 (held beyond), `t`
+    /// of the way from lower to upper, read at `d·|x|` and scaled back by `1/d`.
+    Blend {
+        drive: f32,
+        rows: Cow<'static, [f32]>,
+        t: f32,
+    },
+    /// Two asymmetric bipolar curves, `rows` the lower then the upper (half its
+    /// points each), each spread evenly over inputs −1..=1 (held beyond),
+    /// blended linearly by `t` in 0..=1.
+    AsymBlend { rows: Cow<'static, [f32]>, t: f32 },
 }
 
 impl Curve {
@@ -79,7 +96,7 @@ impl Tone {
 }
 
 /// A curve with its constants worked out once per change.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Prepared {
     Identity,
     Clip {
@@ -88,10 +105,9 @@ enum Prepared {
     Expand {
         q: f32,
     },
-    Tube {
-        k: f32,
-        negative: f32,
-        positive: f32,
+    AsymBlend {
+        rows: Cow<'static, [f32]>,
+        t: f32,
     },
     Power {
         drive: f32,
@@ -109,8 +125,25 @@ enum Prepared {
         /// The drive times the spans between points.
         scale: f32,
         makeup: f32,
-        points: &'static [f32],
+        points: Cow<'static, [f32]>,
     },
+    Blend {
+        /// The drive times the spans between points.
+        scale: f32,
+        inverse: f32,
+        rows: Cow<'static, [f32]>,
+        t: f32,
+    },
+}
+
+/// `points` (evenly over 0..=1) at `at` spans in, held at the last.
+#[inline(always)]
+fn read(points: &[f32], at: f32) -> f32 {
+    let at = at.min(points.len().saturating_sub(1) as f32);
+    let i = at as usize;
+    let a = points.get(i).copied().unwrap_or_default();
+    let b = points.get(i + 1).copied().unwrap_or(a);
+    (b - a) * (at - i as f32) + a
 }
 
 impl Prepared {
@@ -123,25 +156,11 @@ impl Prepared {
             Curve::Soft(s) => Self::Clip {
                 amount: 4.0 * s.min(1.0),
             },
-            Curve::Tube(d) if d.is_nan() => Self::Identity,
-            Curve::Tube(d) => {
-                let d = d.clamp(0.0, 1.0);
-                let negative = if d > 0.75 {
-                    1.0
-                } else {
-                    (0.5625 - (0.75 - d).powi(2)) * (16.0 / 9.0)
-                };
-                let positive = if d < 0.25 {
-                    0.0
-                } else {
-                    (0.5625 - (1.0 - d).powi(2)) * (16.0 / 9.0)
-                };
-                Self::Tube {
-                    k: 1.0 + 1.5 * d,
-                    negative,
-                    positive,
-                }
-            }
+            Curve::AsymBlend { rows, t } if t.is_nan() || rows.len() < 4 => Self::Identity,
+            Curve::AsymBlend { rows, t } => Self::AsymBlend {
+                rows,
+                t: t.clamp(0.0, 1.0),
+            },
             Curve::Sine(d) => Self::Sine(d),
             Curve::Fold(d) => Self::Fold(d),
             Curve::Tanh(d) => Self::Tanh(d),
@@ -150,7 +169,7 @@ impl Prepared {
             Curve::Saturate(d) => Self::Saturate(d * d),
             Curve::Table { drive, points } => {
                 let spans = points.len().saturating_sub(1) as f32;
-                let slope = match points {
+                let slope = match points.as_ref() {
                     [a, b, ..] => (b - a) * spans,
                     _ => 0.0,
                 };
@@ -163,6 +182,13 @@ impl Prepared {
                     points,
                 }
             }
+            Curve::Blend { drive, .. } if drive.is_nan() || drive <= 0.0 => Self::Identity,
+            Curve::Blend { drive, rows, t } => Self::Blend {
+                scale: drive * (rows.len() / 2).saturating_sub(1) as f32,
+                inverse: 1.0 / drive,
+                rows,
+                t: t.clamp(0.0, 1.0),
+            },
             Curve::Power(d) if d.is_nan() || d <= 0.0 => Self::Identity,
             Curve::Power(d) => {
                 let d = d.min(1.0);
@@ -179,10 +205,12 @@ impl Prepared {
         }
     }
 
-    fn apply(self, x: f32) -> f32 {
+    #[inline(always)]
+    fn apply(&self, x: f32) -> f32 {
         match self {
             Self::Identity => x,
             Self::Clip { amount } => {
+                let amount = *amount;
                 let m = (if amount >= 1.0 { amount * x } else { x }).abs().min(1.0);
                 let bent = (2.0 * m - m * m).copysign(x);
                 if amount >= 1.0 {
@@ -194,25 +222,32 @@ impl Prepared {
             Self::Expand { q } => (x * x + q) * x / (1.0 + q),
             Self::Sine(d) => (d * x).sin(),
             Self::Fold(d) => (d * x).sin().asin(),
-            Self::Tanh(d) => (d * x).tanh(),
+            Self::Tanh(d) => contra_dsp_core::math::fast_tanh_f32(d * x),
             Self::Atan(d) => (d * x).atan(),
             Self::Saturate(d2) => x / (1.0 + d2 * x * x).sqrt(),
             Self::Table {
                 scale,
                 makeup,
                 points,
+            } => read(points, scale * x.abs()).copysign(x) * makeup,
+            Self::Blend {
+                scale,
+                inverse,
+                rows,
+                t,
             } => {
-                let at = (scale * x.abs()).min(points.len().saturating_sub(1) as f32);
-                let i = at as usize;
-                let a = points.get(i).copied().unwrap_or_default();
-                let b = points.get(i + 1).copied().unwrap_or(a);
-                ((b - a) * (at - i as f32) + a).copysign(x) * makeup
+                let (lower, upper) = rows.split_at(rows.len() / 2);
+                let at = scale * x.abs();
+                let a = read(lower, at);
+                ((read(upper, at) - a) * t + a).copysign(x) * inverse
             }
-            Self::Tube {
-                k,
-                negative,
-                positive,
-            } => tube(x, k, negative, positive),
+            Self::AsymBlend { rows, t } => {
+                let half = rows.len() / 2;
+                let (lower, upper) = rows.split_at(half);
+                let at = (x.clamp(-1.0, 1.0) + 1.0) * 0.5 * half.saturating_sub(1) as f32;
+                let a = read(lower, at);
+                a + (read(upper, at) - a) * t
+            }
             Self::Power {
                 drive,
                 power,
@@ -220,6 +255,8 @@ impl Prepared {
                 scale,
                 inverse,
             } => {
+                let (drive, power, threshold, scale, inverse) =
+                    (*drive, *power, *threshold, *scale, *inverse);
                 if !(-0.25..0.25).contains(&x) {
                     return x;
                 }
@@ -241,23 +278,6 @@ impl Prepared {
                 }
             }
         }
-    }
-}
-
-fn tube(x: f32, k: f32, negative: f32, positive: f32) -> f32 {
-    if x < 0.0 {
-        if negative == 0.0 {
-            return x;
-        }
-        let r = ((k - x) * x / (1.0 + (x - (k - 1.0)) * x)).clamp(-1.0, 1.0);
-        negative * (r * r * r) + (1.0 - negative) * x
-    } else {
-        if positive == 0.0 {
-            return x;
-        }
-        let r = ((k + x) * x / (1.0 + (x + k - 1.0) * x)).clamp(-1.0, 1.0);
-        let c = 1.0 - r;
-        positive * (1.0 - c * c * c) + (1.0 - positive) * x
     }
 }
 
@@ -388,6 +408,19 @@ impl Outer {
             f.reset();
         }
     }
+
+    #[must_use]
+    pub fn is_silent(&self) -> bool {
+        self.before
+            .iter()
+            .take(usize::from(self.counts[0]))
+            .all(Biquad::is_silent)
+            && self
+                .after
+                .iter()
+                .take(usize::from(self.counts[1]))
+                .all(Biquad::is_silent)
+    }
 }
 
 /// The shaper's oversampled part: sections, the curve, sections.
@@ -399,7 +432,7 @@ impl Outer {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Core {
     curve: Prepared,
-    halfband: Halfband,
+    halfband: Halfband2x,
     inner: [Biquad32; INNER],
     /// Sections before the curve, then after it.
     counts: [u8; 2],
@@ -420,7 +453,7 @@ impl Core {
         let post = fill(rest, staged(Stage::Post));
         Self {
             curve: Prepared::new(curve),
-            halfband: Halfband::new(rate),
+            halfband: Halfband2x::new(rate),
             inner,
             counts: [pre, post],
         }
@@ -428,21 +461,129 @@ impl Core {
 
     /// Shapes `io` in place.
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
-        let curve = self.curve;
+        if io.is_empty() {
+            return;
+        }
         let [pre, post] = self.counts.map(usize::from);
+        if self.halfband.is_silent()
+            && self.inner.iter().take(pre + post).all(Biquad32::is_silent)
+            && io.iter().all(|f| f[0] == 0.0 && f[1] == 0.0)
+            && self.curve.apply(0.0) == 0.0
+        {
+            return;
+        }
+        let curve = &self.curve;
+        if pre == 0 && post == 0 {
+            match *curve {
+                Prepared::Identity => {
+                    self.halfband.process(io, |f| f);
+                }
+                Prepared::Clip { amount } => {
+                    self.halfband.process_clip(io, amount);
+                }
+                Prepared::Expand { q } => {
+                    let inv = 1.0 / (1.0 + q);
+                    self.halfband.process(io, |[l, r]| {
+                        [
+                            l.algebraic_mul(l)
+                                .algebraic_add(q)
+                                .algebraic_mul(l)
+                                .algebraic_mul(inv),
+                            r.algebraic_mul(r)
+                                .algebraic_add(q)
+                                .algebraic_mul(r)
+                                .algebraic_mul(inv),
+                        ]
+                    });
+                }
+                Prepared::Tanh(d) => {
+                    self.halfband.process_tanh(io, d);
+                }
+                Prepared::Saturate(d2) => {
+                    self.halfband.process(io, |[l, r]| {
+                        [
+                            l / (1.0f32.algebraic_add(d2.algebraic_mul(l.algebraic_mul(l)))).sqrt(),
+                            r / (1.0f32.algebraic_add(d2.algebraic_mul(r.algebraic_mul(r)))).sqrt(),
+                        ]
+                    });
+                }
+                Prepared::Table {
+                    scale,
+                    makeup,
+                    ref points,
+                } => {
+                    let pts = points.as_ref();
+                    self.halfband.process(io, |[l, r]| {
+                        [
+                            read(pts, scale.algebraic_mul(l.abs()))
+                                .copysign(l)
+                                .algebraic_mul(makeup),
+                            read(pts, scale.algebraic_mul(r.abs()))
+                                .copysign(r)
+                                .algebraic_mul(makeup),
+                        ]
+                    });
+                }
+                Prepared::Blend {
+                    scale,
+                    inverse,
+                    ref rows,
+                    t,
+                } => {
+                    let (lower, upper) = rows.split_at(rows.len() / 2);
+                    self.halfband.process(io, |[l, r]| {
+                        let atl = scale.algebraic_mul(l.abs());
+                        let al = read(lower, atl);
+                        let yl = (read(upper, atl).algebraic_sub(al))
+                            .algebraic_mul(t)
+                            .algebraic_add(al)
+                            .copysign(l)
+                            .algebraic_mul(inverse);
+                        let atr = scale.algebraic_mul(r.abs());
+                        let ar = read(lower, atr);
+                        let yr = (read(upper, atr).algebraic_sub(ar))
+                            .algebraic_mul(t)
+                            .algebraic_add(ar)
+                            .copysign(r)
+                            .algebraic_mul(inverse);
+                        [yl, yr]
+                    });
+                }
+                Prepared::AsymBlend { ref rows, t } => {
+                    let half = rows.len() / 2;
+                    let (lower, upper) = rows.split_at(half);
+                    let half_scale = 0.5 * half.saturating_sub(1) as f32;
+                    self.halfband.process(io, |[l, r]| {
+                        let atl = (l.clamp(-1.0, 1.0) + 1.0) * half_scale;
+                        let al = read(lower, atl);
+                        let atr = (r.clamp(-1.0, 1.0) + 1.0) * half_scale;
+                        let ar = read(lower, atr);
+                        [
+                            al.algebraic_add((read(upper, atl).algebraic_sub(al)).algebraic_mul(t)),
+                            ar.algebraic_add((read(upper, atr).algebraic_sub(ar)).algebraic_mul(t)),
+                        ]
+                    });
+                }
+                _ => {
+                    self.halfband
+                        .process(io, |[l, r]| [curve.apply(l), curve.apply(r)]);
+                }
+            }
+            return;
+        }
         let (before, rest) = self.inner.split_at_mut(pre.min(INNER));
         let after = rest.get_mut(..post).unwrap_or_default();
         self.halfband.process(io, |mut f| {
             for s in before.iter_mut() {
                 f = s.tick(f);
             }
-            f = f.map(|x| curve.apply(x));
+            f = [curve.apply(f[0]), curve.apply(f[1])];
             for s in after.iter_mut() {
                 f = s.tick(f);
             }
             f
         });
-        for s in &mut self.inner {
+        for s in self.inner.iter_mut().take(pre + post) {
             s.settle();
         }
     }
@@ -455,7 +596,7 @@ impl Core {
             if n < used { o.retune(f) } else { *o = *f }
         }
         self.counts = new.counts;
-        self.curve = new.curve;
+        self.curve.clone_from(&new.curve);
     }
 
     /// Moves the curve's amount; filter states carry on.
@@ -468,6 +609,14 @@ impl Core {
         for s in &mut self.inner {
             s.reset();
         }
+    }
+
+    #[must_use]
+    pub fn is_silent(&self) -> bool {
+        let used = usize::from(self.counts[0] + self.counts[1]);
+        self.halfband.is_silent()
+            && self.inner.iter().take(used).all(Biquad32::is_silent)
+            && self.curve.apply(0.0) == 0.0
     }
 }
 
@@ -505,6 +654,15 @@ impl Shaper {
 
     /// Shapes `io` (frames of `[left, right]`) in place.
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
+        if io.is_empty() {
+            return;
+        }
+        if self.outer.is_silent()
+            && self.core.is_silent()
+            && io.iter().all(|f| f[0] == 0.0 && f[1] == 0.0)
+        {
+            return;
+        }
         self.outer.before(io);
         self.core.process(io);
         self.outer.after(io);

@@ -32,26 +32,36 @@ fn the_curves_match_v1s_measured_transfer_vectors() {
         let got = f64::from(Curve::Soft(shape).transfer(x as f32));
         assert!((got - y).abs() < 2e-7, "soft {shape} at {x}: {got}");
     }
-    // v1's tube and power vectors at amount 1.
+    // v1's power vector at amount 1.
     let xs = [-0.25, -0.01, 0.0, 0.01, 0.25];
-    let tube = [
-        -0.109_394_263_170_87,
-        -1.511_801_183_946e-5,
-        0.0,
-        0.072_360_783_382_485,
-        0.857_976_493_794_69,
-    ];
     let power = [-0.25, -0.000_039_062_5, 0.0, 0.131_326_390_220_19, 0.25];
-    for ((x, t), p) in xs.into_iter().zip(tube).zip(power) {
-        assert!(
-            (f64::from(Curve::Tube(1.0).transfer(x)) - t).abs() < 2e-7,
-            "tube {x}"
-        );
+    for (x, p) in xs.into_iter().zip(power) {
         assert!(
             (f64::from(Curve::Power(1.0).transfer(x)) - p).abs() < 2e-7,
             "power {x}"
         );
     }
+    // Asymmetric bipolar table blend (`AsymBlend`) interpolates between two curves over -1..=1.
+    let asym_rows: &'static [f32] = &[
+        -1.0, 0.0, 1.0, // lower: identity
+        -0.5, 0.1, 0.7, // upper: asymmetric clip
+    ];
+    let c0 = Curve::AsymBlend {
+        rows: std::borrow::Cow::Borrowed(asym_rows),
+        t: 0.0,
+    };
+    let c1 = Curve::AsymBlend {
+        rows: std::borrow::Cow::Borrowed(asym_rows),
+        t: 1.0,
+    };
+    let ch = Curve::AsymBlend {
+        rows: std::borrow::Cow::Borrowed(asym_rows),
+        t: 0.5,
+    };
+    assert!((c0.transfer(0.5) - 0.5).abs() < 1e-6);
+    assert!((c1.clone().transfer(0.0) - 0.1).abs() < 1e-6);
+    assert!((c1.transfer(-1.0) - (-0.5)).abs() < 1e-6);
+    assert!((ch.transfer(1.0) - 0.85).abs() < 1e-6);
     let half_pi = std::f32::consts::FRAC_PI_2;
     for (curve, y) in [
         (Curve::Sine(half_pi), (0.5 * half_pi).sin()),
@@ -59,7 +69,7 @@ fn the_curves_match_v1s_measured_transfer_vectors() {
         (Curve::Tanh(2.0), 1f32.tanh()),
         (Curve::Atan(2.0), 1f32.atan()),
     ] {
-        assert!((curve.transfer(0.5) - y).abs() < 1e-6, "{curve:?}");
+        assert!((curve.clone().transfer(0.5) - y).abs() < 1e-6, "{curve:?}");
     }
 }
 
@@ -117,7 +127,7 @@ fn twice_the_rate_keeps_aliases_40_db_under_the_harmonics() {
     let mut io: Vec<[f32; 2]> = (0..2 * N)
         .map(|i| [(std::f64::consts::TAU * hz * i as f64 / RATE).sin() as f32; 2])
         .collect();
-    Shaper::new(Curve::Tube(1.0), Tone::NONE, 48_000).process(&mut io);
+    Shaper::new(Curve::Tanh(4.0), Tone::NONE, 48_000).process(&mut io);
     let tail = &io[N..];
     // Energy on the harmonic bins (DC included) against everything else.
     let (mut on, mut off) = (0.0f64, 0.0f64);
@@ -147,8 +157,8 @@ fn the_shaper_is_block_size_free() {
         ..Tone::NONE
     };
     let mut whole = input.clone();
-    Shaper::new(Curve::Tube(0.7), tone, 48_000).process(&mut whole);
-    let mut s = Shaper::new(Curve::Tube(0.7), tone, 48_000);
+    Shaper::new(Curve::Tanh(3.0), tone, 48_000).process(&mut whole);
+    let mut s = Shaper::new(Curve::Tanh(3.0), tone, 48_000);
     let mut parts = input;
     for chunk in parts.chunks_mut(37) {
         s.process(chunk);
@@ -168,6 +178,8 @@ fn the_hold_captures_every_hold_frames() {
         bits: None,
         noise: 0.0,
         noise_tone: 1.0,
+        converter: None,
+        rate: 48_000,
     };
     let mut io = ramp();
     Crush::new(off, 1).process(&mut io);
@@ -186,6 +198,8 @@ fn the_quantizer_truncates_toward_zero() {
         bits: Some(1.0),
         noise: 0.0,
         noise_tone: 1.0,
+        converter: None,
+        rate: 48_000,
     };
     let mut io = vec![[0.9, -0.9]];
     Crush::new(r, 1).process(&mut io);
@@ -200,6 +214,8 @@ fn the_noise_is_the_lcg_and_its_seed_decides_it() {
         bits: None,
         noise: 0.075,
         noise_tone: 1.0,
+        converter: None,
+        rate: 48_000,
     };
     let mut a = vec![[0.0; 2]; 64];
     Crush::new(r, 1).process(&mut a);
@@ -212,7 +228,10 @@ fn the_noise_is_the_lcg_and_its_seed_decides_it() {
 #[test]
 fn nan_settings_stay_finite_and_reset_replays_the_noise() {
     let mut s = Shaper::new(
-        Curve::Tube(f32::NAN),
+        Curve::AsymBlend {
+            rows: std::borrow::Cow::Borrowed(&[-1.0, 0.0, 1.0, -0.5, 0.0, 0.5]),
+            t: f32::NAN,
+        },
         Tone {
             pre_lowpass_hz: None,
             lowpass_hz: Some(f32::NAN),
@@ -229,6 +248,8 @@ fn nan_settings_stay_finite_and_reset_replays_the_noise() {
         bits: Some(f32::NAN),
         noise: 0.075,
         noise_tone: f32::NAN,
+        converter: None,
+        rate: 48_000,
     };
     let mut c = Crush::new(r, 7);
     let mut a = vec![[0.0; 2]; 64];

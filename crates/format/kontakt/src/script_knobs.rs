@@ -3,148 +3,57 @@
 use contra_ir as ir;
 use contra_law::common::BIPOLAR;
 
+macro_rules! unit_slots {
+    ($($par:ident => $slot:expr),* $(,)?) => {
+        [$( (concat!("$ENGINE_PAR_", stringify!($par)), ir::KnobTarget::Slot($slot), ir::Law::Linear { lo: 0.0, hi: 1.0 }) ),*]
+    };
+}
+
 /// What KSP's `$ENGINE_PAR_*` knobs set (value ÷ 1e6 is the knob x), each
-/// through Kontakt's law from the knob to the physical value. Sources: the
-/// binding tables in docs/re/kontakt-bindings (engine_par_clamp.tsv:
-/// threshold −68..−3 dB, ratio knob 0.04^x so ratio 25^x), the effect laws
-/// beside each translator (delays.rs, dynamics.rs, drive.rs), the LFO rate
-/// measured on ANALOG STRINGS (0.010415·20465^x Hz, within 0.4% over 14
-/// knob values), and the Multi weights ANALOG stores for the knobs its
-/// script writes (2x − 1). The filter's cutoff and resonance and the
-/// Compressor's attack and release depend on the slot's effect: their laws
-/// are the slot's own (`Slot`), as are the legacy Delay's.
+/// through Kontakt's law from the knob to the physical value: one row per
+/// name; coupled modules contribute their rows directly.
 pub(crate) fn script_knobs() -> Vec<(&'static str, ir::KnobTarget, ir::Law)> {
+    const LFO_HZ: [f32; 2] = crate::laws::LFO_RATE_HZ;
     use ir::EffectParam as E;
     use ir::KnobTarget::{Effect, LfoPhase, LfoRate, LfoSteps, LfoWeight, LfoWidth, Slot, Speed};
+    use ir::SlotKnob as S;
     let lin = |lo, hi| ir::Law::Linear { lo, hi };
-    // A switch: any KSP value but 0 (in millionths) is on.
+    let exp = |lo, hi| ir::Law::Exp { lo, hi };
     let on = || ir::Law::Breakpoints([(0.0, 0.0, 0.0), (1e-6, 1.0, 0.0), (1.0, 1.0, 0.0)].into());
-    let mod_hz = ir::Law::Exp { lo: 0.05, hi: 8.0 };
-    let mut rows = vec![
-        // The filter in the slot carries these knobs' laws (filter_knobs).
-        (
-            "$ENGINE_PAR_CUTOFF",
-            Slot(ir::SlotKnob::Cutoff),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_RESONANCE",
-            Slot(ir::SlotKnob::Resonance),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_FREQ1",
-            Slot(ir::SlotKnob::BandHz(0)),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_BW1",
-            Slot(ir::SlotKnob::BandWidth(0)),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_GAIN1",
-            Slot(ir::SlotKnob::BandGain(0)),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_FREQ2",
-            Slot(ir::SlotKnob::BandHz(1)),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_BW2",
-            Slot(ir::SlotKnob::BandWidth(1)),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_GAIN2",
-            Slot(ir::SlotKnob::BandGain(1)),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_FREQ3",
-            Slot(ir::SlotKnob::BandHz(2)),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_BW3",
-            Slot(ir::SlotKnob::BandWidth(2)),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_GAIN3",
-            Slot(ir::SlotKnob::BandGain(2)),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_RV_PREDELAY",
-            Slot(ir::SlotKnob::ReverbPredelay),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_RV_SIZE",
-            Slot(ir::SlotKnob::ReverbSize),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_RV_COLOUR",
-            Slot(ir::SlotKnob::ReverbColour),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_RV_STEREO",
-            Slot(ir::SlotKnob::ReverbStereo),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_RV_DAMPING",
-            Slot(ir::SlotKnob::ReverbDamping),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_DL_TIME",
-            Slot(ir::SlotKnob::DelayTime),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_DL_FEEDBACK",
-            Slot(ir::SlotKnob::DelayFeedback),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_DL_PAN",
-            Slot(ir::SlotKnob::DelayPan),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_DL_DAMPING",
-            Slot(ir::SlotKnob::DelayDamping),
-            lin(0.0, 1.0),
-        ),
-        // Replika (crate::replika).
-        (
-            "$ENGINE_PAR_RDL_TIME",
-            Slot(ir::SlotKnob::DelayTime),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_RDL_FEEDBACK",
-            Slot(ir::SlotKnob::DelayFeedback),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_RDL_LOWCUT",
-            Slot(ir::SlotKnob::DelayLowCut),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_RDL_HIGHCUT",
-            Slot(ir::SlotKnob::DelayHighCut),
-            lin(0.0, 1.0),
-        ),
-        // The Limiter: input −24 + 48x dB, release its saved-ms law
-        // (probes/fx_knob_laws.lua).
+    let damping = || {
+        ir::Law::Table(
+            (0..=64u8)
+                .map(|n| crate::drive::damping_hz(f32::from(n) / 64.0))
+                .collect(),
+        )
+    };
+    let tr_in =
+        || ir::Law::Breakpoints([(0.0, -24.0, 0.0), (0.5, 0.0, 0.0), (1.0, 6.0, 0.0)].into());
+
+    let mut rows: Vec<(&'static str, ir::KnobTarget, ir::Law)> = unit_slots! {
+        CUTOFF => S::Cutoff,                 RESONANCE => S::Resonance,
+        FREQ1 => S::BandHz(0),               BW1 => S::BandWidth(0),          GAIN1 => S::BandGain(0),
+        FREQ2 => S::BandHz(1),               BW2 => S::BandWidth(1),          GAIN2 => S::BandGain(1),
+        FREQ3 => S::BandHz(2),               BW3 => S::BandWidth(2),          GAIN3 => S::BandGain(2),
+        RV_PREDELAY => S::ReverbPredelay,    RV_SIZE => S::ReverbSize,        RV_COLOUR => S::ReverbColour,
+        RV_STEREO => S::ReverbStereo,        RV_DAMPING => S::ReverbDamping,
+        DL_TIME => S::DelayTime,             DL_FEEDBACK => S::DelayFeedback,
+        DL_PAN => S::DelayPan,               DL_DAMPING => S::DelayDamping,
+        COMP_ATTACK => S::Attack,            COMP_DECAY => S::Release,
+        SEQ_LF_GAIN => S::BandGain(0),       SEQ_LF_FREQ => S::BandHz(0),
+        SEQ_LMF_GAIN => S::BandGain(1),      SEQ_LMF_FREQ => S::BandHz(1),    SEQ_LMF_Q => S::BandWidth(1),
+        SEQ_HMF_GAIN => S::BandGain(2),      SEQ_HMF_FREQ => S::BandHz(2),    SEQ_HMF_Q => S::BandWidth(2),
+        SEQ_HF_GAIN => S::BandGain(3),       SEQ_HF_FREQ => S::BandHz(3),
+        SCOMP_THRESHOLD => S::Threshold,     SCOMP_MAKEUP => S::Makeup,       SCOMP_MIX => S::Mix,
+        FILTER_SHIFTB => S::StageShift(1),   FILTER_SHIFTC => S::StageShift(2),
+        FILTER_RESB => S::StageResonance(1), FILTER_RESC => S::StageResonance(2),
+        FILTER_TYPEA => S::StageMorph(0),    FILTER_TYPEB => S::StageMorph(1), FILTER_TYPEC => S::StageMorph(2),
+        FILTER_BYPA => S::StageWet(0),       FILTER_BYPB => S::StageWet(1),    FILTER_BYPC => S::StageWet(2),
+        FILTER_GAIN => S::OutputGain,
+    }
+    .into();
+
+    rows.extend([
         (
             "$ENGINE_PAR_LIM_IN_GAIN",
             Effect(E::LimiterInput),
@@ -155,110 +64,11 @@ pub(crate) fn script_knobs() -> Vec<(&'static str, ir::KnobTarget, ir::Law)> {
             Effect(E::LimiterRelease),
             ir::Law::Breakpoints(LIMITER_RELEASE_MS.into()),
         ),
-        (
-            "$ENGINE_PAR_COMP_ATTACK",
-            Slot(ir::SlotKnob::Attack),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_COMP_DECAY",
-            Slot(ir::SlotKnob::Release),
-            lin(0.0, 1.0),
-        ),
-        // Solid G-EQ: its slot's knob model (solid_knobs).
-        (
-            "$ENGINE_PAR_SEQ_LF_GAIN",
-            Slot(ir::SlotKnob::BandGain(0)),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_SEQ_LF_FREQ",
-            Slot(ir::SlotKnob::BandHz(0)),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_SEQ_LMF_GAIN",
-            Slot(ir::SlotKnob::BandGain(1)),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_SEQ_LMF_FREQ",
-            Slot(ir::SlotKnob::BandHz(1)),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_SEQ_LMF_Q",
-            Slot(ir::SlotKnob::BandWidth(1)),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_SEQ_HMF_GAIN",
-            Slot(ir::SlotKnob::BandGain(2)),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_SEQ_HMF_FREQ",
-            Slot(ir::SlotKnob::BandHz(2)),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_SEQ_HMF_Q",
-            Slot(ir::SlotKnob::BandWidth(2)),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_SEQ_HF_GAIN",
-            Slot(ir::SlotKnob::BandGain(3)),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_SEQ_HF_FREQ",
-            Slot(ir::SlotKnob::BandHz(3)),
-            lin(0.0, 1.0),
-        ),
-        // The bell switches: any value but 0 is on, read back as 1
-        // (probes/b2: 1, 2, 500000, 1000000 all read 1).
-        (
-            "$ENGINE_PAR_SEQ_LF_BELL",
-            Slot(ir::SlotKnob::BandBell(0)),
-            on(),
-        ),
-        (
-            "$ENGINE_PAR_SEQ_HF_BELL",
-            Slot(ir::SlotKnob::BandBell(3)),
-            on(),
-        ),
-        // Solid Bus Comp: its slot's knob model (solid_knobs).
-        (
-            "$ENGINE_PAR_SCOMP_THRESHOLD",
-            Slot(ir::SlotKnob::Threshold),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_SCOMP_RATIO",
-            Slot(ir::SlotKnob::Ratio),
-            six_steps(),
-        ),
-        (
-            "$ENGINE_PAR_SCOMP_ATTACK",
-            Slot(ir::SlotKnob::Attack),
-            six_steps(),
-        ),
-        (
-            "$ENGINE_PAR_SCOMP_RELEASE",
-            Slot(ir::SlotKnob::Release),
-            six_steps(),
-        ),
-        (
-            "$ENGINE_PAR_SCOMP_MAKEUP",
-            Slot(ir::SlotKnob::Makeup),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_SCOMP_MIX",
-            Slot(ir::SlotKnob::Mix),
-            lin(0.0, 1.0),
-        ),
+        ("$ENGINE_PAR_SEQ_LF_BELL", Slot(S::BandBell(0)), on()),
+        ("$ENGINE_PAR_SEQ_HF_BELL", Slot(S::BandBell(3)), on()),
+        ("$ENGINE_PAR_SCOMP_RATIO", Slot(S::Ratio), six_steps()),
+        ("$ENGINE_PAR_SCOMP_ATTACK", Slot(S::Attack), six_steps()),
+        ("$ENGINE_PAR_SCOMP_RELEASE", Slot(S::Release), six_steps()),
         (
             "$ENGINE_PAR_FORMANT_TALK",
             Effect(E::FormantTalk),
@@ -276,34 +86,26 @@ pub(crate) fn script_knobs() -> Vec<(&'static str, ir::KnobTarget, ir::Law)> {
         ),
         ("$ENGINE_PAR_SHAPE", Effect(E::ShaperAmount), BIPOLAR),
         ("$ENGINE_PAR_DRIVE", Effect(E::ShaperAmount), lin(0.0, 1.0)),
-        // The Distortion saves damping as set (fx_dynamics_dist_tape.tsv).
-        (
-            "$ENGINE_PAR_DAMPING",
-            Effect(E::ShaperLowpassHz),
-            ir::Law::Table(
-                (0..=64u8)
-                    .map(|n| crate::drive::damping_hz(f32::from(n) / 64.0))
-                    .collect(),
-            ),
-        ),
+        ("$ENGINE_PAR_DAMPING", Effect(E::ShaperLowpassHz), damping()),
         ("$ENGINE_PAR_BITS", Effect(E::CrushBits), lin(0.0, 16.0)),
         ("$ENGINE_PAR_FREQUENCY", Effect(E::CrushRate), lin(0.0, 1.0)),
+        // The setter stores `65·x − 68` dB, in Kontakt dB as a saved one.
         (
             "$ENGINE_PAR_THRESHOLD",
             Effect(E::CompressorThreshold),
-            lin(-68.0, -3.0),
+            lin(
+                -68.0 * crate::laws::KONTAKT_DB,
+                -3.0 * crate::laws::KONTAKT_DB,
+            ),
         ),
+        // The setter stores the slope `25^(−x)`, shown as `1:(1/r)`; load's `1/r`.
         (
             "$ENGINE_PAR_RATIO",
             Effect(E::CompressorRatio),
-            ir::Law::Exp { lo: 1.0, hi: 25.0 },
+            exp(1.0, 25.0),
         ),
-        ("$ENGINE_PAR_PH_SPEED", Effect(E::ModRate), mod_hz.clone()),
-        ("$ENGINE_PAR_CH_SPEED", Effect(E::ModRate), mod_hz.clone()),
-        ("$ENGINE_PAR_FL_SPEED", Effect(E::ModRate), mod_hz),
+        ("$ENGINE_PAR_PH_SPEED", Effect(E::ModRate), exp(0.05, 8.0)),
         ("$ENGINE_PAR_PH_PHASE", Effect(E::ModPhase), lin(0.0, 0.25)),
-        ("$ENGINE_PAR_CH_PHASE", Effect(E::ModPhase), lin(0.0, 0.25)),
-        ("$ENGINE_PAR_FL_PHASE", Effect(E::ModPhase), lin(0.0, 0.25)),
         (
             "$ENGINE_PAR_PH_DEPTH",
             Effect(E::PhaserExponent),
@@ -324,116 +126,69 @@ pub(crate) fn script_knobs() -> Vec<(&'static str, ir::KnobTarget, ir::Law)> {
             Effect(E::TransientSustain),
             lin(-115.0, 115.0),
         ),
-        (
-            "$ENGINE_PAR_TR_GAIN",
-            Effect(E::TransientGain),
-            ir::Law::Breakpoints([(0.0, -24.0, 0.0), (0.5, 0.0, 0.0), (1.0, 6.0, 0.0)].into()),
-        ),
+        ("$ENGINE_PAR_TR_INPUT", Effect(E::TransientGain), tr_in()),
         (
             "$ENGINE_PAR_INTMOD_FREQUENCY",
             LfoRate,
-            ir::Law::Exp {
-                lo: 0.010_415,
-                hi: 0.010_415 * 20_465.0,
-            },
+            exp(LFO_HZ[0], LFO_HZ[1]),
         ),
-        // A synced LFO's count, 48 over that Hz (probes/mod_par_laws.lua:
-        // x 0, .1, .25, .5, .75, 1 store 4609, 1704, 385, 32, 3, 1).
         (
             "$ENGINE_PAR_INTMOD_FREQUENCY",
             LfoSteps,
-            ir::Law::Exp {
-                lo: 48.0 / 0.010_415,
-                hi: 48.0 / (0.010_415 * 20_465.0),
-            },
+            exp(48.0 / LFO_HZ[0], 48.0 / LFO_HZ[1]),
         ),
-        // The saved width for x = 0, .1, .25, .5, .75, .9, 1 is 0.05, 0.14,
-        // 0.275, 0.5, 0.725, 0.86, 0.95 (probes/knob_save_laws.lua).
         ("$ENGINE_PAR_INTMOD_PULSEWIDTH", LfoWidth, lin(0.05, 0.95)),
-        // Saved as set, in cycles; shown in degrees (readouts.rs).
         ("$ENGINE_PAR_LFO_PHASE", LfoPhase, lin(0.0, 1.0)),
-        // The Multi weights in the mixer's order: sine, saw, triangle, pulse, random.
         ("$ENGINE_PAR_LFO_SINE", LfoWeight(0), BIPOLAR),
         ("$ENGINE_PAR_LFO_SAW", LfoWeight(1), BIPOLAR),
         ("$ENGINE_PAR_LFO_TRI", LfoWeight(2), BIPOLAR),
         ("$ENGINE_PAR_LFO_RECT", LfoWeight(3), BIPOLAR),
         ("$ENGINE_PAR_LFO_RAND", LfoWeight(4), BIPOLAR),
         ("$ENGINE_PAR_SPEED", Speed, crate::laws::speed()),
-        (
-            "$ENGINE_PAR_FILTER_SHIFTB",
-            Slot(ir::SlotKnob::StageShift(1)),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_FILTER_SHIFTC",
-            Slot(ir::SlotKnob::StageShift(2)),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_FILTER_RESB",
-            Slot(ir::SlotKnob::StageResonance(1)),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_FILTER_RESC",
-            Slot(ir::SlotKnob::StageResonance(2)),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_FILTER_TYPEA",
-            Slot(ir::SlotKnob::StageMorph(0)),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_FILTER_TYPEB",
-            Slot(ir::SlotKnob::StageMorph(1)),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_FILTER_TYPEC",
-            Slot(ir::SlotKnob::StageMorph(2)),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_FILTER_BYPA",
-            Slot(ir::SlotKnob::StageWet(0)),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_FILTER_BYPB",
-            Slot(ir::SlotKnob::StageWet(1)),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_FILTER_BYPC",
-            Slot(ir::SlotKnob::StageWet(2)),
-            lin(0.0, 1.0),
-        ),
-        (
-            "$ENGINE_PAR_FILTER_GAIN",
-            Slot(ir::SlotKnob::OutputGain),
-            lin(0.0, 1.0),
-        ),
-    ];
+    ]);
+
+    macro_rules! extend_modules {
+        ($($m:ident),* $(,)?) => { $( rows.extend(crate::$m::rows()); )* };
+    }
     rows.extend(crate::dynamics::feedback_rows());
-    rows.extend(crate::skreamer::rows());
-    rows.extend(crate::tape::rows());
-    rows.extend(crate::phasis::rows());
     rows.extend(crate::impulse::script_knobs());
-    rows.extend(crate::choral::rows());
-    rows.extend(crate::raum::rows());
-    rows.extend(crate::wowflutter::rows());
-    rows.extend(crate::flair::rows());
+    extend_modules!(
+        skreamer,
+        tape,
+        dstortion,
+        supergt,
+        phasis,
+        choral,
+        raum,
+        wowflutter,
+        flair,
+        bite,
+        freak,
+        psyche,
+        vibrato,
+        replika,
+        delays,
+        rotator,
+        mangling,
+        ringmod,
+        stereo_tune,
+        cry_wah,
+        twin_delay,
+        plate_reverb,
+        amps,
+        cabinet,
+        cat,
+        skreamer_deluxe,
+        kolor,
+        dyx,
+    );
     rows
 }
 
 /// One field a slot knob moves, and the law it moves it by.
 pub(crate) type SlotKnob = (ir::SlotKnob, ir::EffectParam, ir::Law);
 
-/// The cutoff and resonance knobs of filter `kind` through
-/// [`crate::laws::filter`]. Cutoff moves only the Hz and resonance only the
-/// dampings and gain there, so each knob is sampled with the others at their
-/// saved values.
+/// The cutoff and resonance knobs of filter `kind` through [`crate::laws::filter`].
 pub(crate) fn filter_knobs(kind: i32, cutoff: f32, resonance: f32, gain: f32) -> Vec<SlotKnob> {
     use ir::EffectParam::{FilterDamping, FilterGain, FilterHz, FilterLastDamping};
     let filter = |u, r| crate::laws::filter(kind, u, r, gain).map(ir::EffectKind::Filter);
@@ -448,58 +203,59 @@ pub(crate) fn filter_knobs(kind: i32, cutoff: f32, resonance: f32, gain: f32) ->
     out
 }
 
-/// Filter shape `kind`'s own cutoff and resonance laws: its Hz, and every
-/// damping and the gain, kept even where constant, so a switch to it sets
-/// them all. Built once for [`crate::laws::SWITCHABLE`]; slots share them.
+/// Filter shape `kind`'s own cutoff and resonance laws, built once for [`crate::laws::SWITCHABLE`].
 pub(crate) fn shape_laws(kind: i32) -> std::sync::Arc<[SlotKnob]> {
     static LAWS: std::sync::LazyLock<Vec<(i32, std::sync::Arc<[SlotKnob]>)>> =
         std::sync::LazyLock::new(|| {
-            let ids = crate::laws::SWITCHABLE.into_iter().flatten();
-            ids.map(|k| (k, own_laws(k).into())).collect()
+            crate::laws::SWITCHABLE
+                .into_iter()
+                .flatten()
+                .map(|k| (k, own_laws(k).into()))
+                .collect()
         });
-    let found = LAWS.iter().find(|(k, _)| *k == kind);
-    found.map_or_else(|| [].into(), |(_, laws)| laws.clone())
+    LAWS.iter()
+        .find(|(k, _)| *k == kind)
+        .map_or_else(|| [].into(), |(_, laws)| laws.clone())
 }
 
 fn own_laws(kind: i32) -> Vec<SlotKnob> {
     use ir::EffectParam::{FilterDamping, FilterGain, FilterHz};
     use ir::SlotKnob::{Cutoff, Resonance};
-    let rows = [
+    [
         (Cutoff, FilterHz),
         (Resonance, FilterDamping(0)),
         (Resonance, FilterDamping(1)),
         (Resonance, FilterDamping(2)),
         (Resonance, FilterGain),
-    ];
-    let table = |(knob, field): (ir::SlotKnob, ir::EffectParam)| {
-        let at = |n: u8| {
-            let x = f32::from(n) / 64.0;
-            let (u, r) = if knob == Cutoff { (x, 0.5) } else { (0.5, x) };
-            let f = crate::laws::filter(kind, u, r, 0.0)?;
-            field.field_mut(&mut ir::EffectKind::Filter(f)).copied()
-        };
-        let values = (0..=64).map(at).collect::<Option<Vec<f32>>>()?;
-        Some((knob, field, ir::Law::Table(values.into())))
-    };
-    rows.into_iter().filter_map(table).collect()
+    ]
+    .into_iter()
+    .filter_map(|(knob, field)| {
+        let values: Option<Vec<f32>> = (0..=64u8)
+            .map(|n| {
+                let x = f32::from(n) / 64.0;
+                let (u, r) = if knob == Cutoff { (x, 0.5) } else { (0.5, x) };
+                let f = crate::laws::filter(kind, u, r, 0.0)?;
+                field.field_mut(&mut ir::EffectKind::Filter(f)).copied()
+            })
+            .collect();
+        Some((knob, field, ir::Law::Table(values?.into())))
+    })
+    .collect()
 }
 
-/// The Compressor's saved attack and release ms for a knob `x`, `lo + (hi −
-/// lo)·(e^(kx) − 1)/(e^k − 1)`: fitted to the saves Kontakt writes for x = 0,
-/// .1, .25, .5, .75, .9, 1 (probes/knob_save_laws.lua), within 0.01% / 0.02%;
-/// the release k also gives the texts Kontakt shows (readouts.rs).
+/// Compressor saved attack and release ms curves (probes/knob_save_laws.lua).
 pub(crate) const COMP_ATTACK_MS: [(f32, f32, f32); 2] = [(0.0, 1.0, 5.811), (1.0, 1000.0, 0.0)];
 pub(crate) const COMP_RELEASE_MS: [(f32, f32, f32); 2] = [(0.0, 50.0, 3.8734), (1.0, 2500.0, 0.0)];
 
-/// The Compressor's attack and release knobs: the saved ms through
-/// [`crate::laws::compressor`], whose law depends on the mode.
+/// The Compressor's attack and release knobs through [`crate::laws::compressor`].
 pub(crate) fn compressor_knobs(mode: i32, saved: [f32; 4], link: bool) -> Vec<SlotKnob> {
     use ir::EffectParam::{CompressorAttack, CompressorRelease};
     let [t, r, a, rel] = saved;
     let ms = |points: [(f32, f32, f32); 2], x| ir::Law::Breakpoints(points.into()).eval(x);
     let comp = |a, rel| {
-        let c = crate::laws::compressor(mode, t, r, a, rel, link);
-        Some(ir::EffectKind::Compressor(c))
+        Some(ir::EffectKind::Compressor(crate::laws::compressor(
+            mode, t, r, a, rel, link,
+        )))
     };
     let mut out = sampled(ir::SlotKnob::Attack, &[CompressorAttack], &|x| {
         comp(ms(COMP_ATTACK_MS, x), rel)
@@ -510,9 +266,7 @@ pub(crate) fn compressor_knobs(mode: i32, saved: [f32; 4], link: bool) -> Vec<Sl
     out
 }
 
-/// The 1/2/3-band EQ's saved Hz, octaves and dB for a knob `x`: 20·1000^x
-/// Hz, 1/3 + 8x/3 octaves, −18 + 36x dB, exact at x = 0, .1, .25, .5, .75,
-/// .9, 1 (probes/eq_knob_laws.lua).
+/// 1/2/3-band EQ saved Hz, octaves and dB laws (probes/eq_knob_laws.lua).
 const EQ_SAVED: [ir::Law; 3] = [
     ir::Law::Exp {
         lo: 20.0,
@@ -528,8 +282,7 @@ const EQ_SAVED: [ir::Law; 3] = [
     },
 ];
 
-/// Each band's frequency, bandwidth and gain knobs: the saved value through
-/// [`crate::laws::eq_band`], the band's other values held.
+/// Each band's frequency, bandwidth and gain knobs through [`crate::laws::eq_band`].
 pub(crate) fn eq_knobs(saved: &[[f32; 3]]) -> Vec<SlotKnob> {
     use ir::EffectParam::{BellGain, BellHz, BellQ};
     let mut out = Vec::new();
@@ -541,47 +294,43 @@ pub(crate) fn eq_knobs(saved: &[[f32; 3]]) -> Vec<SlotKnob> {
             (ir::SlotKnob::BandGain(b), BellGain(b)),
         ];
         for ((knob, field), (k, law)) in knobs.into_iter().zip(EQ_SAVED.iter().enumerate()) {
-            let eq = |x| {
+            out.extend(sampled(knob, &[field], &|x| {
                 let mut v = *band;
                 *v.get_mut(k)? = law.eval(x);
                 let [hz, octaves, db] = v;
                 let mut bands = [ir::Bell::FLAT; 4];
                 *bands.get_mut(n)? = crate::laws::eq_band(hz, octaves, db)?;
                 Some(ir::EffectKind::Eq(bands))
-            };
-            out.extend(sampled(knob, &[field], &eq));
+            }));
         }
     }
     out
 }
 
-/// What `set_engine_par` of `$ENGINE_PAR_EFFECT_TYPE`, or of an
-/// `EFFECT_SUBTYPE` no filter switches to, loads into a slot: Kontakt 8.13's
-/// new units, read back from an empty insert slot in `on init` (ANALOG,
-/// oracle probe fxdef): nothing for `$EFFECT_TYPE_NONE` (0); for
-/// `$EFFECT_TYPE_FILTER` (7) an AR LP2 (100), cutoff and resonance 0; for
-/// `$FILTER_TYPE_EQ3BAND` (24) bands at knobs .3656, .6201 and .858 (250 Hz,
-/// 1.45 kHz, 7.5 kHz), gain .5 (0 dB), bandwidth .0625 (0.5 octaves); for
-/// `$FILTER_TYPE_VERSATILE` (19) [`crate::versatile::DEFAULT`]; for
-/// `$FILTER_TYPE_PHASER` (13) and Vowel A and B (14, 15) cutoff and
-/// resonance 0 (Vowel's defaults unmeasured); for `$EFFECT_TYPE_REVERB2`
-/// (39) Room, time, size, damping, modulation and diffusion .5, predelay,
-/// high cut and low shelf 0, stereo 1, output and dry at unity (an insert's;
-/// a send slot's dry starts at 0, the engine's rule); for
-/// `$EFFECT_TYPE_SEND_LEVELS` (11) every level at unity (630000; oracle
-/// probe rvdef, 2026-10-29); for `$EFFECT_TYPE_REPLIKA` (40) [`crate::replika::INIT`];
-/// for `$EFFECT_TYPE_BUS_COMP` (29) [`BUS_COMP_INIT`].
-// ponytail: Kontakt carries the filter's cutoff and resonance into a
-// subtype it switches to (oracle: 0.3 and 0.7 stay); a loaded subtype here
-// starts at its defaults. The corpus scripts write both after loading.
-/// A new Solid Bus Comp's saved knobs (threshold, make-up, attack, release,
-/// ratio, mix): read back natively as .5, .2 (0 dB), .5, .5, .5 and 1, not
-/// bypassed, output gain 0 dB (oracle probe, Kontakt 8.13.1, 2026-11-11:
-/// scratch/laneA/burst3/bcdef/probe.lua). Conflux loads its compressors so.
-// ponytail: the link byte has no engine parameter to read back; linked.
+/// A new Solid Bus Comp's saved knobs (threshold, make-up, attack, release, ratio, mix).
 pub(crate) const BUS_COMP_INIT: [f32; 6] = [0.5, 0.2, 0.5, 0.5, 0.5, 1.0];
 
-pub(crate) fn slot_types() -> Vec<ir::SlotType> {
+/// Fresh Tape Saturator, DStortion and Supercharger GT records as their INIT presets save them.
+#[rustfmt::skip]
+static TAPE_INIT: [u8; 13] = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3f, 0x00, 0x00, 0x80, 0x3f, 0x00];
+#[rustfmt::skip]
+static DSTORTION_INIT: [u8; 25] = [0x04, 0x56, 0xce, 0x3e, 0x00, 0x00, 0xc0, 0x3e, 0x29, 0x5c, 0x2f, 0x3f, 0x8d, 0x97, 0x0e, 0x3f, 0xe1, 0x7a, 0x34, 0x3f, 0x6d, 0xe7, 0xfb, 0x3e, 0x01];
+#[rustfmt::skip]
+static SUPERGT_INIT: [u8; 45] = [0x00, 0x00, 0x00, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3f, 0xbc, 0xbb, 0xbb, 0x3e, 0x39, 0x8e, 0xe3, 0x3e, 0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00];
+
+/// The types loaded from an INIT record: type id, module, version, record.
+pub(crate) fn init_records() -> [(i32, u16, u16, &'static [u8]); 3] {
+    [
+        (26, 0x42, 0x10, &TAPE_INIT[..]),
+        (36, 0x56, 0x10, &DSTORTION_INIT[..]),
+        (46, 0x60, 0x51, &SUPERGT_INIT[..]),
+    ]
+}
+
+/// The INIT Compressor: mode 0, −3 dB, ratio 1, 50 ms, 299.9 ms, linked.
+const COMPRESSOR_INIT: [f32; 4] = [-3.0, 1.0, 50.0, 299.9];
+
+pub fn slot_types() -> Vec<ir::SlotType> {
     let unit = |kind| ir::Effect {
         kind,
         bypass: false,
@@ -597,7 +346,6 @@ pub(crate) fn slot_types() -> Vec<ir::SlotType> {
     for (band, &[hz, octaves, db]) in bands.iter_mut().zip(&saved) {
         *band = crate::laws::eq_band(hz, octaves, db).unwrap_or(ir::Bell::FLAT);
     }
-    // A filter subtype loads a `$EFFECT_TYPE_FILTER` (7).
     let ty = |id, subtype, reads, effect, laws| ir::SlotType {
         id,
         subtype,
@@ -608,17 +356,17 @@ pub(crate) fn slot_types() -> Vec<ir::SlotType> {
         model: None,
     };
     let eq = Some(unit(ir::EffectKind::Eq(bands)));
-    let clocked = |kind| {
-        let c = crate::clocked::clocked(kind, 0.0, 0.0)?;
-        Some(unit(ir::EffectKind::Clocked(c)))
-    };
+    let clocked =
+        |kind| crate::clocked::clocked(kind, 0.0, 0.0).map(|c| unit(ir::EffectKind::Clocked(c)));
     let versatile = Some(unit(ir::EffectKind::Cascade(crate::versatile::cascade(
         crate::versatile::DEFAULT,
     ))));
-    let reverb = crate::reverb::reverb(0, [0.5, 0.5, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 1.0]);
     let reverb = Some(ir::Effect {
         dry: 1.0,
-        ..unit(ir::EffectKind::Reverb(reverb))
+        ..unit(ir::EffectKind::Reverb(crate::reverb::reverb(
+            0,
+            [0.5, 0.5, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 1.0],
+        )))
     });
     let sends = Some(unit(ir::EffectKind::Sends([1.0; 8])));
     let replika = crate::replika::delay(crate::replika::INIT).map(|d| ir::Effect {
@@ -628,17 +376,17 @@ pub(crate) fn slot_types() -> Vec<ir::SlotType> {
     let bus_comp = Some(unit(ir::EffectKind::Compressor(
         crate::laws::bus_compressor(BUS_COMP_INIT, true).0,
     )));
-    // Any switchable filter shape loads as a subtype too: Una Corda switches
-    // a bus slot holding the Versatile filter to the ladder (30), as Kontakt
-    // does (probes/b2: 7.50 → 7.30).
-    // ponytail: a fresh unit's cutoff and resonance are unmeasured; the
-    // shape's own (0.5, 0.5).
     let shapes = crate::laws::filter_shapes().into_iter().map(|s| {
-        let effect = Some(unit(ir::EffectKind::Filter(s.filter)));
-        ty(s.id, true, s.id, effect, s.laws)
+        ty(
+            s.id,
+            true,
+            s.id,
+            Some(unit(ir::EffectKind::Filter(s.filter))),
+            s.laws,
+        )
     });
-    // ponytail: an empty slot's subtype readback is unmeasured; 0, as for
-    // the reverb and send levels.
+
+    // A saved project/preset names a loaded type by index here: new entries are appended, never inserted.
     let mut types = vec![
         ir::SlotType {
             model: Some(crate::solid_knobs::bus_model(BUS_COMP_INIT, true)),
@@ -646,13 +394,16 @@ pub(crate) fn slot_types() -> Vec<ir::SlotType> {
         },
         ty(39, false, 0, reverb, [].into()),
         ty(11, false, 0, sends, [].into()),
-        ty(
-            40,
-            false,
-            0,
-            replika,
-            crate::replika::knobs(crate::replika::INIT).into(),
-        ),
+        ir::SlotType {
+            model: Some(crate::replika::model(crate::replika::INIT)),
+            ..ty(
+                40,
+                false,
+                0,
+                replika,
+                crate::replika::extra_knobs(crate::replika::INIT).into(),
+            )
+        },
         ty(0, false, 0, None, [].into()),
         ty(7, false, 100, filter, shape_laws(100)),
         ty(24, true, 24, eq, eq_knobs(&saved).into()),
@@ -662,31 +413,100 @@ pub(crate) fn slot_types() -> Vec<ir::SlotType> {
         ty(15, true, 15, clocked(15), crate::clocked::knobs().into()),
     ];
     types.extend(shapes);
-    // A saved project or preset names a loaded type by its index here
-    // (`state::SlotType.ty`): new entries are appended, never inserted.
-    // Subtype 0 is no shape: Kontakt 8.13.1 takes it on a filter slot,
-    // which then reads 7.0 (Una Corda's presets without a filter;
-    // probes/b4sub). ponytail: its sound is unmeasured; it passes.
     types.push(ty(0, true, 0, None, [].into()));
-    types.push(crate::phasis::slot_type());
-    types.push(crate::choral::slot_type());
-    types.push(crate::flair::slot_type());
-    types.push(crate::raum::slot_type());
-    types.push(crate::wowflutter::slot_type());
+    types.extend([
+        crate::phasis::slot_type(),
+        crate::choral::slot_type(),
+        crate::flair::slot_type(),
+        crate::raum::slot_type(),
+        crate::wowflutter::slot_type(),
+    ]);
+    let [t, r, a, rel] = COMPRESSOR_INIT;
+    let compressor = Some(unit(ir::EffectKind::Compressor(crate::laws::compressor(
+        0, t, r, a, rel, true,
+    ))));
+    types.push(ty(
+        2,
+        false,
+        0,
+        compressor,
+        compressor_knobs(0, COMPRESSOR_INIT, true).into(),
+    ));
+    for (id, public, model) in [
+        (26, &TAPE_INIT[..], crate::tape::model as fn(&[u8]) -> _),
+        (36, &DSTORTION_INIT[..], crate::dstortion::model),
+        (46, &SUPERGT_INIT[..], crate::supergt::model),
+    ] {
+        let model = model(public);
+        let effect = model.as_ref().and_then(|m| m.build(&m.saved)).map(unit);
+        types.push(ir::SlotType {
+            model,
+            ..ty(id, false, 0, effect, [].into())
+        });
+    }
+    types.push(ty(
+        10,
+        false,
+        0,
+        crate::drive::distortion(0, 0.25, 0.0).map(unit),
+        [].into(),
+    ));
+    types.push(ty(
+        9,
+        false,
+        0,
+        Some(unit(ir::EffectKind::Stereo {
+            width: 0.5,
+            pan: 0.0,
+        })),
+        [].into(),
+    ));
+    let geq = crate::solid_knobs::solid_model([0.5; 10], [false; 2]);
+    types.push(ir::SlotType {
+        effect: geq.build(&geq.saved).map(unit),
+        model: Some(geq),
+        ..ty(28, false, 0, None, [].into())
+    });
+    let irc = Some(ir::Effect {
+        dry: 1.0,
+        ..unit(ir::EffectKind::Convolution {
+            impulse: ir::Impulse::NONE,
+        })
+    });
+    types.push(ty(19, false, 0, irc, [].into()));
+
+    macro_rules! push_models {
+        ($($m:ident($init:ident)),* $(,)?) => {
+            $( types.push(crate::$m::MODULE.slot_type_model(crate::$m::model(crate::$m::$init))); )*
+        };
+    }
+    push_models!(bite(FRESH), freak(FRESH), psyche(INIT), vibrato(INIT));
+    types.push(crate::rotator::slot_type());
+    types.extend(crate::mangling::slot_types());
+    push_models!(
+        ringmod(INIT),
+        stereo_tune(INIT),
+        cry_wah(INIT),
+        twin_delay(INIT),
+        plate_reverb(INIT)
+    );
+    types.extend(crate::amps::slot_types());
+    push_models!(
+        cabinet(INIT),
+        cat(INIT),
+        skreamer_deluxe(INIT),
+        kolor(INIT),
+        dyx(INIT)
+    );
     types
 }
 
-/// Saved ms for a knob `x`, `lo + (hi − lo)·(e^(kx) − 1)/(e^k − 1)`, fitted
-/// to Kontakt's saves at x = 0, .1, .25, .5, .75, .9, 1 (probes/fx_knob_laws.lua):
-/// the legacy Reverb's predelay 0..180 ms and the Limiter's release
-/// 10..1000 ms, both within 0.01%; the release k also gives the texts
-/// Kontakt shows (readouts.rs).
+/// Legacy Reverb predelay and Limiter release ms curves (probes/fx_knob_laws.lua).
 pub(crate) const REVERB_PREDELAY_MS: [(f32, f32, f32); 2] = [(0.0, 0.0, 4.511), (1.0, 180.0, 0.0)];
 pub(crate) const LIMITER_RELEASE_MS: [(f32, f32, f32); 2] =
-    [(0.0, 10.0, 4.4242), (1.0, 1000.0, 0.0)];
+    [(0.0, 10.0, 4.424_846_6), (1.0, 1000.0, 0.0)];
 
-/// The legacy Reverb's knobs through [`crate::legacy_reverb::reverb`]: the
-/// predelay knob through its saved-ms law, the others saved as set.
+/// The legacy Reverb's knobs through [`crate::legacy_reverb::reverb`].
 pub(crate) fn legacy_reverb_knobs((predelay_ms, saved): (f32, [f32; 4])) -> Vec<SlotKnob> {
     use ir::EffectParam as E;
     use ir::SlotKnob as K;
@@ -719,17 +539,10 @@ pub(crate) fn legacy_reverb_knobs((predelay_ms, saved): (f32, [f32; 4])) -> Vec<
     out
 }
 
-/// The legacy Delay's saved ms for a knob `x`, 5..2900 ms through the
-/// curve above: fitted to Kontakt's saves at x = .1 .. .9
-/// (docs/re/kontakt-bindings/fx_legacy_delay_reverb_mod.tsv), within 0.001%.
-/// Feedback, pan and damping save as set.
+/// Legacy Delay saved ms curve (5..2900 ms).
 const DELAY_MS: [(f32, f32, f32); 2] = [(0.0, 5.0, 6.027), (1.0, 2900.0, 0.0)];
 
-/// The legacy Delay's time, feedback, pan and damping knobs through
-/// [`crate::delays::delay`], the others held at their saved values.
-/// ponytail: feedback and pan both scale the matrices, so each knob's table
-/// holds the other at its saved value; build the matrices at run time if a
-/// script moves both.
+/// The legacy Delay's time, feedback, pan and damping knobs through [`crate::delays::delay`].
 pub(crate) fn delay_knobs(saved: [f32; 5]) -> Vec<SlotKnob> {
     use ir::EffectParam as E;
     use ir::SlotKnob as K;
@@ -749,15 +562,15 @@ pub(crate) fn delay_knobs(saved: [f32; 5]) -> Vec<SlotKnob> {
             let mut k = saved;
             *k.get_mut(n)? = if n == 0 { time.eval(x) } else { x };
             let [ms, feedback, pan, damping, unit] = k;
-            let d = crate::delays::delay(ms, feedback, pan, damping, unit);
-            Some(ir::EffectKind::Delay(d))
+            Some(ir::EffectKind::Delay(crate::delays::delay(
+                ms, feedback, pan, damping, unit,
+            )))
         }));
     }
     out
 }
 
-/// Each of `fields` that moves in the effect `build` makes for a knob at 65
-/// settings, as a table.
+/// Each of `fields` that moves in the effect `build` makes for a knob at 65 settings.
 pub(crate) fn sampled(
     knob: ir::SlotKnob,
     fields: &[ir::EffectParam],
@@ -770,8 +583,7 @@ pub(crate) fn sampled(
         .collect()
 }
 
-/// A six-position switch's KSP value onto the position it saves, `⌊6x⌋/6`
-/// (KSP's knob is in millionths: 166666 is still the first step).
+/// A six-position switch's KSP value onto the position it saves, `⌊6x⌋/6`.
 fn six_steps() -> ir::Law {
     let ends = (0..6u8).flat_map(|k| {
         let (at, end) = (f32::from(k) / 6.0, f32::from(k + 1) / 6.0 - 2e-7);
@@ -780,8 +592,7 @@ fn six_steps() -> ir::Law {
     ir::Law::Breakpoints(ends.collect())
 }
 
-/// Each of `fields` with its values in what `build` makes at `at`, if it
-/// moves.
+/// Each of `fields` with its values in what `build` makes at `at`, if it moves.
 fn moving(
     at: impl Iterator<Item = f32>,
     fields: &[ir::EffectParam],
@@ -793,8 +604,10 @@ fn moving(
         .unwrap_or_default();
     fields.iter().filter_map(move |&field| {
         let mut kinds = kinds.clone();
-        let values = kinds.iter_mut().map(|k| field.field_mut(k).copied());
-        let values = values.collect::<Option<Vec<f32>>>()?;
+        let values: Vec<f32> = kinds
+            .iter_mut()
+            .map(|k| field.field_mut(k).copied())
+            .collect::<Option<_>>()?;
         let first = values.first()?;
         values.iter().any(|v| v != first).then_some((field, values))
     })
@@ -802,6 +615,22 @@ fn moving(
 
 #[cfg(test)]
 mod tests {
+    /// A script's threshold lands where the same dB saved would (audit KT-06): both are
+    /// Kontakt dB, `2^(dB/6)`.
+    #[test]
+    fn a_scripted_threshold_is_the_saved_one_in_true_db() {
+        let rows = script_knobs();
+        let law = &rows
+            .iter()
+            .find(|r| r.0 == "$ENGINE_PAR_THRESHOLD")
+            .unwrap()
+            .2;
+        for x in [0.0, 0.25, 0.5, 1.0] {
+            let saved = crate::laws::compressor(2, 65.0 * x - 68.0, 0.5, 1.0, 100.0, false);
+            assert!((law.eval(x) - saved.threshold_db).abs() < 1e-4, "{x}");
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -831,7 +660,7 @@ mod tests {
         let at = |k: usize, x: f32| {
             let mut p = model.saved.to_vec();
             p[k] = six_steps().eval(x);
-            match (model.build)(&p) {
+            match model.build(&p) {
                 Some(ir::EffectKind::Compressor(c)) => c,
                 _ => panic!(),
             }
@@ -933,7 +762,7 @@ mod tests {
     #[test]
     fn the_saved_type_indices_never_move() {
         #[rustfmt::skip]
-        const PINNED: [(i32, bool); 53] = [
+        const PINNED: &[(i32, bool)] = &[
             (29, false), (39, false), (11, false), (40, false), (0, false), (7, false),
             (24, true), (19, true), (13, true), (14, true), (15, true),
             (100, true), (101, true), (102, true), (103, true), (104, true), (105, true),
@@ -953,9 +782,115 @@ mod tests {
             (42, false),
             (51, false),
             (56, false),
+            (2, false),
+            (26, false),
+            (36, false),
+            (46, false),
+            (10, false),
+            (9, false),
+            (28, false),
+            (19, false),
+            (52, false),
+            (54, false),
+            (49, false),
+            (55, false),
+            // Rotator, Beat Masher, Gater, Beat Slicer, Reverse Grain,
+            // Transpose Stretch.
+            (22, false),
+            (62, false),
+            (63, false),
+            (64, false),
+            (65, false),
+            (66, false),
+            // Ring Modulator, Stereo Tune, Cry Wah, Twin Delay, Plate Reverb.
+            (50, false),
+            (61, false),
+            (37, false),
+            (57, false),
+            (38, false),
+            // Twang, Jump, Van51, AC Box, Hot Solo, Bass Pro, Cabinet, Cat,
+            // Skreamer Deluxe, Kolor, AET Filter (DYX).
+            (23, false),
+            (31, false),
+            (32, false),
+            (33, false),
+            (34, false),
+            (47, false),
+            (24, false),
+            (35, false),
+            (69, false),
+            (70, false),
+            (25, false),
         ];
         let types: Vec<_> = slot_types().iter().map(|t| (t.id, t.subtype)).collect();
         assert_eq!(types, PINNED);
+    }
+
+    #[test]
+    fn a_script_loads_the_compressor_tape_saturator_dstortion_and_supergt() {
+        let types = slot_types();
+        for (id, modelled) in [
+            (2, false),
+            (26, true),
+            (36, true),
+            (46, true),
+            (10, false),
+            (9, false),
+            (28, true),
+            (19, false),
+            (49, true),
+            (55, true),
+            (52, true),
+            (54, true),
+        ] {
+            let t = types.iter().find(|t| t.id == id && !t.subtype).unwrap();
+            assert!(
+                t.effect
+                    .as_ref()
+                    .is_some_and(|e| !matches!(e.kind, ir::EffectKind::Other))
+            );
+            assert_eq!(t.model.is_some(), modelled, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_fresh_supergt_compresses_once_a_script_raises_compress() {
+        use contra_effects::processors::{Dsp, Responses, processor};
+        use contra_kontakt_effects::supergt::{INIT, Knobs, supergt};
+        let types = slot_types();
+        let fresh = types
+            .iter()
+            .find(|t| t.id == 46 && !t.subtype)
+            .and_then(|t| t.effect.as_ref())
+            .unwrap();
+        let level = |compress: Option<f32>| {
+            let Dsp::Wet(mut unit, _) = processor(Some(fresh), 48_000, &Responses(&[], &[])) else {
+                panic!("no Super GT processor");
+            };
+            if let Some(compress) = compress {
+                unit.set(&supergt(Knobs { compress, ..INIT }), 120.0);
+            }
+            let mut peak = 0.0f32;
+            for block in 0..375 {
+                let mut io: Vec<[f32; 2]> = (0..256)
+                    .map(|i| {
+                        let t = (block * 256 + i) as f32 / 48_000.0;
+                        let v = 0.4 * (std::f32::consts::TAU * 1000.0 * t).sin();
+                        [v, v]
+                    })
+                    .collect();
+                unit.process(&mut io);
+                if block > 300 {
+                    peak = io.iter().fold(peak, |p, f| p.max(f[0].abs()));
+                }
+            }
+            peak
+        };
+        let (open, squeezed) = (level(None), level(Some(1.0)));
+        assert!(
+            squeezed < open * 0.5,
+            "COMPRESS 1 did not compress: {open} vs {squeezed}"
+        );
     }
 
     #[test]
@@ -964,11 +899,11 @@ mod tests {
         let ladder = types.iter().find(|t| t.id == 30 && t.subtype).unwrap();
         assert_eq!((ladder.kind, ladder.reads), (7, 30));
         assert!(matches!(
-            ladder.effect.map(|e| e.kind),
+            ladder.effect.as_ref().map(|e| &e.kind),
             Some(ir::EffectKind::Filter(_))
         ));
         let none = types.iter().find(|t| t.id == 0 && t.subtype).unwrap();
-        assert_eq!((none.kind, none.reads, none.effect), (7, 0, None));
+        assert_eq!((none.kind, none.reads, &none.effect), (7, 0, &None));
     }
 
     #[test]
@@ -976,7 +911,7 @@ mod tests {
         let types = slot_types();
         let effect = |id: i32| {
             let found = types.iter().find(|t| t.id == id && !t.subtype);
-            found.and_then(|t| t.effect)
+            found.and_then(|t| t.effect.clone())
         };
         let Some(ir::Effect {
             kind: ir::EffectKind::Reverb(r),

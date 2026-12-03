@@ -28,15 +28,15 @@ pub fn compile(source: &str, conditions: &[&str]) -> Result<Script, Error> {
 }
 
 /// [`compile`] for a script whose performance view has the controls `view`
-/// (names with their type marks and declaration parameters, in the view's
-/// order). A script that loads a view uses its controls by name without
+/// (names with their type marks, kinds and declaration parameters, in the
+/// view's order). A script that loads a view uses its controls by name without
 /// declaring them; they are declared in the view's order, so their UI ids follow one another as
 /// Kontakt's do (Conflux reaches macro `k` as `get_ui_id($Footer__Macro__1)
 /// + k`). Names the view does not list are declared where first used.
 pub fn compile_with_view<'a>(
     source: &'a str,
     conditions: &[&str],
-    view: &[(&'a str, &'a [i32])],
+    view: &[(&'a str, ControlKind, &'a [i32])],
 ) -> Result<Script, Error> {
     let mut script = compile_plain(source, conditions, view)?;
     script.program.code = contra_vm::fuse(&script.program.code);
@@ -47,7 +47,7 @@ pub fn compile_with_view<'a>(
 fn compile_plain<'a>(
     source: &'a str,
     conditions: &[&str],
-    view: &[(&'a str, &'a [i32])],
+    view: &[(&'a str, ControlKind, &'a [i32])],
 ) -> Result<Script, Error> {
     let mut tokens = lex::lex(source)?;
     let mut set = conditions.iter().map(|&c| c.to_owned()).collect();
@@ -56,9 +56,12 @@ fn compile_plain<'a>(
     let views = tokens.iter().any(
         |t| matches!(t.tok, lex::Tok::Word(w) if w.eq_ignore_ascii_case("load_performance_view")),
     );
-    let listed = (view.iter().filter(|_| views)).map(|&(v, params)| (v, Span::default(), params));
+    let listed = (view.iter().filter(|_| views))
+        .map(|&(v, kind, params)| (v, Span::default(), Some(kind), params));
     let used = tokens.iter().filter_map(|t| match t.tok {
-        lex::Tok::Var(v) if views && v.starts_with(['$', '%', '@']) => Some((v, t.span, &[][..])),
+        lex::Tok::Var(v) if views && v.starts_with(['$', '%', '@']) => {
+            Some((v, t.span, None, &[][..]))
+        }
         _ => None,
     });
     let view_names = listed.chain(used).collect::<Vec<_>>();
@@ -78,6 +81,14 @@ pub struct Script {
     pub symbols: Vec<Box<str>>,
     /// Conditions set when the source ends.
     pub conditions: Vec<String>,
+    /// `(picture, control)` variables where the script sets the picture's
+    /// frame or position from the control's value alone:
+    /// `set_control_par(get_ui_id($picture), $CONTROL_PAR_PICTURE_STATE, 179 * $control / 1000000)`.
+    pub shows: Vec<(u32, u32)>,
+    /// `(picture, control)` variables where the script picks the picture's
+    /// file by the control's value alone:
+    /// `set_control_par_str(get_ui_id($name), $CONTROL_PAR_PICTURE, "label_" & $menu)`.
+    pub picks: Vec<(u32, u32)>,
 }
 
 impl Script {
@@ -114,11 +125,13 @@ pub enum CallbackKind {
     AsyncComplete,
     Rpn,
     Nrpn,
+    NoteController,
+    MidiIn,
 }
 
 impl CallbackKind {
     /// Every callback, for coverage reports.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 16] = [
         Self::Init,
         Self::Note,
         Self::Release,
@@ -133,6 +146,8 @@ impl CallbackKind {
         Self::AsyncComplete,
         Self::Rpn,
         Self::Nrpn,
+        Self::NoteController,
+        Self::MidiIn,
     ];
 }
 
@@ -144,9 +159,12 @@ pub struct Callback {
     pub entry: u32,
 }
 
+/// A UI control type, numbered as `$NI_CONTROL_TYPE_*` (what
+/// `$CONTROL_PAR_TYPE` reads).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum ControlKind {
-    Button,
+    Button = 1,
     Knob,
     Menu,
     ValueEdit,

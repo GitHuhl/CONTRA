@@ -29,6 +29,39 @@ pub fn open(sample: &ir::Sample) -> io::Result<(Arc<dyn Source>, SampleFmt)> {
     opened(sample).map(|o| (o.source, o.fmt))
 }
 
+/// The sample a script names by path (`set_sample`): the whole file, its
+/// length and rate read from the header.
+///
+/// # Errors
+/// As [`open`].
+pub fn describe(path: &Path) -> io::Result<ir::Sample> {
+    let mut sample = ir::Sample {
+        name: path
+            .file_stem()
+            .map_or(String::new(), |s| s.to_string_lossy().into_owned()),
+        file: path.to_path_buf(),
+        offset: 0,
+        len: None,
+        channels: 0,
+        frames: 0,
+        rate: 0,
+        keystream: None,
+        raw: None,
+    };
+    (sample.channels, sample.frames, sample.rate) = header(&sample)?;
+    Ok(sample)
+}
+
+/// What `sample`'s own header says: channels, frames and rate (what a
+/// translator's saved values are checked against).
+///
+/// # Errors
+/// As [`open`].
+pub fn header(sample: &ir::Sample) -> io::Result<(u8, u64, u32)> {
+    let o = opened(sample)?;
+    Ok((o.fmt.channels, o.frames, o.rate))
+}
+
 /// The files an instrument's samples live in, each opened once: a monolith
 /// or bank holds thousands of samples, and each opening its own handle
 /// opened the file thousands of times per load and kept as many open.
@@ -121,7 +154,21 @@ fn opened_in(sample: &ir::Sample, file: Arc<File>) -> io::Result<Opened> {
         keystream: sample.keystream.clone(),
     };
     let size = region.len;
-    match sniff(size, |pos, out| region.read_at(pos, out))? {
+    let layout = match sample.raw {
+        Some(ir::RawPcm::I16Le) => Layout::Pcm {
+            offset: 0,
+            len: size,
+            channels: sample.channels,
+            pcm: Pcm {
+                bits: 16,
+                float: false,
+                big_endian: false,
+            },
+            rate: sample.rate,
+        },
+        None => sniff(size, |pos, out| region.read_at(pos, out))?,
+    };
+    match layout {
         Layout::Pcm {
             offset,
             len,
@@ -642,6 +689,7 @@ mod tests {
             frames,
             rate: 48_000,
             keystream: None,
+            raw: None,
         }
     }
 

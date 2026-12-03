@@ -235,12 +235,26 @@ pub struct AutomationConfig {
     /// split point and falls back to one `process()` call per block,
     /// equivalent to the pre-chunking behavior).
     pub min_subblock_samples: u32,
+    /// `"block-split"` (default): split the block at automation points.
+    /// `"per-sample"`: never split; the plugin gets every point (and VST3
+    /// ramp segments) as events and ramps itself.
+    pub mode: AutomationMode,
+}
+
+/// `[automation] mode`. See `moose_core::info::Automation`.
+#[derive(Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum AutomationMode {
+    #[default]
+    BlockSplit,
+    PerSample,
 }
 
 impl Default for AutomationConfig {
     fn default() -> Self {
         Self {
             min_subblock_samples: 32,
+            mode: AutomationMode::BlockSplit,
         }
     }
 }
@@ -490,16 +504,20 @@ pub fn load_vst3_class_ids(path: &Path) -> Result<Vec<(String, [u8; 16])>, Strin
 }
 
 /// `[plugin.legacy_state]` - foreign-state probe declarations for AU's
-/// keyed `ClassInfo` container. A legacy build stored its state under
-/// *its* own key, which moose never reads; only the developer knows it,
-/// so it's declared here and embedded into `PluginInfo` at proc-macro
-/// expansion time.
+/// keyed `ClassInfo` container and AAX's `FourCC` chunk table. A legacy build
+/// stored its state under *its* own key/chunk ID, which moose never reads;
+/// only the developer knows it, so it's declared here and embedded into
+/// `PluginInfo` at proc-macro expansion time.
 #[derive(Deserialize, Debug, Default)]
 pub struct LegacyStateConfig {
     /// AU `ClassInfo` dictionary keys to probe when moose's data key
     /// is absent (e.g. `"jucePluginState"` for a JUCE-era AU).
     #[serde(default)]
     pub au_keys: Vec<String>,
+    /// Legacy AAX 4-character `FourCC` chunk IDs to register in `Describe` and
+    /// route to `migrate_state` (e.g. `["Juce"]` for a JUCE-era AAX).
+    #[serde(default)]
+    pub aax_chunks: Vec<String>,
 }
 
 /// `[plugin.presets]` - factory-preset emission settings.

@@ -15,11 +15,46 @@ impl Engine {
         Some((&script.controls, &mut self.ui, slot))
     }
 
-    /// What saved `value` restores in `cell` of script `slot`.
-    pub(crate) fn saved_value(&mut self, slot: u8, cell: u32, value: i64) -> i64 {
+    /// What saved `value` restores in `cell` of script `slot`; `early` for
+    /// `read_persistent_var` (see [`contra_script_ui::Store::saved_value`]).
+    pub(crate) fn saved_value(&mut self, slot: u8, cell: u32, value: i64, early: bool) -> i64 {
         match self.plan.scripts.get(usize::from(slot)) {
-            Some(s) => self.ui.saved_value(&s.controls, slot, cell, value),
+            Some(s) => self.ui.saved_value(&s.controls, slot, cell, value, early),
             None => value,
+        }
+    }
+
+    /// `fs_navigate(id, direction)` in script `slot`: asks the control side to
+    /// pick the file before (0) or after (1) the one selector `id` picked,
+    /// which runs its callback (script manual: always, so also at either end
+    /// of the list, where the pick stays; that end is not measured). A full
+    /// queue drops it.
+    pub(crate) fn navigate(&mut self, slot: u8, id: i32, direction: i32) {
+        let Some(script) = self.plan.scripts.get(usize::from(slot)) else {
+            return;
+        };
+        let Some(n) = script.controls.index(id) else {
+            return;
+        };
+        let (path, files) = self.ui.selector(slot, n, &script.controls.look);
+        if self.files.len() < crate::script_files::FILES {
+            self.files.push(contra_plan::files::FileRequest {
+                slot,
+                id: 0,
+                base: 0,
+                len: 0,
+                kind: contra_plan::files::ArrayKind::Int,
+                path,
+                name: contra_vm::Text::EMPTY,
+                save: false,
+                midi: None,
+                detect: None,
+                navigate: Some(contra_plan::files::Navigate {
+                    control: id,
+                    next: direction == 1,
+                    files,
+                }),
+            });
         }
     }
 

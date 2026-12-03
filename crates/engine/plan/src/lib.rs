@@ -4,6 +4,7 @@
 
 mod engine_pars;
 pub mod files;
+pub mod midi_file;
 pub mod modulation;
 pub mod par_laws;
 pub mod par_values;
@@ -11,12 +12,19 @@ mod route;
 pub mod route_depth;
 mod script;
 mod slots;
+pub mod soa;
+pub mod zone_index;
 mod zones;
 
 pub use engine_pars::{EnginePar, EnginePars};
-pub use route::{held_time, route_source};
-pub use script::{Callbacks, CcLink, Controls, Holder, LookPars, Recall, Saved, ScriptPlan};
-pub use zones::{ZoneFacts, ZoneRules, zone_name};
+pub use route::held_time;
+pub use script::{
+    Callbacks, CcLink, Controls, Holder, KnobModPlan, LookPars, ParLaw, ParRead, ParWrite, Recall,
+    Saved, ScriptPlan,
+};
+pub use soa::{SavedZoneDesc, ZoneMatch, ZonePlay, ZoneTable};
+pub use zone_index::ZoneIndex;
+pub use zones::{LoopPar, UserZone, ZoneRules, user_loops, zone_name};
 
 use std::ops::RangeInclusive;
 
@@ -78,8 +86,12 @@ pub struct RoundRobin {
     pub counter: RrCounter,
     pub position: u8,
     pub length: u8,
-    /// Random step, never the same twice in a row; else sequential.
+    /// Random step; else sequential.
     pub random: bool,
+    /// When `random`, exclude the previous winner so consecutive notes do not repeat.
+    pub no_repeat: bool,
+    /// When `random`, redraw on release triggers instead of reusing the attack's draw.
+    pub release_redraws: bool,
 }
 
 /// One start condition of a zone.
@@ -90,6 +102,17 @@ pub enum Atom {
     /// The controller's value is in range.
     Cc(u8, RangeInclusive<u8>),
     RoundRobin(RoundRobin),
+    /// Random probability window on `[0, 10_000)` (`lorand`/`hirand`).
+    Random {
+        lo: u16,
+        hi: u16,
+    },
+    /// Group `group` started a voice less than `ms` milliseconds before
+    /// this note ([`ir::StartRule::Recent`]).
+    Recent {
+        group: u32,
+        ms: u32,
+    },
 }
 
 /// What a crossfade or a range reads.
@@ -101,22 +124,25 @@ pub enum Control {
     Cc(u8),
 }
 
-/// A crossfade over 0..=127 values of `control`: a linear amplitude ramp,
-/// Kontakt's measured zone fade (`(v − L + 1)/(F + 1)` with `fade_in` =
-/// (L − 1, L + F), KONTAKT_REFERENCE.md §11 and §15).
+/// A crossfade over 0..=127 values of `control`: linear amplitude ramp
+/// (Kontakt's measured zone fade: `(v − L + 1)/(F + 1)` with `fade_in` =
+/// (L − 1, L + F), KONTAKT_REFERENCE.md §11 and §15) or equal-power sine/cosine
+/// (SFZ default).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Crossfade {
     pub control: Control,
     /// Silent at or below `.0`, full at or above `.1`.
-    pub fade_in: Option<(u8, u8)>,
+    pub fade_in: Option<(i16, i16)>,
     /// Full at or below `.0`, silent at or above `.1`.
-    pub fade_out: Option<(u8, u8)>,
+    pub fade_out: Option<(i16, i16)>,
+    pub law: ir::CrossfadeLaw,
 }
 
 impl Crossfade {
     #[must_use]
     pub fn gain(&self, value: u8) -> f32 {
-        let ramp = |(lo, hi): (u8, u8)| -> f32 {
+        let value = i16::from(value);
+        let ramp = |(lo, hi): (i16, i16)| -> f32 {
             if value <= lo {
                 0.0
             } else if value >= hi {
@@ -125,8 +151,16 @@ impl Crossfade {
                 f32::from(value - lo) / f32::from(hi - lo)
             }
         };
-        let fade_in = self.fade_in.map_or(1.0, ramp);
-        let fade_out = self.fade_out.map_or(1.0, |r| 1.0 - ramp(r));
+        let shape_in = |t: f32| match self.law {
+            ir::CrossfadeLaw::Linear => t,
+            ir::CrossfadeLaw::EqualPower => (t * std::f32::consts::FRAC_PI_2).sin(),
+        };
+        let shape_out = |t: f32| match self.law {
+            ir::CrossfadeLaw::Linear => 1.0 - t,
+            ir::CrossfadeLaw::EqualPower => (t * std::f32::consts::FRAC_PI_2).cos(),
+        };
+        let fade_in = self.fade_in.map_or(1.0, |r| shape_in(ramp(r)));
+        let fade_out = self.fade_out.map_or(1.0, |r| shape_out(ramp(r)));
         fade_in * fade_out
     }
 }
@@ -161,6 +195,48 @@ impl Level {
     }
 }
 
+/// Bitflags summarizing which modulation target families exist in [`Group::mods`],
+/// enabling O(1) skips of hot-loop `group.mods` scans.
+pub mod mod_bits {
+    pub const VOLUME: u32 = 1 << 0;
+    pub const PITCH: u32 = 1 << 1;
+    pub const PAN: u32 = 1 << 2;
+    pub const SAMPLE_START: u32 = 1 << 3;
+    pub const LOOP_SHIFT: u32 = 1 << 4;
+    pub const ENV_STAGE: u32 = 1 << 5;
+    pub const VOICE_RACK: u32 = 1 << 6;
+    pub const WAVETABLE: u32 = 1 << 7;
+    pub const AMP_ENV: u32 = 1 << 8;
+    pub const ZONE_MIX: u32 = 1 << 9;
+    pub const LFO_PARAM: u32 = 1 << 10;
+}
+
+/// Computes the [`mod_bits`] summary mask for a slice of group modulation routes.
+///
+/// Includes bypassed routes so runtime `bypass` toggles never require a mask rebuild.
+#[must_use]
+pub fn compute_mod_mask(mods: &[ir::Mod]) -> u32 {
+    mods.iter().fold(0u32, |mask, m| {
+        mask | match m.route.target {
+            ir::ParamAddr::Volume => mod_bits::VOLUME,
+            ir::ParamAddr::Pitch => mod_bits::PITCH,
+            ir::ParamAddr::Pan => mod_bits::PAN,
+            ir::ParamAddr::SampleStart => mod_bits::SAMPLE_START,
+            ir::ParamAddr::LoopShift { .. } => mod_bits::LOOP_SHIFT,
+            ir::ParamAddr::EnvelopeStage { .. } => mod_bits::ENV_STAGE,
+            ir::ParamAddr::FilterCutoff { .. }
+            | ir::ParamAddr::FilterResonance { .. }
+            | ir::ParamAddr::EqBandGain { .. }
+            | ir::ParamAddr::EffectParam { .. } => mod_bits::VOICE_RACK,
+            ir::ParamAddr::Wavetable(_) => mod_bits::WAVETABLE,
+            ir::ParamAddr::AmpEnvelope => mod_bits::AMP_ENV,
+            ir::ParamAddr::ZoneMix { .. } => mod_bits::ZONE_MIX,
+            ir::ParamAddr::LfoParam { .. } => mod_bits::LFO_PARAM,
+            ir::ParamAddr::RouteIntensity { .. } | ir::ParamAddr::BusSend { .. } => 0,
+        }
+    })
+}
+
 /// What a group's voices share and a script may change while they play.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Group {
@@ -169,9 +245,17 @@ pub struct Group {
     pub level: Level,
     /// Its samples are unloaded (KSP `purge_group`): its zones do not play.
     pub purged: bool,
+    /// Muted (or silenced by another group's solo): zones stay loaded, start no voices.
+    pub muted: bool,
     /// Effects on its voices, by slot.
     pub inserts: Vec<Option<ir::Effect>>,
+    /// First insert slot that runs after the voice's amplitude envelope,
+    /// volume and pan (`0..amp_split` are pre-amp; `amp_split..` are
+    /// post-amp). Values `>= inserts.len()` place every insert pre-amp.
+    pub amp_split: u8,
     pub mods: Vec<ir::Mod>,
+    /// Precomputed [`mod_bits`] summary of [`Self::mods`].
+    pub mod_mask: u32,
     pub envelope: Ahdsr,
     /// Read by `Source::Envelope(n)` and `Source::Lfo(n)`.
     pub envelopes: Vec<ir::Breakpoints>,
@@ -180,20 +264,95 @@ pub struct Group {
     pub shapers: Vec<ir::Transfer>,
     /// Read by `Source::Blend(n)`.
     pub blends: Vec<ir::Blend>,
+    /// Audio-rate envelope followers on this group, by index.
+    pub followers: Vec<ir::EnvelopeFollower>,
     pub routes: Vec<ir::Routes>,
     /// It plays on release (scripts read this).
     pub release_trigger: bool,
+    /// Its held controls ([`contra_ir::Group::held`]).
+    pub held: Vec<(i8, u32, i32)>,
     /// The bus its voices play into, an index into [`Plan::buses`]; a
     /// script may move it while they play.
     pub bus: usize,
     /// Its zones play as wavetables, read so. A zone `set_zone_par` moves
     /// in gets its table built off the audio thread.
     pub wavetable: Option<contra_voice::Read>,
+    /// Its zones synthesize audio via a real-time polyBLEP oscillator
+    /// ([`contra_ir::Generator::Oscillator`]).
+    pub oscillator: Option<contra_voice::Oscillator>,
+    /// Its zones synthesize audio via a real-time granular cloud engine
+    /// ([`contra_ir::Generator::Granular`]).
+    pub granular: Option<contra_voice::GranularSpec>,
     /// The speed its voices start at when its source stretches time
     /// ([`contra_ir::Group::speed`]).
     pub speed: Option<f32>,
+    /// Its notes' portamento ([`contra_ir::Group::glide`]).
+    pub glide: Option<ir::Glide>,
+    /// Inline zero-allocation live script state for modulator sync units,
+    /// DBD easy/saved shape, flex loop bounds, and step-modulator one-shot.
+    pub mod_sync: ModSync,
+    /// Pitch key tracking (`1` follows the key, `0` none); a script's
+    /// tracking set moves it live.
+    pub keytrack: f64,
     /// What it gives each of its zones.
     pub zones: ZoneRules,
+}
+
+/// Inline live script state for one internal modulator slot (`0..16`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SlotSync {
+    /// `[attack/decay1, hold, decay/decay2, release]` sync-unit codes (`0` = ABS ms).
+    pub env_units: [u8; 4],
+    /// LFO fade-in/delay sync-unit code (`0` = ABS ms).
+    pub lfo_delay_unit: u8,
+    /// Whether this slot's DBD envelope is in Easy mode.
+    pub dbd_easy: bool,
+    /// Saved `[decay1_ms, break_level, decay2_ms]` while DBD Easy is on.
+    pub dbd_saved: [f32; 3],
+    /// Saved 0-based sustain index for a flex envelope (preserved across oneshot toggles).
+    pub flex_sustain: u8,
+    /// Saved 0-based loop-start index for a flex envelope (preserved across loop toggles).
+    pub flex_loop_start: u8,
+    /// Whether this slot's flex envelope has loop enabled (preserved across oneshot toggles).
+    pub flex_loop: bool,
+    /// Whether this slot's step modulator is in one-shot mode.
+    pub step_oneshot: bool,
+}
+
+impl Default for SlotSync {
+    fn default() -> Self {
+        Self {
+            env_units: [0; 4],
+            lfo_delay_unit: 0,
+            dbd_easy: false,
+            dbd_saved: [0.0; 3],
+            flex_sustain: 1,
+            flex_loop_start: 0,
+            flex_loop: false,
+            step_oneshot: false,
+        }
+    }
+}
+
+/// Fixed-capacity inline script state for a group's 16 internal modulator
+/// slots, kept out of per-zone tables so script writes never allocate on the
+/// audio thread.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ModSync {
+    pub slots: [SlotSync; 16],
+    /// Glide portamento sync-unit code (`0` = ABS ms, `5..=21` = synced).
+    pub glide_unit: u8,
+}
+
+impl ModSync {
+    #[must_use]
+    pub fn slot(&self, slot: i32) -> Option<&SlotSync> {
+        self.slots.get(usize::try_from(slot).ok()?)
+    }
+
+    pub fn slot_mut(&mut self, slot: i32) -> Option<&mut SlotSync> {
+        self.slots.get_mut(usize::try_from(slot).ok()?)
+    }
 }
 
 /// The bus `zone`'s group plays into now.
@@ -202,6 +361,24 @@ pub fn bus(groups: &[Group], zone: &Zone) -> usize {
 }
 
 impl Group {
+    /// Recomputes [`Self::mod_mask`] from [`Self::mods`].
+    pub fn refresh_mod_mask(&mut self) {
+        self.mod_mask = compute_mod_mask(&self.mods);
+    }
+
+    /// Whether [`Self::mod_mask`] has any bit in `bits` set.
+    #[inline]
+    #[must_use]
+    pub const fn has_mod(&self, bits: u32) -> bool {
+        self.mod_mask & bits != 0
+    }
+
+    /// Slot index where the amplitude stage sits, clamped to `self.inserts.len()`.
+    #[must_use]
+    pub fn amp_split_index(&self) -> usize {
+        usize::from(self.amp_split).min(self.inserts.len())
+    }
+
     /// Whether `source` moves with controller `cc`, through its shaper or
     /// any input of its blend.
     pub fn reads(&self, source: ir::Source, cc: u8) -> bool {
@@ -232,29 +409,29 @@ impl Group {
         if self.reads(source, cc) {
             return true;
         }
+        let target_source = match source {
+            ir::Source::Shaped(n) => self
+                .shapers
+                .get(usize::from(n))
+                .map_or(source, |s| s.source),
+            other => other,
+        };
         self.mods
             .iter()
             .filter(|m| !m.bypass)
-            .any(|m| match m.kind {
-                ir::ModKind::Intensity {
-                    source: input, of, ..
-                } if of == source
-                    && matches!(source, ir::Source::Lfo(_) | ir::Source::Envelope(_)) =>
+            .any(|m| match m.route.target {
+                ir::ParamAddr::RouteIntensity { of }
+                    if of == target_source
+                        && matches!(
+                            target_source,
+                            ir::Source::Lfo(_) | ir::Source::Envelope(_)
+                        ) =>
                 {
-                    self.reads(input, cc)
+                    self.reads(m.route.source, cc)
                 }
-                ir::ModKind::LfoPhase {
-                    source: input, lfo, ..
+                ir::ParamAddr::LfoParam { lfo, .. } if target_source == ir::Source::Lfo(lfo) => {
+                    self.reads(m.route.source, cc)
                 }
-                | ir::ModKind::LfoRate {
-                    source: input, lfo, ..
-                }
-                | ir::ModKind::LfoDivision {
-                    source: input, lfo, ..
-                }
-                | ir::ModKind::LfoHz {
-                    source: input, lfo, ..
-                } if source == ir::Source::Lfo(lfo) => self.reads(input, cc),
                 _ => false,
             })
     }
@@ -266,29 +443,35 @@ impl Group {
             name: String::new(),
             level: Level::UNITY,
             purged: false,
+            muted: false,
             inserts: Vec::new(),
+            amp_split: u8::MAX,
             mods: vec![ir::Mod {
                 name: String::new(),
                 slot: 0,
                 target: 0,
                 bypass: false,
-                kind: ir::ModKind::Volume {
-                    source: ir::Source::Velocity,
-                    intensity: 1.0,
-                    curve: ir::Curve::Decibels(24.0),
-                    tau_ms: 0.0,
-                },
+                route: ir::ModRoute::new(ir::Source::Velocity, ir::ParamAddr::Volume, 1.0)
+                    .law(ir::RouteLaw::Gain(ir::Curve::Decibels(24.0))),
             }],
+            mod_mask: mod_bits::VOLUME,
             envelope: Ahdsr::GATE,
             envelopes: Vec::new(),
             lfos: Vec::new(),
             shapers: Vec::new(),
             blends: Vec::new(),
+            followers: Vec::new(),
             routes: Vec::new(),
             release_trigger: false,
+            held: Vec::new(),
             bus: 0,
             wavetable: None,
+            oscillator: None,
+            granular: None,
             speed: None,
+            glide: None,
+            mod_sync: ModSync::default(),
+            keytrack: 1.0,
             zones: ZoneRules::PLAIN,
         }
     }
@@ -315,7 +498,10 @@ impl Group {
                     })
             }
             Holder::Mod => {
-                !self.mods.iter().any(|m| i32::from(m.slot) == slot) && routed().is_none()
+                !self.mods.iter().any(|m| i32::from(m.slot) == slot)
+                    && routed().is_none()
+                    && self.glide.is_none()
+                    && self.follower_index(slot).is_none()
             }
             _ => false,
         }
@@ -335,11 +521,109 @@ impl Group {
         self.mods
             .iter()
             .filter(|m| i32::from(m.slot) == slot)
-            .find_map(|m| match source(&m.kind) {
+            .find_map(|m| match m.route.driver() {
                 Some(ir::Source::Lfo(n)) => Some(usize::from(n)),
                 _ => None,
             })
     }
+
+    /// The stepped transfer table + ramp LFO index of a looping StepMod at `slot`.
+    #[must_use]
+    pub fn step_mod_indices(&self, slot: i32) -> Option<(usize, usize)> {
+        self.mods
+            .iter()
+            .filter(|m| i32::from(m.slot) == slot)
+            .find_map(|m| match m.route.driver() {
+                Some(ir::Source::Shaped(s)) => {
+                    let t = self.shapers.get(usize::from(s))?;
+                    if !t.stepped {
+                        return None;
+                    }
+                    match t.source {
+                        ir::Source::Lfo(l) => Some((usize::from(l), usize::from(s))),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+    }
+
+    /// Index into [`Self::followers`] of an envelope follower modulator at `slot`.
+    #[must_use]
+    pub fn follower_index(&self, slot: i32) -> Option<usize> {
+        self.mods
+            .iter()
+            .filter(|m| i32::from(m.slot) == slot)
+            .find_map(|m| match m.route.driver() {
+                Some(ir::Source::EnvelopeFollower(n)) => Some(usize::from(n)),
+                _ => None,
+            })
+    }
+
+    /// Internal modulator `(type, subtype)` at `slot`.
+    #[must_use]
+    pub fn mod_type_and_subtype(&self, slot: i32) -> (i32, i32) {
+        let Ok(s) = usize::try_from(slot) else {
+            return (0, 0);
+        };
+        if s >= 16 {
+            return (0, 0);
+        }
+        if self
+            .mods
+            .iter()
+            .any(|m| i32::from(m.slot) == slot && m.route.target == ir::ParamAddr::AmpEnvelope)
+        {
+            return (2, 0);
+        }
+        if self.step_mod_indices(slot).is_some() {
+            return (3, -1);
+        }
+        if self.follower_index(slot).is_some() {
+            return (4, -1);
+        }
+        if let Some(l) = self.lfo(slot) {
+            let sub = match l.wave {
+                ir::Wave::Sine => 0,
+                ir::Wave::Square { .. } => 1,
+                ir::Wave::Triangle => 2,
+                ir::Wave::Saw | ir::Wave::Ramp => 3,
+                ir::Wave::Random => 4,
+                ir::Wave::Multi { .. } => 5,
+                ir::Wave::Chaos { .. } => 0,
+            };
+            return (1, sub);
+        }
+        if let Some(e) = crate::par_laws::routed_envelope(self, slot) {
+            let Some(sync) = self.mod_sync.slot(slot) else {
+                return (0, 0);
+            };
+            if sync.step_oneshot {
+                return (3, -1);
+            }
+            let sub = if e.stages {
+                0
+            } else if is_dbd(e, sync.dbd_easy) {
+                2
+            } else {
+                1
+            };
+            return (2, sub);
+        }
+        if self.glide.is_some() && self.routes.iter().any(|r| i32::from(r.slot) == slot) {
+            return (5, -1);
+        }
+        (0, 0)
+    }
+}
+
+/// Whether breakpoint envelope `e` is a DBD (Decay-Break-Decay) envelope.
+#[must_use]
+pub fn is_dbd(e: &ir::Breakpoints, easy: bool) -> bool {
+    !e.stages
+        && e.sustain.is_none()
+        && e.loop_from.is_none()
+        && ((e.points.len() == 2 && (e.start - 1.0).abs() < 1e-4) || (easy && e.points.is_empty()))
 }
 
 /// One playable zone, resolved: no format knowledge is left here.
@@ -353,7 +637,8 @@ pub struct Zone {
     pub slot: u16,
     /// See [`ir::Zone::id`].
     pub id: u32,
-    /// Start conditions folded left to right by their joins; empty always starts.
+    /// Start conditions: `and`/`and not` bind tighter than `or`, as in
+    /// one unparenthesized condition; empty always starts.
     pub start: Vec<(ir::Join, Atom)>,
     pub trigger: Trigger,
     /// Velocity and key crossfades, then any on controllers. Those on
@@ -365,10 +650,15 @@ pub struct Zone {
     // Voice group.
     /// Voice group, for polyphony limits, choke and group round robins.
     pub group: u32,
-    /// Its index among its group's zones ([`ir::ModKind::Mix`] names it).
+    /// Its index among its group's zones ([`ir::ParamAddr::ZoneMix`] names it).
     pub member: u16,
-    /// A voice of this zone fades when a voice of group `off_by` starts (hi-hat choke).
+    /// A voice of this zone stops when a voice of voice group `off_by`
+    /// starts (hi-hat choke), as its own voice group stops voices.
     pub off_by: Option<u32>,
+    /// Its voices of a key stop when that key is played again.
+    pub repeat_cuts: bool,
+    /// A script offset past [`Self::start_mod`] plays from the start.
+    pub offset_limited: bool,
     /// Index into [`Plan::voice_groups`].
     pub voice_group: Option<u32>,
     // Playback.
@@ -381,7 +671,7 @@ pub struct Zone {
     /// The sample's own rate, for the step against the engine rate.
     pub sample_rate: u32,
     pub region: Region,
-    /// Frames a [`ir::ModKind::SampleStart`] may move the start either way.
+    /// Frames a [`ir::ParamAddr::SampleStart`] route may move the start either way.
     pub start_mod: u64,
     /// Linear gain at full velocity.
     pub gain: f32,
@@ -391,6 +681,30 @@ pub struct Zone {
     pub release_decay_db: f32,
     /// Ignores note-off and plays to the end (drums, one-shots).
     pub one_shot: bool,
+    /// Its voices end through their release when their key's polyphonic
+    /// aftertouch rises above this ([`ir::Group::pressure_stop`]).
+    pub pressure_stop: Option<u8>,
+    /// Shared release group ([`ir::Group::release_group`]) plus one, so the
+    /// niche keeps [`Zone`] inside its footprint budget; read it with
+    /// [`Zone::release_group`].
+    pub release_group_plus_one: Option<std::num::NonZeroU16>,
+    /// Per-zone sample-position envelopes read by [`ir::Source::ZoneEnvelope`].
+    pub envelopes: Vec<ir::ZoneEnvelope>,
+}
+
+impl Zone {
+    /// The zone's shared release group ([`ir::Group::release_group`]).
+    #[must_use]
+    pub fn release_group(&self) -> Option<u32> {
+        self.release_group_plus_one.map(|g| u32::from(g.get()) - 1)
+    }
+
+    /// Sets the shared release group; one past `u16::MAX - 1` is dropped.
+    pub fn set_release_group(&mut self, g: Option<u32>) {
+        self.release_group_plus_one = g
+            .and_then(|g| u16::try_from(g).ok()?.checked_add(1))
+            .and_then(std::num::NonZeroU16::new);
+    }
 }
 
 impl Zone {
@@ -406,13 +720,12 @@ impl Zone {
         let ranged: Vec<_> = (ranged.into_iter())
             .filter(|&(_, _, (fade_in, fade_out))| fade_in > 0 || fade_out > 0)
             .map(|(control, range, (fade_in, fade_out))| {
-                let (low, high) = (*range.start(), *range.end());
+                let (low, high) = (i16::from(*range.start()), i16::from(*range.end()));
                 Crossfade {
                     control,
-                    fade_in: (fade_in > 0)
-                        .then(|| (low.saturating_sub(1), low.saturating_add(fade_in))),
-                    fade_out: (fade_out > 0)
-                        .then(|| (high.saturating_sub(fade_out), high.saturating_add(1))),
+                    fade_in: (fade_in > 0).then(|| (low - 1, low + i16::from(fade_in))),
+                    fade_out: (fade_out > 0).then(|| (high - i16::from(fade_out), high + 1)),
+                    law: ir::CrossfadeLaw::Linear,
                 }
             })
             .collect();
@@ -436,6 +749,8 @@ impl Zone {
             group: 0,
             member: 0,
             off_by: None,
+            repeat_cuts: false,
+            offset_limited: false,
             voice_group: None,
             root,
             keytrack: 1.0,
@@ -447,6 +762,9 @@ impl Zone {
             pan: 0.0,
             release_decay_db: 0.0,
             one_shot: false,
+            pressure_stop: None,
+            release_group_plus_one: None,
+            envelopes: Vec::new(),
         }
     }
 }
@@ -464,10 +782,15 @@ pub struct Bus {
     pub sends: Vec<ir::BusSend>,
     /// Plays on the main output ([`ir::Bus::to_main`]).
     pub to_main: bool,
+    /// The stem it plays on ([`ir::Bus::output`]).
+    pub output: u8,
+    /// Mute and solo as the patch starts ([`ir::Bus::muted`], [`ir::Bus::solo`]).
+    pub muted: bool,
+    pub solo: bool,
     /// A disabled bus starts no voices (purged mic): it costs no CPU.
     pub enabled: bool,
     /// Routes moving its inserts ([`ir::Bus::mods`]) and the blends they read.
-    pub mods: Vec<ir::ModKind>,
+    pub mods: Vec<ir::ModRoute>,
     pub blends: Vec<ir::Blend>,
     /// Read by `Source::Lfo(n)` in those routes ([`ir::Bus::lfos`]).
     pub lfos: Vec<ir::Lfo>,
@@ -491,6 +814,9 @@ pub struct Plan {
     /// The key the latch starts as if pressed.
     pub default_keyswitch: Option<u8>,
     pub voices: usize,
+    /// How a voice makes room at [`Self::voices`] (its steal, released
+    /// first and fade; the instrument's).
+    pub steal: ir::VoiceGroup,
     pub notes: usize,
     /// Pending timed work; also bounds one block's input.
     pub queue: usize,
@@ -507,6 +833,8 @@ pub struct Plan {
     pub route_pitch: ir::Exp2,
     /// [`ir::Instrument::steal_whole_groups`].
     pub steal_whole_groups: bool,
+    /// [`ir::Instrument::recalled`].
+    pub recalled: bool,
     /// Who starts the release-trigger zones; [`ReleaseZones::AtRelease`]
     /// (the engine, at a note's release) unless a script takes them over.
     pub release_zones: ReleaseZones,
@@ -527,13 +855,29 @@ pub struct Plan {
     pub slot_models: Vec<(ir::RackAt, u8, ir::KnobModel)>,
     /// The filter shapes [`EnginePar::EffectSubtype`] switches slots to.
     pub slot_shapes: ir::SlotShapes,
+    /// Controllers that move foreign scripts' controls.
+    pub knob_mods: Vec<KnobModPlan>,
+    /// What [`KnobModPlan::source`] reads ([`ir::Instrument::knob_blends`]).
+    pub knob_blends: Vec<ir::Blend>,
+    pub knob_lfos: Vec<ir::Lfo>,
     /// Slots loaded with a [`ir::SlotShapes::types`] entry ([`Plan::load_type`]).
     pub loaded: Vec<(ir::RackAt, u8, u16)>,
-    /// Every zone as scripts find and read it (`find_zone`, `get_zone_par`).
-    pub zone_facts: Vec<ZoneFacts>,
+    /// Compact SoA table of every saved zone (active, purged, or oscillator)
+    /// read by scripts (`find_zone`, `get_zone_par`, `get_loop_par`) with zero
+    /// per-zone heap allocations and O(1) clone via `Arc`.
+    pub zone_table: std::sync::Arc<soa::ZoneTable>,
+    /// Sparse script-created user zones (`set_num_user_zones` / `set_sample` /
+    /// `set_loop_par`); empty (0 bytes) for instruments without user zones.
+    pub user_zones: Vec<UserZone>,
     /// Saved-purged groups, nothing of them loaded: what a script's
     /// `purge_group(g, 1)` builds ([`Dormant`]).
     pub dormant: std::sync::Arc<Vec<Dormant>>,
+    /// The sample each user zone's playing [`Zone`] was built from; a
+    /// zone whose [`UserZone::source`] differs is built again
+    /// (`contra_prepare::user_zones`).
+    pub user_loaded: Vec<(u32, std::sync::Arc<ir::Sample>)>,
+    /// Optional dynamic multi-channel audio routing DAG ([`ir::Instrument::graph`]).
+    pub graph: Option<ir::AudioGraph>,
 }
 
 /// A purged group as saved: its zones and the samples they play, kept as the
@@ -548,6 +892,75 @@ pub struct Dormant {
 }
 
 impl Plan {
+    /// Which buses start silent: a bus's own mute, or another bus's solo
+    /// when no soloed bus reaches it. A soloed bus's send returns stay
+    /// heard (sends only reach later buses, so one pass carries it down
+    /// every chain), as the mixer resolves solo live.
+    #[must_use]
+    pub fn silenced_buses(&self) -> Vec<bool> {
+        let any_solo = self.buses.iter().any(|b| b.solo);
+        let mut heard = vec![false; self.buses.len()];
+        for (i, b) in self.buses.iter().enumerate() {
+            let Some(here) = heard.get_mut(i) else {
+                continue;
+            };
+            *here |= b.solo;
+            if *here {
+                for send in &b.sends {
+                    if let Some(h) = heard.get_mut(send.bus) {
+                        *h = true;
+                    }
+                }
+            }
+        }
+        self.buses
+            .iter()
+            .zip(heard)
+            .map(|(b, heard)| b.muted || (any_solo && !heard))
+            .collect()
+    }
+
+    /// Stems a bus can play on: the main (0) and 15 more.
+    pub const STEMS: u8 = 16;
+
+    /// The plan bus `generic` addresses (`BUS_OFFSET + n` is bus `n + 1`).
+    fn bus_at(generic: i32) -> Option<usize> {
+        generic
+            .checked_sub(par_values::BUS_OFFSET - 1)
+            .filter(|&b| b > 0)
+            .and_then(|b| usize::try_from(b).ok())
+    }
+
+    /// Routes the bus `generic` addresses to stem `value` (-1 the main), as
+    /// `$ENGINE_PAR_OUTPUT_CHANNEL` does. False for no such bus or stem.
+    /// The engine takes it only while it builds: a stem is graph shape.
+    pub fn route_bus(&mut self, value: i32, generic: i32) -> bool {
+        let stem = match value {
+            -1 => Some(0),
+            v => u8::try_from(v).ok().filter(|&s| s < Self::STEMS),
+        };
+        match (
+            stem,
+            Self::bus_at(generic).and_then(|b| self.buses.get_mut(b)),
+        ) {
+            (Some(stem), Some(bus)) => {
+                bus.output = stem;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The stem the bus `generic` addresses plays on, -1 for the main.
+    #[must_use]
+    pub fn bus_output_par(&self, generic: i32) -> Option<i32> {
+        let bus = self.buses.get(Self::bus_at(generic)?)?;
+        Some(match bus.output {
+            0 => -1,
+            n => i32::from(n),
+        })
+    }
+
     /// Note-table entries for a voice limit: a held or stolen note keeps its
     /// entry, so at least one per voice, 128 at least. The queue holds four per note.
     // ponytail: capped at 4096 (per-note group masks); raise if a library plays more.
@@ -573,6 +986,9 @@ impl Plan {
                 inserts: Vec::new(),
                 sends: Vec::new(),
                 to_main: true,
+                output: 0,
+                muted: false,
+                solo: false,
                 enabled: true,
                 mods: Vec::new(),
                 blends: Vec::new(),
@@ -580,11 +996,13 @@ impl Plan {
             }],
             polyphony: Vec::new(),
             voice_groups: Vec::new(),
+            steal: ir::VoiceGroup::DEFAULT,
             switches: Vec::new(),
             default_keyswitch: None,
             voices,
             notes: Self::notes_for(voices),
-            queue: (4 * Self::notes_for(voices)).max(1024),
+            // Room for every task a script may park ([`contra_vm::TASKS`]).
+            queue: (4 * Self::notes_for(voices)).max(1024) + contra_vm::TASKS,
             scripts: Vec::new(),
             inserts: Vec::new(),
             sends: Vec::new(),
@@ -592,6 +1010,7 @@ impl Plan {
             output: ir::Output::UNITY,
             route_pitch: ir::Exp2::Exact,
             steal_whole_groups: false,
+            recalled: false,
             release_zones: ReleaseZones::AtRelease,
             sustain_pedal: SustainPedal::Holds,
             impulses: Vec::new(),
@@ -600,37 +1019,16 @@ impl Plan {
             slot_laws: Vec::new(),
             slot_models: Vec::new(),
             slot_shapes: ir::SlotShapes::NONE,
+            knob_mods: Vec::new(),
+            knob_blends: Vec::new(),
+            knob_lfos: Vec::new(),
             loaded: Vec::new(),
-            zone_facts: Vec::new(),
+            zone_table: std::sync::Arc::default(),
+            user_zones: Vec::new(),
             dormant: std::sync::Arc::default(),
+            user_loaded: Vec::new(),
+            graph: None,
         }
-    }
-}
-
-/// What drives a route; the amplitude envelope has no source.
-pub fn source(kind: &ir::ModKind) -> Option<ir::Source> {
-    use ir::ModKind as K;
-    match *kind {
-        K::Volume { source, .. }
-        | K::Pitch { source, .. }
-        | K::Pan { source, .. }
-        | K::Cutoff { source, .. }
-        | K::Resonance { source, .. }
-        | K::EqGain { source, .. }
-        | K::EffectParam { source, .. }
-        | K::Mix { source, .. }
-        | K::Send { source, .. }
-        | K::SampleStart { source, .. }
-        | K::Attack { source, .. }
-        | K::Release { source, .. }
-        | K::LfoPhase { source, .. }
-        | K::LfoRate { source, .. }
-        | K::LfoHz { source, .. }
-        | K::LfoDivision { source, .. }
-        | K::Intensity { source, .. }
-        | K::Wavetable { source, .. }
-        | K::LoopShift { source, .. } => Some(source),
-        K::Envelope => None,
     }
 }
 
@@ -653,23 +1051,28 @@ mod route_dependency_tests {
                 slot: 1,
                 target: 0,
                 bypass: false,
-                kind: ir::ModKind::Intensity {
-                    source: ir::Source::Controller(1),
-                    of: ir::Source::Lfo(0),
-                    depth: 1.0,
-                },
+                route: ir::ModRoute::new(
+                    ir::Source::Controller(1),
+                    ir::ParamAddr::RouteIntensity {
+                        of: ir::Source::Lfo(0),
+                    },
+                    1.0,
+                ),
             },
             ir::Mod {
                 name: "rate".into(),
                 slot: 2,
                 target: 0,
                 bypass: false,
-                kind: ir::ModKind::LfoHz {
-                    source: ir::Source::Controller(11),
-                    lfo: 0,
-                    depth: 1.0,
-                    range_hz: [0.0, 4.0],
-                },
+                route: ir::ModRoute::new(
+                    ir::Source::Controller(11),
+                    ir::ParamAddr::LfoParam {
+                        lfo: 0,
+                        param: ir::LfoParam::Hz,
+                    },
+                    1.0,
+                )
+                .law(ir::RouteLaw::Range([0.0, 4.0])),
             },
         ];
         assert!(group.reads_modulated(ir::Source::Lfo(0), 1));
@@ -678,5 +1081,56 @@ mod route_dependency_tests {
         assert!(!group.reads_modulated(ir::Source::Controller(2), 1));
         group.mods[0].bypass = true;
         assert!(!group.reads_modulated(ir::Source::Lfo(0), 1));
+    }
+
+    #[test]
+    fn crossfade_at_key_zero_uses_low_minus_one_bound() {
+        let xf = Crossfade {
+            control: Control::Key,
+            fade_in: Some((-1, 3)),
+            fade_out: None,
+            law: ir::CrossfadeLaw::Linear,
+        };
+        assert!(
+            (xf.gain(0) - 0.25).abs() < 1e-6,
+            "key 0 gain should be 1/(F+1)=0.25, got {}",
+            xf.gain(0)
+        );
+        assert!((xf.gain(3) - 1.0).abs() < 1e-6);
+        let xf_hi = Crossfade {
+            control: Control::Key,
+            fade_in: None,
+            fade_out: Some((124, 128)),
+            law: ir::CrossfadeLaw::Linear,
+        };
+        assert!(
+            (xf_hi.gain(127) - 0.25).abs() < 1e-6,
+            "key 127 fade-out gain should be 1/(F+1)=0.25, got {}",
+            xf_hi.gain(127)
+        );
+    }
+
+    #[test]
+    fn equal_power_crossfade_preserves_unity_power_at_midpoint() {
+        let fade_in = Crossfade {
+            control: Control::Cc(1),
+            fade_in: Some((40, 80)),
+            fade_out: None,
+            law: ir::CrossfadeLaw::EqualPower,
+        };
+        let fade_out = Crossfade {
+            control: Control::Cc(1),
+            fade_in: None,
+            fade_out: Some((40, 80)),
+            law: ir::CrossfadeLaw::EqualPower,
+        };
+        let g_in = fade_in.gain(60);
+        let g_out = fade_out.gain(60);
+        assert!((g_in * g_in + g_out * g_out - 1.0).abs() < 1e-6);
+        assert!((g_in - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+        assert_eq!(fade_in.gain(40), 0.0);
+        assert!((fade_in.gain(80) - 1.0).abs() < 1e-6);
+        assert!((fade_out.gain(40) - 1.0).abs() < 1e-6);
+        assert!(fade_out.gain(80).abs() < 1e-6);
     }
 }

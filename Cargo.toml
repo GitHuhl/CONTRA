@@ -49,8 +49,8 @@ symphonia-format-riff = { path = "vendor/symphonia-format-riff" }
 symphonia-bundle-flac = { path = "vendor/symphonia-bundle-flac" }
 
 [workspace]
-members = ["tools/inspect", "tools/ui-shots", "tools/contra-window", "crates/app/align", "crates/app/face", "crates/app/host", "crates/app/library", "crates/app/ui", "crates/app/ui-pictures", "crates/app/ui-view", "crates/base/law", "crates/base/fastlz", "crates/base/macros", "crates/base/time", "crates/dsp/core", "crates/dsp/delay", "crates/dsp/drive", "crates/dsp/dynamics", "crates/dsp/eq", "crates/dsp/filter", "crates/dsp/modulators", "crates/dsp/registry", "crates/dsp/reverb", "crates/dsp/spatial", "crates/engine/behaviour", "crates/engine/effects", "crates/engine/engine", "crates/engine/ledger", "crates/engine/plan", "crates/engine/prepare", "crates/engine/racks", "crates/engine/script-ui", "crates/engine/stream", "crates/engine/trace", "crates/engine/vm", "crates/engine/voice", "crates/format/common", "crates/format/kontakt", "crates/format/kontakt-effects", "crates/model/events", "crates/model/ir", "crates/model/params", "crates/model/protocol", "crates/model/ui-model", "crates/script/ksp", "plugin", "tools/clap-probe", "tools/vst3-probe", "tools/upstream", "crates/script/lua"]
-exclude = ["vendor/ni-file", "vendor/ncw", "vendor/symphonia-format-riff", "vendor/symphonia-bundle-flac", "vendor/accesskit_unix", "vendor/accesskit_winit", "vendor/matari-audio-drag-and-drop", "vendor/moose-baseview", "vendor/moose-build", "vendor/moose-clap", "vendor/moose-core", "vendor/moose-cpu", "vendor/moose-derive", "vendor/moose-driver", "vendor/moose-font", "vendor/moose-gpu", "vendor/moose-gui-types", "vendor/moose-gui-utils", "vendor/moose-gui", "vendor/moose-loader", "vendor/moose-mui", "vendor/moose-params", "vendor/moose-plugin", "vendor/moose-standalone", "vendor/moose-test", "vendor/moose-utils", "vendor/moose-vst3", "vendor/moose", "vendor/mui-access", "vendor/mui-baseview", "vendor/mui-geometry", "vendor/mui-headless", "vendor/mui-input", "vendor/mui-layout", "vendor/mui-material", "vendor/mui-motion", "vendor/mui-native-dialog", "vendor/mui-scene", "vendor/mui-style", "vendor/mui-symbols", "vendor/mui-text", "vendor/mui-vello", "vendor/mui-weld", "vendor/mui-winit", "vendor/mui", "vendor/vello_cpu", "vendor/xim-rs"]
+members = ["tools/inspect", "tools/ui-shots", "tools/contra-window", "crates/app/align", "crates/app/face", "crates/app/host", "crates/app/library", "crates/app/ui", "crates/app/ui-pictures", "crates/app/ui-view", "crates/base/law", "crates/base/fastlz", "crates/base/macros", "crates/base/time", "crates/dsp/core", "crates/dsp/delay", "crates/dsp/drive", "crates/dsp/dynamics", "crates/dsp/filter", "crates/dsp/registry", "crates/dsp/reverb", "crates/dsp/spatial", "crates/engine/behaviour", "crates/engine/effects", "crates/engine/engine", "crates/engine/ledger", "crates/engine/plan", "crates/engine/prepare", "crates/engine/racks", "crates/engine/script-ui", "crates/engine/stream", "crates/engine/trace", "crates/engine/vm", "crates/engine/voice", "crates/format/common", "crates/format/kontakt", "crates/format/kontakt-effects", "crates/model/events", "crates/model/ir", "crates/model/params", "crates/model/protocol", "crates/model/ui-model", "crates/script/ksp", "crates/script/lua", "plugin", "tools/clap-probe", "tools/vst3-probe", "tools/upstream"]
+exclude = ["vendor/ni-file", "vendor/ncw", "vendor/symphonia-format-riff", "vendor/symphonia-bundle-flac", "vendor/accesskit_unix", "vendor/glifo", "vendor/matari-audio-drag-and-drop", "vendor/moose", "vendor/moose-baseview", "vendor/moose-build", "vendor/moose-clap", "vendor/moose-core", "vendor/moose-derive", "vendor/moose-driver", "vendor/moose-dsp", "vendor/moose-grain", "vendor/moose-loader", "vendor/moose-morf", "vendor/moose-params", "vendor/moose-plugin", "vendor/moose-shim-types", "vendor/moose-simd", "vendor/moose-standalone", "vendor/moose-test", "vendor/moose-utils", "vendor/moose-vst3", "vendor/morf", "vendor/morf-access", "vendor/morf-baseview", "vendor/morf-geometry", "vendor/morf-hal", "vendor/morf-headless", "vendor/morf-input", "vendor/morf-layout", "vendor/morf-native-dialog", "vendor/morf-present", "vendor/morf-scene", "vendor/morf-shaders", "vendor/morf-style", "vendor/morf-symbols", "vendor/morf-text", "vendor/morf-vello", "vendor/morf-weld", "vendor/vello_cpu", "vendor/xim-ctext", "vendor/xim-parser", "vendor/zed-xim"]
 resolver = "3"
 
 [workspace.package]
@@ -58,21 +58,22 @@ edition = "2024"
 
 # Versions match Cargo.lock today. Later v3 tasks depend on these with `workspace = true`.
 [workspace.dependencies]
-mui = {path = "vendor/mui"}
-mui-headless = {path = "vendor/mui-headless"}
-mui-native-dialog = {path = "vendor/mui-native-dialog"}
-moose = {default-features = false, path = "vendor/moose"}
-moose-clap = {path = "vendor/moose-clap"}
-moose-vst3 = {path = "vendor/moose-vst3"}
-moose-test = {path = "vendor/moose-test"}
-moose-standalone = {path = "vendor/moose-standalone"}
+morf = { path = "vendor/morf" }
+morf-headless = { path = "vendor/morf-headless" }
+morf-native-dialog = { path = "vendor/morf-native-dialog" }
+moose = { path = "vendor/moose", default-features = false }
+moose-clap = { path = "vendor/moose-clap" }
+moose-vst3 = { path = "vendor/moose-vst3" }
+moose-test = { path = "vendor/moose-test" }
+moose-standalone = { path = "vendor/moose-standalone" }
+moose-dsp = { path = "vendor/moose-dsp" }
+moose-grain = { path = "vendor/moose-grain" }
 thiserror = "2"
 smallvec = "1"
-serde = {version = "1", features = ["derive"]}
+serde = { version = "1", features = ["derive"] }
 toml = "1"
 crossbeam-queue = "0.3"
-crossbeam-utils = "0.8"
-syn = {version = "2", features = ["derive", "parsing", "printing", "proc-macro"]}
+syn = { version = "2", features = ["derive", "parsing", "printing", "proc-macro"] }
 quote = "1"
 proc-macro2 = "1"
 

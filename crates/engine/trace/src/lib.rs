@@ -1,9 +1,14 @@
 //! Event data for opt-in engine inspection.
 
 mod buffer;
+pub mod perf;
 pub use buffer::Trace;
 use contra_vm::Action;
 use contra_voice::Gain;
+pub use perf::{
+    CLICK_THRESHOLD, HISTORY_LEN, PerfCells, PerfCollector, PerfSnapshot, PerfStage, STAGES,
+    StageProfile,
+};
 
 /// One event captured by the engine at its sample clock.
 #[derive(Clone, Copy, Debug)]
@@ -52,7 +57,7 @@ pub enum TraceEvent {
         zone: usize,
         mod_slot: u16,
         target: u16,
-        kind: contra_ir::ModKind,
+        route: contra_ir::ModRoute,
         source: Option<f32>,
     },
     /// A voice was started, stolen, cut or ended.
@@ -108,7 +113,7 @@ pub struct RouteValue {
     pub controller: u8,
     pub mod_slot: u16,
     pub target: u16,
-    pub kind: contra_ir::ModKind,
+    pub route: contra_ir::ModRoute,
     pub source: Option<f32>,
     pub value: f64,
     pub unit: RouteUnit,
@@ -126,7 +131,7 @@ pub struct RouteSample {
     pub controller: u8,
     pub mod_slot: u16,
     pub target: u16,
-    pub kind: contra_ir::ModKind,
+    pub route: contra_ir::ModRoute,
     pub source: Option<f32>,
     pub value: f64,
     pub unit: RouteUnit,
@@ -234,7 +239,7 @@ impl RouteBuffer {
                 controller: sample.controller,
                 mod_slot: sample.mod_slot,
                 target: sample.target,
-                kind: sample.kind,
+                route: sample.route,
                 source: sample.source,
                 value: sample.value,
                 unit: sample.unit,
@@ -276,10 +281,11 @@ mod route_tests {
             slot: 1,
             target: 0,
             bypass: false,
-            kind: contra_ir::ModKind::Pan {
-                source: contra_ir::Source::Controller(1),
-                amount: 1.0,
-            },
+            route: contra_ir::ModRoute::new(
+                contra_ir::Source::Controller(1),
+                contra_ir::ParamAddr::Pan,
+                1.0,
+            ),
         };
         buffer.begin_onset(12);
         let sample = RouteSample {
@@ -287,7 +293,7 @@ mod route_tests {
             controller: 1,
             mod_slot: route.slot,
             target: route.target,
-            kind: route.kind,
+            route: route.route,
             source: Some(0.5),
             value: 0.5,
             unit: RouteUnit::Pan,

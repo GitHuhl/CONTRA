@@ -12,6 +12,8 @@
 //! runs it with a backtrace. (The feature leaves the global allocator to this
 //! binary, which aborts any single allocation over 1 GiB.)
 
+#![allow(clippy::disallowed_types)]
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
@@ -381,6 +383,7 @@ fn run_sample(path: &Path, store: &mut Store) {
         frames: 2_000_000,
         rate: 48_000,
         keystream: None,
+        raw: None,
     };
     let _ = contra_stream::decode(&sample, 1 << 22);
     let Ok((source, fmt)) = contra_stream::open(&sample) else {

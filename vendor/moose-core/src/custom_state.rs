@@ -120,7 +120,7 @@ pub trait State: Sized + Default {
     /// Serialize into `buf`. Clears `buf` first, then reuses its
     /// capacity - calling this repeatedly with the same buffer is
     /// allocation-free once warmed, so it is the form to use on the
-    /// audio thread (e.g. `PluginLogic::snapshot_into`).
+    /// audio thread (e.g. `PluginLogicCore::snapshot_into`).
     fn serialize_into(&self, buf: &mut Vec<u8>);
 
     /// Serialize to a fresh `Vec`. Convenience wrapper over
@@ -312,6 +312,37 @@ impl<T: StateField> StateField for Option<T> {
         } else {
             Some(Some(T::read_field(cursor)?))
         }
+    }
+}
+
+impl<T: StateField> StateField for Box<T> {
+    fn write_field(&self, buf: &mut Vec<u8>) {
+        (**self).write_field(buf);
+    }
+
+    fn read_field(cursor: &mut StateCursor) -> Option<Self> {
+        T::read_field(cursor).map(Self::new)
+    }
+}
+
+impl<T: StateField, const N: usize> StateField for Box<[T; N]> {
+    fn write_field(&self, buf: &mut Vec<u8>) {
+        crate::cast::len_u32(N).write_field(buf);
+        for item in &**self {
+            item.write_field(buf);
+        }
+    }
+
+    fn read_field(cursor: &mut StateCursor) -> Option<Self> {
+        let len = u32::read_field(cursor)? as usize;
+        if len != N {
+            return None;
+        }
+        let mut vec = Vec::with_capacity(N);
+        for _ in 0..N {
+            vec.push(T::read_field(cursor)?);
+        }
+        vec.into_boxed_slice().try_into().ok()
     }
 }
 

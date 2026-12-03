@@ -27,21 +27,24 @@ pub fn record(application: impl FnOnce() -> Application) {
     });
 }
 
-struct Scope(Option<Vec<Application>>);
-impl Drop for Scope {
-    fn drop(&mut self) {
-        RECORDING.with(|slot| *slot.borrow_mut() = self.0.take());
-    }
-}
-
 /// Collects only applications made on this thread during `f`; nested scopes
 /// are isolated, and the prior recorder is restored even if `f` panics.
 pub fn collect<T>(f: impl FnOnce() -> T) -> (T, Vec<Application>) {
     let prior = RECORDING.with(|slot| slot.replace(Some(Vec::new())));
-    let _scope = Scope(prior);
+    let _restore = Restore(Some(prior));
     let value = f();
     let events = RECORDING.with(|slot| slot.borrow_mut().take().unwrap_or_default());
     (value, events)
+}
+
+/// Puts the prior recorder back on drop, so a panic in `f` restores it too.
+struct Restore(Option<Option<Vec<Application>>>);
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        let prior = self.0.take().flatten();
+        RECORDING.with(|slot| *slot.borrow_mut() = prior);
+    }
 }
 
 #[cfg(test)]

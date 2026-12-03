@@ -12,6 +12,7 @@ fn main() {
         .map(|p| Root {
             path: p.into(),
             single: false,
+            auto: false,
         })
         .collect();
     let mut cache = Cache::default();
@@ -38,6 +39,9 @@ fn main() {
             }
             for issue in &catalog.issues {
                 println!("issue {}: {}", issue.path.display(), issue.reason);
+            }
+            for root in &catalog.roots {
+                println!("root {}: {}", root.path.display(), root.summary());
             }
         }
         println!(

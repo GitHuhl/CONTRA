@@ -1,19 +1,28 @@
-//! The `plugin!` macro - one macro to export a `PluginLogic` impl
+//! The `plugin!` macro - one macro to export a [`crate::Plugin`] impl
 //! to all formats with zero boilerplate.
 
 /// Export a plugin to all active format targets.
 ///
 /// This is the only macro a developer needs. It generates all format
-/// exports (CLAP, VST3, etc.) based on Cargo features.
+/// exports (CLAP, VST3, AU, etc.) based on Cargo features.
 ///
 /// # Usage
 ///
 /// ```ignore
 /// moose::plugin! {
-///     logic: Gain,
+///     plugin: Gain,
 ///     params: GainParams,
 /// }
+/// // tests: moose_test::assert_valid_info::<PluginShell>();
 /// ```
+///
+/// Both `plugin:` and `params:` are required. For a derived store, `params:`
+/// also identifies its compile-time parameter index. A manual `Params`
+/// adapter can supply `param_index: DerivedStore` when it shares that
+/// derived store's parameter IDs and field names.
+///
+/// The exported wrapper is named `PluginShell`, so the `Plugin` trait
+/// from the prelude stays usable in the invoking module.
 ///
 /// # Feature-combination matrix
 ///
@@ -23,10 +32,10 @@
 ///
 /// | Features                    | Result                                      |
 /// |-----------------------------|---------------------------------------------|
-/// | none                        | `cargo check` / test-only logic dylib       |
+/// | none                        | `cargo check` / test-only plugin dylib      |
 /// | one or more of `clap`, `vst3`, `au` | multi-format cdylib that exports every enabled format from one binary |
-/// | `shell` only                | shell-mode loader (logic dylib loaded at runtime) |
-/// | `shell` + format(s)         | shell-mode cdylib that re-exports the loaded logic to the enabled formats |
+/// | `shell` only                | shell-mode loader (plugin dylib loaded at runtime) |
+/// | `shell` + format(s)         | shell-mode cdylib that re-exports the loaded plugin to the enabled formats |
 ///
 /// `cargo moose build` / `cargo moose install` set the appropriate
 /// features per format on each invocation, so the multi-format case
@@ -38,9 +47,10 @@
 ///
 /// # Hot-reload
 ///
-/// Add a `shell` feature to your Cargo.toml and build the shell with
-/// `--features shell --release`. The logic dylib is built normally
-/// (`cargo build`). The shell watches for changes and hot-reloads.
+/// Add a `shell` feature to your Cargo.toml (`cargo moose new` already
+/// does), install the shell once, then rebuild only the logic dylib
+/// without any plugin format features. The shell watches for changes
+/// and hot-reloads the plugin; main-thread hooks stay baked into the shell.
 ///
 /// ```toml
 /// [features]
@@ -48,61 +58,68 @@
 /// ```
 ///
 /// ```bash
-/// cargo build --release --features shell  # one-time: install shell
-/// cargo watch -x build                    # iterate: logic hot-reloads
+/// cargo moose install --shell   # one-time: install the shell
+/// cargo watch -x 'build --release --no-default-features --lib'
 /// ```
 ///
-/// Zero code changes. Same `moose::plugin!` macro.
-/// Both `logic:` and `params:` are required. For a derived store, `params:`
-/// also identifies its compile-time parameter index. A manual `Params`
-/// adapter can supply `param_index: DerivedStore` when it shares that
-/// derived store's parameter IDs and field names.
+/// Add back any non-format default features your plugin uses (for
+/// example, `--features ara`). If you installed with `--shell --debug`,
+/// omit `--release` so the rebuilt dylib lands in the debug directory.
+///
+/// Zero code changes. Same `moose::plugin! { plugin: .. }` invocation.
 #[macro_export]
 macro_rules! plugin {
     (
-        logic: $logic:ty,
+        plugin: $plugin:ty,
         params: $params:ty $(,)?
     ) => {
-        $crate::__plugin_impl!($logic, $params, $params,);
+        $crate::__plugin_impl!(@shell $crate::Lifecycle<$plugin>, $params, $params,);
     };
-    // Opt-in managed background tasks: each listed type implements
-    // `BackgroundTask` and gets its own lane (queue + mode). See the
-    // `tasks` module.
     (
-        logic: $logic:ty,
+        plugin: $plugin:ty,
         params: $params:ty,
         tasks: [$($task:ty),+ $(,)?] $(,)?
     ) => {
-        $crate::__plugin_impl!($logic, $params, $params, tasks: [$($task),+],);
+        $crate::__plugin_impl!(
+            @shell $crate::Lifecycle<$plugin>, $params, $params, tasks: [$($task),+],
+        );
     };
-    // A manual Params adapter may expose different wire values while sharing
-    // the IDs and fields of its derived storage type.
     (
-        logic: $logic:ty,
+        plugin: $plugin:ty,
         params: $params:ty,
         param_index: $index:ty $(,)?
     ) => {
-        $crate::__plugin_impl!($logic, $params, $index,);
+        $crate::__plugin_impl!(@shell $crate::Lifecycle<$plugin>, $params, $index,);
     };
 }
 
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __plugin_impl {
-    ($logic:ty, $params:ty, $index:ty, $(tasks: [$($task:ty),+],)?) => {
+    (@shell $logic:ty, $params:ty, $index:ty, $(tasks: [$($task:ty),+],)?) => {
         // Compile-time param index: walks the params type's sidecar
         // tree (written by `derive(Params)`) under `target/param-index/`
         // and writes the `param_index.toml` cargo-moose's preset
         // pipeline reads.
         $crate::__reexport::__moose_param_index_root!($index);
 
-        // Always export the PluginLogic for dylib use (shell-mode or
-        // testing). Static-mode shells ignore these exports.
-        $crate::__reexport::export_plugin!(
-            $logic,
-            $params
-            $(, tasks: [$($task),+])?
-        );
+        // Hot-reload logic exports and `__moose_screenshot` are dev-only
+        // (audit finding 11): compiled only when no plugin format feature
+        // is on. Every release format build enables `clap` / `vst3` /
+        // `au`; the shell-mode logic dylib and `cargo moose screenshot`
+        // build with `--no-default-features` and none of them. Gating on
+        // that needs no extra feature in each plugin's Cargo.toml.
+        #[allow(unexpected_cfgs, unused_imports)]
+        mod __moose_dev_exports {
+            use super::*;
+
+            #[cfg(not(any(feature = "clap", feature = "vst3", feature = "au", feature = "aax")))]
+            $crate::__reexport::export_plugin!(
+                $logic,
+                $params
+                $(, tasks: [$($task),+])?
+            );
+        }
 
         // The static / dynamic-shell `__HotShellWrapper` definition
         // lives inside this synthetic module so a single
@@ -146,97 +163,105 @@ macro_rules! __plugin_impl {
             );
         }
 
-        // Re-export the wrapper so `pub type Plugin`, the screenshot
+        // Re-export the wrapper so `pub type PluginShell`, the screenshot
         // FFI shim, and the per-format `export_*!` macros below all
         // resolve `__HotShellWrapper` at the macro invocation scope.
         #[doc(hidden)]
         pub use __moose_runtime::__HotShellWrapper;
 
-        /// Type alias for use in tests and external references.
-        pub type Plugin = __HotShellWrapper;
+        /// The exported wrapper, for tests, standalone runners and other
+        /// external references.
+        pub type PluginShell = __HotShellWrapper;
 
-        /// FFI export driven by `cargo moose screenshot`. Renders
-        /// the plugin's editor (optionally after loading a
-        /// `.pluginstate` blob) and writes the PNG to the caller-
-        /// specified path. Returns 0 on success, non-zero on
-        /// failure (error message is printed to stderr).
-        ///
-        /// # FFI contract
-        ///
-        /// **Signature must stay byte-identical to
-        /// `cargo-moose::commands::screenshot::ScreenshotFn`:**
-        /// `unsafe extern "C" fn(*const u8, usize, *const u8, usize, f64) -> u32`.
-        /// The CLI dlopens this plugin's cdylib and casts the
-        /// `__moose_screenshot` symbol to that type - any drift (extra
-        /// arg, reordered args, return-type change) becomes silent UB
-        /// at the call site rather than a link-time error. Update both
-        /// sides together.
-        ///
-        /// `scale` is the render scale factor. `0.0` (or any
-        /// non-finite / `<= 0` value) is the sentinel for "use the
-        /// default": rendering falls back to
-        /// `moose_core::screenshot::DEFAULT_SCREENSHOT_SCALE` (2.0)
-        /// so reference PNGs render at identical physical
-        /// dimensions on every host.
-        ///
-        /// # Safety
-        /// - `state_ptr` may be null when `state_len == 0`.
-        /// - `state_ptr` (if non-null) must point to `state_len`
-        ///   readable bytes (the contents of a `.pluginstate` file).
-        /// - `out_path_ptr` must point to `out_path_len` valid
-        ///   UTF-8 bytes - the absolute path the caller wants the
-        ///   PNG written to.
-        #[doc(hidden)]
-        #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn __moose_screenshot(
-            state_ptr: *const u8,
-            state_len: usize,
-            out_path_ptr: *const u8,
-            out_path_len: usize,
-            scale: f64,
-        ) -> u32 {
-            let state: Option<&[u8]> = if state_len == 0 {
-                None
-            } else {
-                Some(::std::slice::from_raw_parts(state_ptr, state_len))
-            };
-            let path_bytes = ::std::slice::from_raw_parts(out_path_ptr, out_path_len);
-            let path_str = match ::std::str::from_utf8(path_bytes) {
-                Ok(s) => s,
-                Err(e) => {
-                    ::std::eprintln!("[moose] __moose_screenshot: invalid UTF-8 in out_path: {e}");
-                    return 1;
+        // `__moose_screenshot` is dev-only too: see `__moose_dev_exports`.
+        #[allow(unexpected_cfgs, unused_imports)]
+        mod __moose_screenshot_export {
+            use super::*;
+
+            #[cfg(not(any(feature = "clap", feature = "vst3", feature = "au", feature = "aax")))]
+            /// FFI export driven by `cargo moose screenshot`. Renders
+            /// the plugin's editor (optionally after loading a
+            /// `.pluginstate` blob) and writes the PNG to the caller-
+            /// specified path. Returns 0 on success, non-zero on
+            /// failure (error message is printed to stderr).
+            ///
+            /// # FFI contract
+            ///
+            /// **Signature must stay byte-identical to
+            /// `cargo-moose::commands::screenshot::ScreenshotFn`:**
+            /// `unsafe extern "C" fn(*const u8, usize, *const u8, usize, f64) -> u32`.
+            /// The CLI dlopens this plugin's cdylib and casts the
+            /// `__moose_screenshot` symbol to that type - any drift (extra
+            /// arg, reordered args, return-type change) becomes silent UB
+            /// at the call site rather than a link-time error. Update both
+            /// sides together.
+            ///
+            /// `scale` is the render scale factor. `0.0` (or any
+            /// non-finite / `<= 0` value) is the sentinel for "use the
+            /// default": rendering falls back to
+            /// `moose_core::screenshot::DEFAULT_SCREENSHOT_SCALE` (2.0)
+            /// so reference PNGs render at identical physical
+            /// dimensions on every host.
+            ///
+            /// # Safety
+            /// - `state_ptr` may be null when `state_len == 0`.
+            /// - `state_ptr` (if non-null) must point to `state_len`
+            ///   readable bytes (the contents of a `.pluginstate` file).
+            /// - `out_path_ptr` must point to `out_path_len` valid
+            ///   UTF-8 bytes - the absolute path the caller wants the
+            ///   PNG written to.
+            #[doc(hidden)]
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn __moose_screenshot(
+                state_ptr: *const u8,
+                state_len: usize,
+                out_path_ptr: *const u8,
+                out_path_len: usize,
+                scale: f64,
+            ) -> u32 {
+                let state: Option<&[u8]> = if state_len == 0 {
+                    None
+                } else {
+                    Some(::std::slice::from_raw_parts(state_ptr, state_len))
+                };
+                let path_bytes = ::std::slice::from_raw_parts(out_path_ptr, out_path_len);
+                let path_str = match ::std::str::from_utf8(path_bytes) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        ::std::eprintln!("[moose] __moose_screenshot: invalid UTF-8 in out_path: {e}");
+                        return 1;
+                    }
+                };
+                let path = ::std::path::Path::new(path_str);
+                if let Some(parent) = path.parent() {
+                    let _ = ::std::fs::create_dir_all(parent);
                 }
-            };
-            let path = ::std::path::Path::new(path_str);
-            if let Some(parent) = path.parent() {
-                let _ = ::std::fs::create_dir_all(parent);
+                let resolved_scale = if scale.is_finite() && scale > 0.0 {
+                    scale
+                } else {
+                    $crate::core::screenshot::DEFAULT_SCREENSHOT_SCALE
+                };
+                // Panic firewall: `render_with_state_at_scale` panics by
+                // design for editors without screenshot support, and
+                // `save_png` panics on I/O failure. This is an `extern "C"`
+                // boundary the `cargo moose screenshot` process dlopens and
+                // calls, so a bare panic would abort (SIGABRT) it instead of
+                // the documented non-zero return. Catch it and report `2`.
+                $crate::core::wrapper::run_extern_callback_with::<PluginShell, u32>(
+                    "screenshot",
+                    "render",
+                    2,
+                    || {
+                        let (pixels, w, h) =
+                            $crate::core::screenshot::render_with_state_at_scale::<PluginShell>(
+                                state,
+                                resolved_scale,
+                            );
+                        $crate::__reexport::save_screenshot_png(path, &pixels, w, h);
+                        0
+                    },
+                )
             }
-            let resolved_scale = if scale.is_finite() && scale > 0.0 {
-                scale
-            } else {
-                $crate::core::screenshot::DEFAULT_SCREENSHOT_SCALE
-            };
-            // Panic firewall: `render_with_state_at_scale` panics by
-            // design for editors without screenshot support, and
-            // `save_png` panics on I/O failure. This is an `extern "C"`
-            // boundary the `cargo moose screenshot` process dlopens and
-            // calls, so a bare panic would abort (SIGABRT) it instead of
-            // the documented non-zero return. Catch it and report `2`.
-            $crate::core::wrapper::run_extern_callback_with::<Plugin, u32>(
-                "screenshot",
-                "render",
-                2,
-                || {
-                    let (pixels, w, h) =
-                        $crate::core::screenshot::render_with_state_at_scale::<Plugin>(
-                            state,
-                            resolved_scale,
-                        );
-                    $crate::core::screenshot::save_png(path, &pixels, w, h);
-                    0
-                },
-            )
         }
 
         // Format exports - same wrapper name in both modes.
@@ -263,6 +288,9 @@ macro_rules! __plugin_impl {
 
             #[cfg(feature = "au")]
             ::moose_au::export_au!(__HotShellWrapper);
+
+            #[cfg(feature = "aax")]
+            $crate::aax_wrapper::export_aax!(__HotShellWrapper);
         }
     };
 }
@@ -291,6 +319,25 @@ macro_rules! __plugin_hot_reload {
         }
 
         impl __HotShellWrapper {
+            fn __moose_create(
+                instance: ::core::option::Option<$crate::core::tasks::InstanceContext>,
+            ) -> Self {
+                let params = <$params as $crate::params::Params>::new_arc();
+                let path = Self::dylib_path();
+                let tasks: ::core::option::Option<
+                    $crate::core::tasks::AnyTaskSpawner,
+                > = ::core::option::Option::None;
+                $(let tasks = {
+                    $(let _ = ::core::marker::PhantomData::<$task>;)+
+                    ::core::option::Option::Some(
+                        $crate::core::tasks::AnyTaskSpawner::routed(),
+                    )
+                };)?
+                Self {
+                    inner: $crate::__reexport::HotShell::new_with_tasks(params, path, tasks, instance),
+                }
+            }
+
             fn dylib_path() -> std::path::PathBuf {
                 // Runtime escape hatch - point the shell at any
                 // dylib (advanced; only works when the DAW inherits
@@ -423,6 +470,13 @@ macro_rules! __plugin_hot_reload {
                 self.inner.save_state()
             }
 
+            fn save_state_with_context(
+                &self,
+                context: $crate::core::state::StateContext,
+            ) -> Option<Vec<u8>> {
+                self.inner.save_state_with_context(context)
+            }
+
             fn snapshot_into(&self, buf: &mut Vec<u8>) -> bool {
                 self.inner.snapshot_into(buf)
             }
@@ -432,6 +486,65 @@ macro_rules! __plugin_hot_reload {
                 data: &[u8],
             ) -> Result<(), $crate::core::state::StateLoadError> {
                 self.inner.load_state(data)
+            }
+
+            fn load_state_with_context(
+                &mut self,
+                data: &[u8],
+                context: $crate::core::state::StateContext,
+            ) -> Result<(), $crate::core::state::StateLoadError> {
+                self.inner.load_state_with_context(data, context)
+            }
+
+            fn validate_state(
+                data: &[u8],
+            ) -> Result<(), $crate::core::state::StateLoadError>
+            where
+                Self: Sized,
+            {
+                <$logic as $crate::__reexport::moose_plugin::PluginLogicCore<Sample>>::validate_state(data)
+            }
+
+            fn validate_state_with_context(
+                data: &[u8],
+                context: $crate::core::state::StateContext,
+            ) -> Result<(), $crate::core::state::StateLoadError>
+            where
+                Self: Sized,
+            {
+                <$logic as $crate::__reexport::moose_plugin::PluginLogicCore<Sample>>::validate_state_with_context(data, context)
+            }
+
+            fn decode_state_with_context(
+                data: &[u8],
+                context: $crate::core::state::StateContext,
+            ) -> Result<
+                Option<$crate::core::state::DecodedState>,
+                $crate::core::state::StateLoadError,
+            >
+            where
+                Self: Sized,
+            {
+                // Hot-reload shells bridge state across the dylib boundary as
+                // raw bytes via `load_state_with_context`, so typed off-thread
+                // decoding stays on `HotShell`'s default (`Ok(None)`).
+                <$crate::__reexport::HotShell<$params> as $crate::core::plugin::PluginRuntime>::decode_state_with_context(data, context)
+            }
+
+            fn apply_decoded_state_with_context(
+                &mut self,
+                decoded: &mut $crate::core::state::DecodedState,
+                context: $crate::core::state::StateContext,
+            ) {
+                self.inner.apply_decoded_state_with_context(decoded, context);
+            }
+
+            fn apply_decoded_persist(
+                &mut self,
+                decoded: &mut $crate::core::state::DecodedState,
+                context: $crate::core::state::StateContext,
+            ) {
+                self.inner.apply_decoded_persist(decoded, context);
             }
 
             fn republish_snapshot(&mut self) {
@@ -453,20 +566,11 @@ macro_rules! __plugin_hot_reload {
             type Params = $params;
 
             fn create() -> Self {
-                let params = <$params>::new();
-                let path = Self::dylib_path();
-                let tasks: ::core::option::Option<
-                    $crate::core::tasks::AnyTaskSpawner,
-                > = ::core::option::Option::None;
-                $(let tasks = {
-                    $(let _ = ::core::marker::PhantomData::<$task>;)+
-                    ::core::option::Option::Some(
-                        $crate::core::tasks::AnyTaskSpawner::routed(),
-                    )
-                };)?
-                Self {
-                    inner: $crate::__reexport::HotShell::new_with_tasks(params, path, tasks),
-                }
+                Self::__moose_create(None)
+            }
+
+            fn create_for(instance: $crate::core::tasks::InstanceContext) -> Self {
+                Self::__moose_create(Some(instance))
             }
 
             fn params(&self) -> &$params {
@@ -489,6 +593,21 @@ macro_rules! __plugin_hot_reload {
                 &self,
             ) -> ::core::option::Option<$crate::core::tasks::AnyTaskSpawner> {
                 self.inner.task_spawner()
+            }
+
+            fn main_thread(&self) -> Box<dyn $crate::core::main_thread::MainThreadHooks> {
+                // The shell's baked-in logic: main-thread hooks don't hot-reload.
+                <$logic as $crate::__reexport::moose_plugin::PluginLogicCore<Sample>>::main_thread(
+                    &self.inner.params,
+                )
+            }
+
+            fn midi2_controller_assignments(
+                direction: $crate::core::main_thread::BusDirection,
+            ) -> Vec<$crate::core::main_thread::Midi2ControllerAssignment> {
+                <$logic as $crate::__reexport::moose_plugin::PluginLogicCore<Sample>>::midi2_controller_assignments(
+                    direction,
+                )
             }
 
             fn editor_builder(&self) -> $crate::core::editor::EditorBuilder<$params> {

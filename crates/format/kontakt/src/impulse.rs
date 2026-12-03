@@ -36,6 +36,8 @@ pub(crate) struct Impulses<'a> {
     pub(crate) out: Vec<ir::Impulse>,
     /// The responses' files, appended to the instrument's samples.
     pub(crate) samples: Vec<ir::Sample>,
+    /// The records read now are a snapshot's ([`Self::file`]).
+    pub(crate) snapshot: bool,
 }
 
 impl<'a> Impulses<'a> {
@@ -57,6 +59,7 @@ impl<'a> Impulses<'a> {
             path,
             out: Vec::new(),
             samples: Vec::new(),
+            snapshot: false,
         }
     }
 
@@ -82,7 +85,7 @@ impl<'a> Impulses<'a> {
             Some(EffectValue::Integer(i)) => u32::try_from(*i).ok()?,
             _ => return None,
         };
-        let name = self.files.get(&index)?.clone();
+        let name = self.file(index)?;
         let floats = |n: usize| match fields.get(n).map(|f| &f.value) {
             Some(EffectValue::Floats(v)) => <[f32; 8]>::try_from(v.as_slice())
                 .ok()
@@ -162,8 +165,29 @@ impl<'a> Impulses<'a> {
             // Kontakt stretches with zplane's Élastique (0x1419b3450,
             // offline into the response); ours overlap-adds grains.
             size: [size(3), size(6)],
+            length: 1.0,
+            window_whole: false,
         });
         u16::try_from(self.out.len() - 1).ok()
+    }
+
+    /// The other-file `index` a Convolution record names. A snapshot's
+    /// records count the base's other files without the instrument's own
+    /// (entry 0 of ANALOG STRINGS' and Una Corda's tables): every snapshot
+    /// of both names index `n − 1` where the base record names `n`, and
+    /// read as the base's, index 0 is the `.nki` itself.
+    fn file(&self, index: u32) -> Option<String> {
+        if !self.snapshot {
+            return self.files.get(&index).cloned();
+        }
+        let own = self.path.file_name().map(|n| n.to_string_lossy());
+        let mut others: Vec<_> = (self.files.iter())
+            .filter(|(_, name)| own.as_deref() != Some(name.as_str()))
+            .collect();
+        others.sort_unstable_by_key(|(id, _)| **id);
+        others
+            .get(usize::try_from(index).ok()?)
+            .map(|(_, n)| (*n).clone())
     }
 
     /// The response file `name` as an index into [`Self::samples`], added
@@ -176,9 +200,8 @@ impl<'a> Impulses<'a> {
             Some(l) => Ok(l),
             // A container's own resources (`.nicnt`): the name after `Resources/`.
             None => {
-                let inner = name
-                    .rsplit_once("Resources/")
-                    .map_or(name.as_str(), |(_, n)| n);
+                let norm = contra_format::paths::normalize_separators(&name);
+                let inner = resources_relative(&norm);
                 let resources = self.resources();
                 if let Some(found) = resources.locate(inner) {
                     return Ok(found);
@@ -203,6 +226,7 @@ impl<'a> Impulses<'a> {
             frames: 0,
             rate: 0,
             keystream: location.keystream,
+            raw: None,
         });
         Ok(self.samples.len() - 1)
     }
@@ -240,10 +264,10 @@ impl<'a> Impulses<'a> {
 /// .5, .75 → 634, 3591 Hz, fitted as the second-order Butterworths the
 /// response is shaped with).
 ///
-/// ponytail: Auto Gain, Reverse and the ER/LR boundary (no
-/// corpus script writes them) are not carried.
-pub(crate) fn script_knobs() -> [(&'static str, ir::KnobTarget, ir::Law); 7] {
-    use ir::ImpulseKnob::{Cut, PredelayMs, Size};
+/// ponytail: the ER/LR boundary (no corpus script writes it, and its saved
+/// units are unmeasured) is not carried.
+pub(crate) fn script_knobs() -> [(&'static str, ir::KnobTarget, ir::Law); 9] {
+    use ir::ImpulseKnob::{AutoGain, Cut, PredelayMs, Reverse, Size};
     use ir::KnobTarget::Impulse;
     let predelay: Vec<f32> = (0..=32)
         .map(|i| contra_law::kontakt::CONVOLUTION_PREDELAY.eval(i as f32 / 32.0))
@@ -254,6 +278,7 @@ pub(crate) fn script_knobs() -> [(&'static str, ir::KnobTarget, ir::Law); 7] {
     };
     let cut = |late, high| Impulse(Cut { late, high });
     let size = || ir::Law::Linear { lo: 0.5, hi: 1.5 };
+    let on = || ir::Law::Breakpoints([(0.0, 0.0, 0.0), (1e-6, 1.0, 0.0), (1.0, 1.0, 0.0)].into());
     [
         (
             "$ENGINE_PAR_IRC_PREDELAY",
@@ -264,7 +289,7 @@ pub(crate) fn script_knobs() -> [(&'static str, ir::KnobTarget, ir::Law); 7] {
         ("$ENGINE_PAR_IRC_FREQ_LOWPASS_ER", cut(false, true), hz()),
         ("$ENGINE_PAR_IRC_FREQ_HIGHPASS_LR", cut(true, false), hz()),
         ("$ENGINE_PAR_IRC_FREQ_LOWPASS_LR", cut(true, true), hz()),
-        // The size knob's 0.5..1.5, taken as linear (good enough: unmeasured).
+        // The size knob's 0.5..1.5, linear (its text reads 50..150 %, 2026-11-25).
         (
             "$ENGINE_PAR_IRC_LENGTH_RATIO_ER",
             Impulse(Size { late: false }),
@@ -275,5 +300,32 @@ pub(crate) fn script_knobs() -> [(&'static str, ir::KnobTarget, ir::Law); 7] {
             Impulse(Size { late: true }),
             size(),
         ),
+        ("$ENGINE_PAR_IRC_AUTO_GAIN", Impulse(AutoGain), on()),
+        ("$ENGINE_PAR_IRC_REVERSE", Impulse(Reverse), on()),
     ]
+}
+
+fn resources_relative(path: &str) -> &str {
+    path.match_indices('/')
+        .rev()
+        .find_map(|(end, _)| {
+            let component = path[..end].rsplit('/').next()?;
+            component
+                .eq_ignore_ascii_case("Resources")
+                .then(|| &path[end + 1..])
+        })
+        .unwrap_or(path)
+}
+
+#[cfg(test)]
+#[test]
+fn resource_suffix_keeps_components_that_only_end_in_resources() {
+    assert_eq!(
+        resources_relative("prefix/ReSoUrCeS/IRs/customresources/Hall.wav"),
+        "IRs/customresources/Hall.wav"
+    );
+    assert_eq!(
+        resources_relative("customresources/Hall.wav"),
+        "customresources/Hall.wav"
+    );
 }

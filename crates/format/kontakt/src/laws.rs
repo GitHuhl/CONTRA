@@ -7,26 +7,101 @@ use contra_law::kontakt::{
     EQ_PEAK_DB, FILTER_NOTE_HZ, FLEX_SHAPE, LADDER_GAIN, LEGACY_CUTOFF_HZ, LEGACY_RESONANCE_LOSS,
     LEGACY_RESONANCE_Q, UNIT_FIFTH,
 };
-use ni_file::kontakt::objects::{EnvelopeAhdsr, EnvelopeFlex, Lfo};
+use ni_file::kontakt::objects::{
+    EnvelopeAhdsr, EnvelopeDbd, EnvelopeFlex, Glide, Lfo, ShaperCurve, StepMod,
+};
 
 /// Kontakt's decay and release: the kernel runs its state from 1.075 down to
 /// 0.075, a ratio of 3/43, so the stage is silent exactly at its time
 /// (docs/re/engine/k-mod-envelopes.md).
 const FALL: f32 = -2.662_588;
 
-/// A volume AHDSR. Stored times are milliseconds; the sustain knob is cubic.
+/// A volume AHDSR. Stored times are milliseconds and the sustain a gain:
+/// Kontakt 8.13 plays a stored 0.25 at -12.0 dB (the cube is the KSP knob's
+/// law, `par_laws::CUBE`; scratch/laneDSP/b22/env_law.lua case 7).
 pub(crate) fn envelope(e: &EnvelopeAhdsr) -> ir::Envelope {
     let seconds = |ms: f32| ms.max(0.0) / 1000.0;
     ir::Envelope {
         attack: seconds(e.attack_ms),
         hold: seconds(e.hold_ms),
         decay: seconds(e.decay_ms),
-        sustain: CUBE.eval(e.sustain),
+        sustain: e.sustain_level(),
         release: seconds(e.release_ms),
         attack_shape: ATTACK_CURVE.eval_unclamped(e.attack_curve),
-        fall_shape: FALL,
+        decay_shape: FALL,
+        release_shape: FALL,
+        lag: ENVELOPE_LAG_S,
+        delay: 0.0,
+        floor: 0.0,
+        depth: 1.0,
+        one_shot: e.unknown_flag != 0,
     }
 }
+
+/// The amplitude envelope's depth from its volume route: intensity `i` and
+/// byte 3 of the internal modulator's flags. Kontakt 8's legacy-modulation
+/// compiler ([ref], AHDSR type 2 with mode +0x600 < 2) emits, with the
+/// byte set (+0x548), `$out := $in * env * $intensity` (template [ref]),
+/// a scaled envelope; clear, `$out := $in * (1.0 - (1.0 - env) * $intensity)`, the envelope above a floor of `1 − i`. Both are the plain
+/// envelope at full intensity, which is every Areia, Dolce, Pacific and probe
+/// route in the corpus census. Note: mode `+0x600 == 2` (`* 3.0` signal) is
+/// `BParEnv_DBD` ([ref], 3970-3975`), translated via [`dbd`]
+/// and `timed.rs` rather than AHDSR.
+pub(crate) fn envelope_depth(e: &mut ir::Envelope, intensity: f32, scaled: bool) {
+    let a = intensity.abs().min(1.0);
+    if intensity < 0.0 {
+        e.depth = -a;
+        e.floor = if scaled { a } else { 1.0 };
+    } else {
+        e.depth = a;
+        e.floor = if scaled { 0.0 } else { 1.0 - a };
+    }
+}
+
+/// A Glide modulator on the source's pitch, at `depth` (its signed intensity).
+/// Measured in Kontakt 8.13 (oracle, tools/kontakt-oracle/probes/glide.lua: a
+/// 261.6 Hz sine, notes 4 and 12 semitones apart, YIN pitch track):
+/// - the pitch moves linearly in semitones (within 0.02 st of a line);
+/// - Time mode (stored 2) takes the stored milliseconds whatever the interval
+///   (1224 ms stored: 1208 ms over 12 st, 1238 ms over 4 st; 47.5, 142.3 and
+///   418.7 ms likewise within 4%);
+/// - Speed mode (stored 1) takes them per semitone (142.3 ms: 140–144 ms a
+///   semitone over 4 and 12; 418.7 ms: 413–423);
+/// - it starts from the previous note's key even when that key is up (0.5 s
+///   after its release) or its own glide is unfinished, never from the pitch
+///   reached.
+///
+/// glide_intensity_groups.lua and glide_range.lua (same rig):
+/// - intensity is a signed share of the interval over the same time: 50%
+///   slides 6 st of a 12 st step in ~420 ms, 25% 3 st; a negative intensity
+///   starts beyond the note (−50% on 60 → 72 from 78);
+/// - a slide covers at most 12 st: jumps of 17, 19, 20, 24 and 38 st all slid
+///   12 st in the same time. Applying the cap before the intensity is
+///   inferred (an intensity on a jump wider than 12 st was not measured);
+/// - every group glides from the instrument's previous note, one it never
+///   played too (kept from it by `$EVENT_PAR_ALLOW_GROUP` or its key range),
+///   and a note a script ignores still counts as the previous one: scope 0.
+pub(crate) fn glide(g: &Glide, depth: f32) -> ir::Glide {
+    ir::Glide {
+        scope: 0,
+        depth,
+        range: 12.0,
+        from_heard: true,
+        seconds: g.values[0].max(0.0) / 1000.0,
+        per_semitone: g.mode == 1,
+        legato: false,
+        resume: false,
+        curve: 0.0,
+    }
+}
+
+/// A Kontakt attack is silent for its first 33 frames at 48 kHz (exact
+/// zeros) and then runs its curve in the time left, so it is still full on
+/// time: a 10 ms attack leaves zero at frame 33 and is full at 480. A note
+/// without attack is full on its first frame, and a key-up releases at once
+/// (Kontakt 8.13, env_law.lua: attack curves -100..+100 %, 10 ms to 1 s;
+/// note-offs scatter 9-37 frames, so no release lag is read into them).
+pub(crate) const ENVELOPE_LAG_S: f32 = 33.0 / 48_000.0;
 
 /// A route's time constant from its saved lag: the lag is the time its gain
 /// takes to settle within 1%, so τ = lag / ln 100. Measured in Kontakt 8.13
@@ -39,48 +114,101 @@ pub(crate) fn route_tau_ms(lag_ms: i16) -> f32 {
 }
 
 /// The volume law of a modulation source (Kontakt's "family H",
-/// modulation compiler 0x140875ac8/0x140873120): cubed (`fcubic`) for
-/// internal source types 7..=13, plain otherwise. The loader FUN_140cf0420
-/// maps saved codes to those types: key, velocity, release velocity, the
-/// release counter, constant and the randoms land on 7..=13; pitch bend
-/// (1), controllers (4) and scripts (5) stay plain. The cube at 50/127
-/// matches the measured velocity table to 0.03 dB RMS.
-pub(crate) fn volume(source: ir::Source) -> ir::Curve {
-    ir::Curve::Depth {
-        power: if matches!(
-            source,
-            ir::Source::Controller(_)
-                | ir::Source::ControllerFrom { .. }
-                | ir::Source::Script(_)
-                | ir::Source::PitchBend
-        ) {
-            contra_law::kontakt::CONTROLLER_VOLUME_POWER
-        } else {
-            contra_law::kontakt::VOICE_VOLUME_POWER
-        },
+/// modulation compiler [ref]):
+/// cubed (`fcubic`) for internal source types 7..=13, plain otherwise. The
+/// loader [ref] maps saved codes to those types: key, velocity,
+/// release velocity, the release counter, constant and the randoms land on
+/// 7..=13; pitch bend (1), poly/mono aftertouch (2, 3), controllers (4) and
+/// scripts (5) stay plain. The cube at 50/127 matches the measured velocity
+/// table to 0.03 dB RMS.
+/// Family H `fcubic` exponent selected by external source type (`Kontakt8.exe`
+/// [ref]):
+/// - External types 7..=13 (key, velocity, release velocity, release counter,
+///   constant, unipolar/bipolar random) apply `fcubic` (`power = 3`).
+/// - Types 1..=4 (pitch bend, poly/mono aftertouch, MIDI CC), Script (5), and
+///   ZoneEnvelope stay linear (`power = 1`).
+pub(crate) fn source_power(source: ir::Source) -> u8 {
+    if matches!(
+        source,
+        ir::Source::Controller(_)
+            | ir::Source::ControllerFrom { .. }
+            | ir::Source::Script(_)
+            | ir::Source::ScriptBipolar(_)
+            | ir::Source::PitchBend
+            | ir::Source::ZoneEnvelope(_)
+            | ir::Source::Pressure
+    ) {
+        contra_law::kontakt::CONTROLLER_VOLUME_POWER
+    } else {
+        contra_law::kontakt::VOICE_VOLUME_POWER
     }
 }
 
-/// A route to an AHDSR attack multiplies its knob `u`, where the time is
-/// `2·e^(8.9228·u) − 2` ms (fconv_u2n_env_a, 0x14071a980), by
-/// `1 − (1 − x)·i` (0x144f1daa0): a power of `(t + 2)/2`. The law compiler
-/// (FUN_140873040) gives release (0xbb) the same form through
-/// fconv_u2n_env_d (0x14071a9e0, `2·e^(9.4336·u) − 2`), so the same floor.
+pub(crate) fn volume(source: ir::Source) -> ir::Curve {
+    ir::Curve::Depth {
+        power: source_power(source),
+    }
+}
+
+/// A Kontakt per-zone envelope (`BZoneLevelEnv`) mapped onto the neutral
+/// sample-position envelope. `BZEnvMod` shapes each segment
+/// with `(e^(k·t) − 1)/(e^k − 1)` where `k = 16·curve` when rising (`y1 ≥ y0`)
+/// and `k = −16·curve` when falling (`y1 < y0`) ([ref] /
+/// [ref]).
+pub(crate) fn zone_envelope(
+    e: &ni_file::kontakt::objects::ZoneEnvelope,
+) -> Option<ir::ZoneEnvelope> {
+    let slot = u8::try_from(e.ext_mod_idx).ok()?;
+    if e.points.is_empty() {
+        return None;
+    }
+    let points = e
+        .points
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let falling = e.points.get(i + 1).is_some_and(|next| next.y < p.y);
+            let scale = if falling { -16.0 } else { 16.0 };
+            ir::ZonePoint {
+                frame: p.x,
+                value: p.y,
+                curve: p.curve * scale,
+            }
+        })
+        .collect();
+    Some(ir::ZoneEnvelope {
+        slot,
+        points,
+        loop_range: (e.loop_active && e.loop_length > 0).then_some((e.loop_start, e.loop_length)),
+        speed_lock: e.speed_lock,
+    })
+}
+
+/// A route to an AHDSR time parameter (attack, hold, decay, release) multiplies
+/// its log knob `u` (where `t = 2·e^(C·u) − 2` ms, `fconv_u2n_env_a`/`d`) by
+/// `m = 1 − (1 − x')·|i|` in modern Kontakt (`+0x53d == 0`, [ref]).
 pub(crate) const ATTACK_FLOOR_MS: f32 = 2.0;
 
-/// The knob form and its `fcubic` apply only with the route's byte +0x53d
-/// (the last saved source byte) set (0x1408766dc); clear, the compiler
-/// emits `$in * (1.0 - (1.0 - x) * $intensity)`, a plain time scale (0).
-pub(crate) fn time_floor_ms(source_data: &[u8]) -> f32 {
-    if source_data.last().is_some_and(|&b| b != 0) {
-        ATTACK_FLOOR_MS
+/// Envelope-time scaling law selected by external modulator flag `+0x53d`
+/// (`simulate_k2_env_time`, [ref]) and source type:
+/// - `false` (modern K3–K8): scales the logarithmic time knob by `m^power`
+///   (`LogKnob { floor_ms: 2.0, power }`), with `power = 3` (`fcubic`) for
+///   external source types 7..=13 and `power = 1` for types 1..=5 / ZoneEnvelope.
+/// - `true` (Kontakt 2 compat): wraps in `fconv_u2n`/`fconv_n2u` with `fcubic`,
+///   scaling duration linearly by `m³` (`Linear { power: 3 }`).
+pub(crate) fn time_scale(source: ir::Source, simulate_k2: bool) -> ir::TimeScale {
+    if simulate_k2 {
+        ir::TimeScale::Linear { power: 3 }
     } else {
-        0.0
+        ir::TimeScale::LogKnob {
+            floor_ms: ATTACK_FLOOR_MS,
+            power: source_power(source),
+        }
     }
 }
 
 /// The release-trigger counter: `max(T − held, 0)/T` in a release-trigger
-/// group with a time T, else a constant 1 (binary 0x14084f380).
+/// group with a time T, else a constant 1 (binary [ref]).
 pub(crate) fn release_counter(release_trigger: bool, ms: i32) -> ir::Source {
     u32::try_from(ms)
         .ok()
@@ -94,7 +222,7 @@ pub(crate) fn release_counter(release_trigger: bool, ms: i32) -> ir::Source {
 /// (mode 0) keeps whole samples in memory; DFD (3) and the other modules keep
 /// the program's preload per channel, plus twice the S.Mod range, in 6144-byte
 /// grains. ponytail: a Sampler group whose resident flag is clear streams in
-/// Kontakt too (0x140760000:19175); that flag is not decoded yet.
+/// Kontakt too ([ref]:19175); that flag is not decoded yet.
 pub(crate) fn stream(mode: u32, preload: i32) -> Option<ir::Stream> {
     (mode != 0).then(|| ir::Stream {
         bytes_per_channel: u32::try_from(preload).unwrap_or(61_440),
@@ -113,7 +241,7 @@ pub(crate) const PITCH_SEMITONES: f32 = 12.0;
 pub(crate) const EXTERNAL_MOD_BASE: u16 = 16;
 
 /// One band of the 1/2/3-band EQ. The native coefficients (generator
-/// 0x1409591c0) are the cookbook bell with A = 2^(dB/6) and
+/// [ref]) are the cookbook bell with A = 2^(dB/6) and
 /// alpha = sin(w)·sinh(octaves·ln 2): twice the knob's dB at the centre and
 /// twice its octaves of bandwidth, unwarped (docs/re/engine/eq-kontakt.md
 /// §1.1, fitted +12 dB/1 oct → 24.08 dB, Q 0.667).
@@ -130,7 +258,7 @@ pub(crate) fn eq_band(hz: f32, octaves: f32, db: f32) -> Option<ir::Bell> {
     })
 }
 
-/// Convolution Auto Gain (0x1419b2bc0): from the louder channel's energy E,
+/// Convolution Auto Gain: from the louder channel's energy E,
 /// sqrt(0.5 / E) capped at 2; unity at E ≤ 0.001.
 pub(crate) const AUTO_GAIN: ir::Normalize = ir::Normalize {
     energy: 0.5,
@@ -141,7 +269,9 @@ pub(crate) const AUTO_GAIN: ir::Normalize = ir::Normalize {
 };
 
 /// An AHDSR as breakpoints, for targets other than the amplitude: the same
-/// times, shapes and cubed sustain as [`envelope`].
+/// times, shapes and cubed sustain as [`envelope`]. In AHD-only mode
+/// (`one_shot`, [ref], `4197-4205`), sustain is `None` and
+/// decay targets `0.0`.
 pub(crate) fn ahdsr(e: &EnvelopeAhdsr) -> ir::Breakpoints {
     let a = envelope(e);
     let point = |s: f32, level, curve| ir::Breakpoint {
@@ -149,26 +279,73 @@ pub(crate) fn ahdsr(e: &EnvelopeAhdsr) -> ir::Breakpoints {
         level,
         curve,
     };
+    let (decay_level, release_ms, sustain) = if a.one_shot {
+        (0.0, 0.0, None)
+    } else {
+        (a.sustain, a.release, Some(2))
+    };
     ir::Breakpoints {
         start: 0.0,
         points: vec![
             point(a.attack, 1.0, a.attack_shape),
             point(a.hold, 1.0, 0.0),
-            point(a.decay, a.sustain, a.fall_shape),
-            point(a.release, 0.0, a.fall_shape),
+            point(a.decay, decay_level, a.decay_shape),
+            point(release_ms, 0.0, a.release_shape),
         ],
-        sustain: Some(2),
+        sustain,
         loop_from: None,
         stages: true,
     }
 }
 
+/// A DBD (Decay-Break-Decay) envelope as breakpoints ([ref] /
+/// [ref]).
+///
+/// The native kernel starts at `1/3`, ramps linearly over `values[0]` ms to
+/// `values[1]` (break level), then linearly over `values[2]` ms to `0`; a
+/// nonzero flag zeroes the level and both durations (`k-mod-envelopes.md`).
+/// The modulation compiler multiplies the output by `3.0` on standard targets
+/// (and `9.0` on pitch, handled in `timed.rs` as `3 × PITCH_SEMITONES`), so
+/// scaling start (`1/3`) and break by `3.0` normalizes start to `1.0`.
+pub(crate) fn dbd(e: &EnvelopeDbd) -> ir::Breakpoints {
+    if e.flag.is_some_and(|f| f != 0) {
+        return ir::Breakpoints {
+            start: 0.0,
+            points: Vec::new(),
+            sustain: None,
+            loop_from: None,
+            stages: false,
+        };
+    }
+    let decay1_ms = e.values[0].max(0.0);
+    let break_level = e.values[1] * 3.0;
+    let decay2_ms = e.values[2].max(0.0);
+    ir::Breakpoints {
+        start: 1.0,
+        points: vec![
+            ir::Breakpoint {
+                ms: decay1_ms,
+                level: break_level,
+                curve: 0.0,
+            },
+            ir::Breakpoint {
+                ms: decay2_ms,
+                level: 0.0,
+                curve: 0.0,
+            },
+        ],
+        sustain: None,
+        loop_from: None,
+        stages: false,
+    }
+}
+
 /// A flex envelope as breakpoints. Each point's curve knob `c` (0.5 linear)
-/// sets the segment ratio `q` of the native recurrence (0x140ae5a10), whose
+/// sets the segment ratio `q` of the native recurrence, whose
 /// closed form is the shape `ln q`. The envelope starts from its last
 /// point's level and holds at the sustain point, or with the saved loop flag
 /// (the low byte of the v0x12 tail word) cycles from the point before it
-/// (0x140ae57dd, docs/re/kontakt-flex-loop-jump.md).
+/// ([ref], docs/re/kontakt-flex-loop-jump.md).
 pub(crate) fn flex(e: &EnvelopeFlex) -> ir::Breakpoints {
     let points: Vec<_> = e
         .points
@@ -207,7 +384,7 @@ pub(crate) fn flex_gate(e: &ir::Breakpoints) -> ir::Envelope {
     ir::Envelope {
         release: release.max(ir::Envelope::GATE.release),
         // Stays near full until the end of the release, then falls.
-        fall_shape: 20.0,
+        release_shape: 20.0,
         ..ir::Envelope::GATE
     }
 }
@@ -216,24 +393,27 @@ pub(crate) fn flex_gate(e: &ir::Breakpoints) -> ir::Envelope {
 /// (scratch probe lfo_freq.lua: ANALOG STRINGS LFO_P1 unsynced, 14 knob
 /// values saved and read back): Hz = 0.010415 · 20465^x, within 0.4 %,
 /// 0.0104 to 213.14 Hz.
-pub(crate) const LFO_RATE_HZ: [f32; 2] = [0.010_415, 213.14];
+pub(crate) const LFO_RATE_HZ: [f32; 2] = [0.010_415, 0.010_415 * 20_465.0];
 
 /// A route on an LFO's rate knob, `intensity` in knob units.
-pub(crate) fn lfo_rate(source: ir::Source, lfo: u8, intensity: f32) -> ir::ModKind {
+pub(crate) fn lfo_rate(source: ir::Source, lfo: u8, intensity: f32) -> ir::ModRoute {
     let [lo, hi] = LFO_RATE_HZ;
-    ir::ModKind::LfoRate {
+    ir::ModRoute::new(
         source,
-        lfo,
-        depth: intensity,
-        octaves: (hi / lo).log2(),
-        range_hz: LFO_RATE_HZ,
-    }
+        ir::ParamAddr::LfoParam {
+            lfo,
+            param: ir::LfoParam::Rate,
+        },
+        intensity,
+    )
+    .span((hi / lo).log2())
+    .law(ir::RouteLaw::Range(LFO_RATE_HZ))
 }
 
 /// A free-running (unsynced) LFO. Waveforms by id: sine 0, rectangle 1,
 /// triangle 2, sawtooth 3, random 4, and the Multi mixes 5 and 6, whose stored
 /// weights (sine, rectangle, triangle, saw, random) reach the mixer as sine,
-/// saw, triangle, pulse, random (0x140b07290, 0x140b078d0; the analog tables
+/// saw, triangle, pulse, random ([ref]; the analog tables
 /// play as their exact shapes). Values: fade-in ms, Hz (or a count of the
 /// synced note value), pulse width, start phase in cycles. A synced note value
 /// counts quarter notes (beats). Measured in Kontakt 8.13.1 at 120 bpm (ANALOG
@@ -283,6 +463,147 @@ pub(crate) fn lfo(l: &Lfo, clock: ir::Clock) -> Option<ir::Lfo> {
     })
 }
 
+fn step_mod_note(s: &StepMod) -> Option<f32> {
+    let note = s
+        .frequency_sync
+        .map(|r| r.values[0])
+        .or(s.legacy_note_value)?;
+    note.is_finite().then_some(note)
+}
+
+fn step_mod_active(s: &StepMod) -> Option<&[f32]> {
+    let n = usize::try_from(s.num_steps).ok()?.min(s.steps.len());
+    if n == 0 {
+        return None;
+    }
+    let active = s.steps.get(..n)?;
+    active.iter().all(|v| v.is_finite()).then_some(active)
+}
+
+/// Maps one Kontakt `BParArp` step value (`-1..=1`, [ref])
+/// through an optional modulation shaper into either signed (`-1..=1`) or
+/// unipolar (`0..=1`) IR route domain.
+pub(crate) fn step_mod_value(raw: f32, curve: Option<&ShaperCurve>, signed: bool) -> f32 {
+    let s = raw.clamp(-1.0, 1.0);
+    match curve {
+        Some(curve) => {
+            let x = (s + 1.0) * 0.5;
+            let y = match curve {
+                ShaperCurve::Breakpoints(points) if !points.is_empty() => {
+                    let pts: Vec<_> = points.iter().map(|p| (p.x, p.y, p.curve)).collect();
+                    contra_law::kontakt::modulation_shaper(&pts).eval(x)
+                }
+                _ => curve.evaluate(x),
+            };
+            if signed { 2.0 * y - 1.0 } else { y }
+        }
+        None => {
+            if signed {
+                s
+            } else {
+                (s + 1.0) * 0.5
+            }
+        }
+    }
+}
+
+/// Looping Step Modulator (`BParArp`, chunk `0x09`) clock as a rising ramp LFO.
+///
+/// Native `BArp32Step::Render` ([ref], setup [ref])
+/// advances phase `p in [0, numSteps)` at `frequency` steps/sec (free when note
+/// value is `-1.0`) or `note * frequency` beats/step (synced), wrapping `p -= numSteps`.
+/// One ramp cycle `[0, 1)` covers all `numSteps` steps.
+pub(crate) fn step_mod_lfo(s: &StepMod, clock: ir::Clock) -> Option<ir::Lfo> {
+    const FREE: f32 = -1.0;
+    if s.single_trigger || !(s.frequency.is_finite() && s.frequency > 0.0) {
+        return None;
+    }
+    let n = step_mod_active(s)?.len() as f32;
+    let note = step_mod_note(s)?;
+    let rate = if note == FREE {
+        ir::Rate::Hz(s.frequency / n)
+    } else if note > 0.0 {
+        ir::Rate::Steps {
+            beats: note * n,
+            count: s.frequency,
+        }
+    } else {
+        return None;
+    };
+    Some(ir::Lfo {
+        wave: ir::Wave::Ramp,
+        rate,
+        phase: 0.0,
+        fade_ms: 0.0,
+        clock,
+    })
+}
+
+/// Stepped transfer table for a looping Step Modulator.
+///
+/// `ir::Transfer::apply` indexes `floor(x * (len - 1))`, so appending one copy
+/// of the final step gives all `n` steps equal `[k/n, (k+1)/n)` spans on `x in [0, 1)`.
+pub(crate) fn step_mod_table(
+    s: &StepMod,
+    curve: Option<&ShaperCurve>,
+    signed: bool,
+) -> Option<Vec<f32>> {
+    let active = step_mod_active(s)?;
+    let mut table = Vec::with_capacity(active.len() + 1);
+    for &v in active {
+        table.push(step_mod_value(v, curve, signed));
+    }
+    if let Some(&last) = table.last() {
+        table.push(last);
+    }
+    Some(table)
+}
+
+/// One-shot (`single_trigger`) unsynced per-voice Step Modulator as unipolar
+/// `0..=1` hold-then-step breakpoints, holding the final step indefinitely. Signed targets map `0..=1 → -1..=1` through a
+/// linear `ir::Transfer` so `ir::Breakpoints` stays strictly within `0..=1`.
+pub(crate) fn step_mod_oneshot(
+    s: &StepMod,
+    curve: Option<&ShaperCurve>,
+) -> Option<ir::Breakpoints> {
+    const FREE: f32 = -1.0;
+    if !s.single_trigger
+        || !(s.frequency.is_finite() && s.frequency > 0.0)
+        || step_mod_note(s) != Some(FREE)
+    {
+        return None;
+    }
+    let active = step_mod_active(s)?;
+    let step_ms = 1000.0 / s.frequency;
+    let mapped: Vec<f32> = active
+        .iter()
+        .map(|&v| step_mod_value(v, curve, false))
+        .collect();
+    let (&start, rest) = mapped.split_first()?;
+    let mut points = Vec::with_capacity(rest.len() * 2);
+    let mut prev = start;
+    for &next in rest {
+        points.push(ir::Breakpoint {
+            ms: step_ms,
+            level: prev,
+            curve: 0.0,
+        });
+        points.push(ir::Breakpoint {
+            ms: 0.0,
+            level: next,
+            curve: 0.0,
+        });
+        prev = next;
+    }
+    Some(ir::Breakpoints {
+        start,
+        points,
+        sustain: None,
+        loop_from: None,
+        stages: false,
+    })
+}
+
 /// A legacy (types 2..=12) or SV (50..=62) filter; other kinds are not mapped.
 /// Its `q_octaves` is the damping the sharpest stage gains over the knob's
 /// whole travel, `log2(k(0) / k(1))` by this same law, so a resonance route
@@ -310,7 +631,7 @@ pub(crate) fn filter(kind: i32, cutoff: f32, resonance: f32, gain: f32) -> Optio
 /// The filter types the module's types switch among (ids:
 /// docs/re/kontakt-bindings/filter-type-ids.tsv): AR (100..=108), Daft (70,
 /// 71), Ladder (30..=41) and SV (50..=62). One filter module stores its type
-/// beside its 0..1 knobs (reader 0x140d00db0), so a switch keeps the knobs and
+/// beside its 0..1 knobs (reader [ref]), so a switch keeps the knobs and
 /// reads them through the new type's laws
 /// ([`crate::script_knobs::shape_laws`]). Legacy types switch to nothing.
 pub(crate) const SWITCHABLE: [std::ops::RangeInclusive<i32>; 4] =
@@ -373,17 +694,23 @@ fn filter_at(kind: i32, cutoff: f32, resonance: f32, gain: f32) -> Option<ir::Fi
             legacy(&mut f, u, r);
             f.hz *= ONE_POLE_HIGH_PASS;
         }
-        ..=17 if kind != 16 => legacy(&mut f, u, r),
+        // Legacy Ladder (kind 17) uses the note law `100u + 20` (filt-legacy.md:123),
+        // not the legacy Butterworth warp.
+        ..=15 => legacy(&mut f, u, r),
         50..=62 => sv(&mut f, u, r),
         // The note each family's cutoff knob reaches (index `5n + 1381.88`
         // into the shared 2^(i/60 − 20) table): Ladder `115u + 20`
         // (filt-ladder-monark.md, its gain `2^(1.993g)`), Daft `125u + 20`
-        // (filt-ar-daft.md), AR `min(145u, 140)`, Pro-53 `100u + 20`.
+        // (filt-ar-daft.md, gain `2^(119.589409/60 * g)` = `LADDER_GAIN`),
+        // AR `min(145u, 140)`, Pro-53 & Legacy Ladder `100u + 20`.
         30..=41 => {
             note(&mut f, 115.0 * u + 20.0, 115.0, r);
             f.gain = LADDER_GAIN.eval_unclamped(gain.clamp(-1.0, 1.0));
         }
-        70 | 71 => note(&mut f, 125.0 * u + 20.0, 125.0, r),
+        70 | 71 => {
+            note(&mut f, 125.0 * u + 20.0, 125.0, r);
+            f.gain = LADDER_GAIN.eval_unclamped(gain.clamp(-1.0, 1.0));
+        }
         100..=108 => note(&mut f, (145.0 * u).min(140.0), 145.0, r),
         _ => note(&mut f, 100.0 * u + 20.0, 100.0, r),
     }
@@ -404,14 +731,15 @@ pub(crate) fn eq_gain(
     insert: u8,
     param: &str,
     intensity: f32,
-) -> Option<ir::ModKind> {
-    eq_band_index(param).map(|band| ir::ModKind::EqGain {
-        source,
-        insert,
-        band,
-        depth_db: intensity * EQ_GAIN_SPAN_DB,
-        limit_db: EQ_GAIN_LIMIT_DB,
-        span_db: EQ_GAIN_SPAN_DB,
+) -> Option<ir::ModRoute> {
+    eq_band_index(param).map(|band| {
+        ir::ModRoute::new(
+            source,
+            ir::ParamAddr::EqBandGain { insert, band },
+            intensity * EQ_GAIN_SPAN_DB,
+        )
+        .span(EQ_GAIN_SPAN_DB)
+        .law(ir::RouteLaw::Clamp(EQ_GAIN_LIMIT_DB))
     })
 }
 
@@ -581,7 +909,7 @@ pub(crate) fn solid_eq(
     } else {
         ir::Bell {
             shape: ir::Shape::HighShelf,
-            hz: t(HF_CORNER, hf_gain) * 2.0 * hf_hz,
+            hz: t(C_6780, hf_gain) * t(HF_SHELF_FREQ, hf_hz),
             q: 0.55,
             gain_db: t(HF_SHELF_GAIN, hf_gain),
         }
@@ -589,25 +917,28 @@ pub(crate) fn solid_eq(
     [lf, lmf, hmf, hf]
 }
 
+/// True dB per Kontakt dB: its levels are `2^(dB/6)`, so a saved or scripted dB is
+/// `20·log10(2)/6` true dB (the Compressor setter [ref] `powf(2, dB/6)`).
+pub(crate) const KONTAKT_DB: f32 = 20.0 * std::f32::consts::LOG10_2 / 6.0;
+
 /// The Compressor (0x19): saved mode, threshold dB, ratio knob, attack and
 /// release ms, link byte. The Pro core's law (docs/re/engine/dyn-compressors.md,
-/// setter 0x140ab9220): the knob `r` is the output slope over the threshold
+/// setter [ref]): the knob `r` is the output slope over the threshold
 /// (ratio `1/r`), a 12 dB knee, and Pro's own
 /// make-up `−0.666·(1 − r)·threshold` dB (setter `+0x524`, constant at
-/// 0x144fc4c90, added to the gain exponent in core 0x140ab35d0). Classic and
+/// [ref], added to the gain exponent in core [ref]). Classic and
 /// Enhanced have no make-up (their setters write no offset). The slot's Output
 /// knob applies on top in every mode. Pro always links the channels. Every
 /// threshold is `2^(dB/6)`. Classic is a [`ir::Detector::Trigger`] to the
 /// fixed depth `thr^(1 − r)` (setter `+0x2e0`; core in dyn-compressors.md).
 ///
-/// The caller (0x1409619b0) passes the saved attack and release ms unscaled;
+/// The caller passes the saved attack and release ms unscaled;
 /// each mode turns them into its own ballistics, given here as time
 /// constants: Pro clamps attack to 0.1..=10 ms as a low-pass at `1000/ms` Hz
-/// and release to 10..=1000 ms as a halving time; Enhanced (core 0x140ab2c80)
+/// and release to 10..=1000 ms as a halving time; Enhanced (core [ref])
 /// runs a two-pole detector at `2513.2/max(ms, 1)` rad/s with damping 1.8 and
 /// a peak hold falling by `1778.3/max(ms, 50)` per second; Classic (core
-/// 0x140ab2250) steps by `0.625^(1/n)` and `(1/3)^(1/n)` over the n frames.
-// ponytail: Enhanced's piecewise curve runs as the soft knee; unmeasured.
+/// [ref]) steps by `0.625^(1/n)` and `(1/3)^(1/n)` over the n frames.
 pub(crate) fn compressor(
     mode: i32,
     threshold_db: f32,
@@ -622,35 +953,30 @@ pub(crate) fn compressor(
             attack_ms.max(0.0) / 1.6f32.ln(),
             release_ms.max(0.0) / 3f32.ln(),
         ),
-        1 => (
-            attack_ms.max(1.0) * 1800.0 / 2513.2,
-            release_ms.max(50.0) * 1000.0 / 1778.3,
-        ),
+        1 => (attack_ms.max(1.0), release_ms.max(0.0)),
         _ => (
             attack_ms.clamp(0.1, 10.0) / std::f32::consts::TAU,
             release_ms.clamp(10.0, 1000.0) / std::f32::consts::LN_2,
         ),
     };
+    let (ratio, knee_db, detector) = match mode {
+        0 => (1.0 / r.max(1e-3), 12.0, ir::Detector::Trigger),
+        1 => (1.0 / r.max(1e-4), 0.0, ir::Detector::Enhanced),
+        _ => (1.0 / r.max(1e-3), 12.0, ir::Detector::Input),
+    };
     ir::Compressor {
-        threshold_db: threshold_db * 20.0 * 2f32.log10() / 6.0,
-        ratio: 1.0 / r.max(1e-3),
-        knee_db: 12.0,
+        threshold_db: threshold_db * KONTAKT_DB,
+        ratio,
+        knee_db,
         attack_ms,
         release_ms,
         makeup_db: 0.0,
         // The IR threshold is `2^(dB/6)` in true dB; Pro's slope reads the saved dB.
-        makeup_slope: if mode == 2 {
-            0.666 * 6.0 / (20.0 * 2f32.log10())
-        } else {
-            0.0
-        },
+        makeup_slope: if mode == 2 { 0.666 / KONTAKT_DB } else { 0.0 },
         link: link || mode == 2,
         mix: 1.0,
-        detector: if mode == 0 {
-            ir::Detector::Trigger
-        } else {
-            ir::Detector::Input
-        },
+        detector,
+        sidechain_hz: None,
     }
 }
 
@@ -661,6 +987,7 @@ pub(crate) fn limiter(input_db: f32, release_ms: f32) -> ir::Limiter {
         input_db,
         ceiling_db: 0.0,
         release_ms: release_ms.max(0.0),
+        ..ir::Limiter::PEAK
     }
 }
 
@@ -674,18 +1001,18 @@ pub(crate) fn transparent_limiter(drive: f32, release: f32, ceiling: f32) -> ir:
         ceiling_db: -0.35 - (1.0 - ceiling) * 39.7,
         // A one-pole time constant τ halves in τ·ln 2.
         release_ms: 1000.0 * release.max(0.001) * std::f32::consts::LN_2,
+        ..ir::Limiter::PEAK
     }
 }
 
 /// Solid Bus Comp (0x46): saved threshold, make-up, attack, release, ratio
 /// and mix knobs 0..=1, and the link byte. Ratio, attack and release are
 /// six-step switches (`floor(5x + 0.5)`); the threshold knob spans ±18.6 dB
-/// around −20 dB less a per-ratio offset, make-up −5.25..=21 dB
-/// (tables 0x1479a7e18..0x1479a7ea8, docs/re/engine/dyn-compressors.md).
+/// around −20 dB less a per-ratio offset, make-up −5.25..=21 dB. All eight
+/// parameter mappings verified against [ref] ([ref],
+/// tables [ref]..[ref], `docs/re/engine/dyn-compressors.md`).
 /// Release step 5 is the auto release on a 75 ms base; the second value is
 /// set then, for the caller to report.
-// ponytail: the core's detector and curve are unverified; this is the
-// standard compressor at the switch values, auto release as its 75 ms base.
 pub(crate) fn bus_compressor(knobs: [f32; 6], link: bool) -> (ir::Compressor, bool) {
     const RATIO: [f32; 6] = [1.5, 2.0, 3.0, 4.0, 5.0, 10.0];
     const OFFSET_DB: [f32; 6] = [-12.0, -9.0, -5.0, -4.0, -3.3, -0.2];
@@ -694,19 +1021,21 @@ pub(crate) fn bus_compressor(knobs: [f32; 6], link: bool) -> (ir::Compressor, bo
     let [threshold, makeup, attack, release, ratio, mix] = knobs.map(|x| x.clamp(0.0, 1.0));
     let step = |x: f32| ((x * 5.0 + 0.5).floor() as usize).min(5);
     let at = |table: [f32; 6], x: f32| table.get(step(x)).copied().unwrap_or(1.0);
+    let auto_release = step(release) == 5;
     let c = ir::Compressor {
         threshold_db: -18.6 + 37.2 * threshold - 20.0 + at(OFFSET_DB, ratio),
         ratio: at(RATIO, ratio),
-        knee_db: 0.0,
+        knee_db: 2.0,
         attack_ms: at(ATTACK_MS, attack),
         release_ms: at(RELEASE_MS, release),
         makeup_db: -5.25 + 26.25 * makeup,
         makeup_slope: 0.0,
         link,
         mix,
-        detector: ir::Detector::Input,
+        detector: ir::Detector::Bus { auto_release },
+        sidechain_hz: None,
     };
-    (c, step(release) == 5)
+    (c, auto_release)
 }
 
 #[cfg(test)]
@@ -723,7 +1052,7 @@ mod tests {
     }
 
     #[test]
-    fn envelope_sustain_preserves_the_saved_cubic_mapping() {
+    fn a_saved_sustain_is_a_gain() {
         for sustain in [-0.1_f32, 0.0, 0.43, 1.0, 1.2] {
             let saved = EnvelopeAhdsr {
                 attack_curve: 0.0,
@@ -735,7 +1064,7 @@ mod tests {
                 unknown_flag: 0,
                 unknown_tail: Vec::new(),
             };
-            assert_eq!(envelope(&saved).sustain, sustain.clamp(0.0, 1.0).powi(3));
+            assert_eq!(envelope(&saved).sustain, sustain.clamp(0.0, 1.0));
         }
     }
 
@@ -762,7 +1091,7 @@ mod tests {
     fn a_full_eq_gain_route_moves_its_band_24_db() {
         let kind = eq_gain(ir::Source::Velocity, 0, "eqGain1", 1.0);
         assert!(
-            matches!(kind, Some(ir::ModKind::EqGain { depth_db, limit_db, .. })
+            matches!(kind, Some(ir::ModRoute { target: ir::ParamAddr::EqBandGain { .. }, depth: depth_db, law: ir::RouteLaw::Clamp(limit_db), .. })
             if depth_db == 24.0 && limit_db == 36.0)
         );
     }
@@ -843,10 +1172,20 @@ mod tests {
         );
         let enhanced = compressor(1, -20.0, 0.25, 100.0, 20.0, false);
         assert!(
-            (enhanced.attack_ms - 71.6).abs() < 0.1 && (enhanced.release_ms - 28.1).abs() < 0.1
+            (enhanced.attack_ms - 100.0).abs() < 1e-4 && (enhanced.release_ms - 20.0).abs() < 1e-4
         );
         // A knob of 1 leaves the signal alone.
         assert!((compressor(0, -20.0, 1.0, 1.0, 100.0, true).ratio - 1.0).abs() < 1e-6);
+        // Enhanced (mode 1) uses the binary-verified 8-segment piecewise curve
+        // detector directly (`Detector::Enhanced`), preserving `1/r` ratio and
+        // unscaled attack/release ms.
+        let enh_off = compressor(1, -42.0, 1.0, 15.0, 200.0, false);
+        let enh_mid = compressor(1, -42.0, 0.25, 15.0, 200.0, false);
+        let enh_max = compressor(1, -42.0, 0.02, 15.0, 200.0, false);
+        assert_eq!(enh_off.detector, ir::Detector::Enhanced);
+        assert!((enh_off.ratio - 1.0).abs() < 1e-6 && enh_off.knee_db == 0.0);
+        assert!((enh_mid.ratio - 4.0).abs() < 1e-5);
+        assert!((enh_max.ratio - 50.0).abs() < 1e-4);
     }
 
     #[test]
@@ -919,5 +1258,118 @@ mod tests {
         assert_eq!(eq_band_index("eqGain3"), Some(2));
         assert_eq!(eq_band_index("eqGain4"), None);
         assert_eq!(eq_band_index("filterQ"), None);
+    }
+
+    #[test]
+    fn one_shot_flag_sets_ahd_mode_on_envelope_and_ahdsr() {
+        let saved = EnvelopeAhdsr {
+            attack_curve: 0.0,
+            attack_ms: 10.0,
+            decay_ms: 50.0,
+            hold_ms: 20.0,
+            release_ms: 100.0,
+            sustain: 0.7,
+            unknown_flag: 1,
+            unknown_tail: Vec::new(),
+        };
+        let env = envelope(&saved);
+        assert!(env.one_shot);
+        let bp = ahdsr(&saved);
+        assert_eq!(bp.sustain, None);
+        assert_eq!(bp.points[2].level, 0.0);
+        assert_eq!(bp.points[3].ms, 0.0);
+    }
+
+    #[test]
+    fn zone_envelope_law_scales_curvature_by_segment_direction() {
+        let raw = ni_file::kontakt::objects::ZoneEnvelope {
+            slot: 0,
+            ext_mod_idx: 4,
+            loop_start: 100,
+            loop_length: 400,
+            loop_active: true,
+            speed_lock: true,
+            target: String::from("volume"),
+            target_idx: 0,
+            points: vec![
+                ni_file::kontakt::objects::ZoneEnvelopePoint {
+                    x: 0,
+                    y: -1.0,
+                    curve: 0.5,
+                },
+                ni_file::kontakt::objects::ZoneEnvelopePoint {
+                    x: 1000,
+                    y: 1.0,
+                    curve: 0.5,
+                },
+                ni_file::kontakt::objects::ZoneEnvelopePoint {
+                    x: 2000,
+                    y: -1.0,
+                    curve: 0.25,
+                },
+            ],
+        };
+        let env = zone_envelope(&raw).expect("valid zone envelope");
+        assert_eq!(env.slot, 4);
+        assert_eq!(env.loop_range, Some((100, 400)));
+        assert!(env.speed_lock);
+        // Rising segment uses +16 * curve, falling segment uses -16 * curve.
+        assert!((env.points[0].curve - 8.0).abs() < 1e-6);
+        assert!((env.points[1].curve - (-8.0)).abs() < 1e-6);
+        // Volume curve for ZoneEnvelope uses linear controller power (1).
+        assert_eq!(
+            volume(ir::Source::ZoneEnvelope(4)),
+            ir::Curve::Depth {
+                power: contra_law::kontakt::CONTROLLER_VOLUME_POWER
+            }
+        );
+        // Negative ext_mod_idx is ignored rather than wrapped.
+        let mut unassigned = raw;
+        unassigned.ext_mod_idx = -1;
+        assert!(zone_envelope(&unassigned).is_none());
+    }
+
+    #[test]
+    fn legacy_ladder_daft_gain_and_solid_hf_shelf_follow_binary_laws() {
+        // Legacy Ladder (kind 17) uses 100u + 20 note law, not legacy Butterworth warp.
+        let ll = filter(17, 0.5, 0.0, 0.0).unwrap();
+        let expected_ll = FILTER_NOTE_HZ.eval_unclamped(70.0);
+        assert!((ll.hz - expected_ll).abs() < 0.05, "{}", ll.hz);
+        assert!((ll.octaves - 100.0 / 12.0).abs() < 1e-4);
+
+        // Daft (70/71) wires its leading gain through LADDER_GAIN (unity at 0, +12 dB at 1).
+        let daft_unity = filter(70, 0.5, 0.0, 0.0).unwrap();
+        let daft_boost = filter(70, 0.5, 0.0, 1.0).unwrap();
+        assert!((daft_unity.gain - 1.0).abs() < 1e-4, "{}", daft_unity.gain);
+        assert!(
+            (daft_boost.gain - LADDER_GAIN.eval_unclamped(1.0)).abs() < 1e-4,
+            "{}",
+            daft_boost.gain
+        );
+
+        // Solid G-EQ HF shelf uses +0x6350 (490..4500 Hz) * +0x6780 (0.6284..1.0),
+        // never collapsing to 0 Hz at hf_hz == 0.
+        let bands_min = solid_eq(
+            [0.5, 0.5],
+            ir::Shape::LowShelf,
+            [0.5, 0.5, 0.5],
+            [0.5, 0.5, 0.5],
+            [1.0, 0.0],
+            ir::Shape::HighShelf,
+        );
+        assert!((bands_min[3].hz - 490.0).abs() < 1.0, "{}", bands_min[3].hz);
+        let bands_max = solid_eq(
+            [0.5, 0.5],
+            ir::Shape::LowShelf,
+            [0.5, 0.5, 0.5],
+            [0.5, 0.5, 0.5],
+            [1.0, 1.0],
+            ir::Shape::HighShelf,
+        );
+        assert!(
+            (bands_max[3].hz - 4500.0).abs() < 1.0,
+            "{}",
+            bands_max[3].hz
+        );
     }
 }

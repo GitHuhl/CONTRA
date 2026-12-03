@@ -1,19 +1,69 @@
 //! Loading an instrument file into a plan the engine plays: the format reads
 //! it into the IR, prepare loads its samples, its script is compiled.
 
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use contra_engine::{Plan, ir};
+use contra_format::{EntryRef, FormatError, FormatId, LoadCx, LoadOptions, Notes, Registry};
 use contra_prepare::prepare;
 use contra_stream::Store;
+
+use crate::Error;
+
+/// Small thread-safe LRU cache backed by a linear scan (for small N).
+struct LruCache<K, V, const N: usize>(Mutex<Vec<(K, Arc<V>)>>);
+
+impl<K, V, const N: usize> LruCache<K, V, N> {
+    const fn new() -> Self {
+        Self(Mutex::new(Vec::new()))
+    }
+
+    fn get_by(&self, mut matches: impl FnMut(&K) -> bool) -> Option<Arc<V>> {
+        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = guard.iter().position(|(k, _)| matches(k))?;
+        let hit = guard.remove(at);
+        let val = Arc::clone(&hit.1);
+        guard.push(hit);
+        Some(val)
+    }
+
+    fn insert(&self, key: K, val: Arc<V>) {
+        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.push((key, val));
+        if guard.len() > N {
+            guard.remove(0);
+        }
+    }
+}
+
+/// Returns the process-wide [`Registry`] containing all built-in sampler formats.
+#[must_use]
+pub fn registry() -> &'static Registry {
+    static REGISTRY: OnceLock<Registry> = OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        let mut reg = Registry::new();
+        reg.register(contra_format_native::Native)
+            .register(contra_format_sfz::Sfz)
+            .register(contra_format_decentsampler::DecentSampler)
+            .register(contra_format_sf2::Sf2)
+            .register(contra_format_toontrack::Toontrack)
+            .register(contra_format_uvi::Uvi)
+            .register(contra_format_kontakt::Kontakt);
+        reg
+    })
+}
 
 /// Wall time spent in the stages of building a plan.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BuildTimings {
-    pub files: std::time::Duration,
-    pub prepare: std::time::Duration,
-    pub scripts: std::time::Duration,
-    pub faces: std::time::Duration,
+    pub files: Duration,
+    pub prepare: Duration,
+    pub scripts: Duration,
+    pub faces: Duration,
 }
 
 /// A plan ready for [`contra_engine::Engine::new`], and what did not carry over.
@@ -22,39 +72,20 @@ pub struct Loaded {
     pub name: String,
     pub plan: Plan,
     pub diagnostics: Vec<ir::Diagnostic>,
-    /// By script slot, what a KSP script's UI tree is built from
-    /// ([`crate::ui::interface`] once the engine ran `on init`).
     pub faces: Vec<Option<crate::ui::Face>>,
-    /// By script slot, its persistent variables ([`crate::persist`]).
+    pub pages: Vec<Option<contra_lua::Ui>>,
     pub persist: Vec<crate::persist::Vars>,
-    /// By script slot, a KSP script's catalog names as compiled: the
-    /// engine-parameter id `SYMBOL_BASE + n` it passes is name n.
     pub symbols: Vec<Box<[Box<str>]>>,
+    pub lua_runtimes: Vec<(Arc<contra_lua::RuntimeChannel>, String)>,
+    pub lua_slot_samples: HashMap<(u32, u16), (PathBuf, u64)>,
 }
 
-/// Reads a Kontakt instrument (or a user preset of one).
-///
-/// # Errors
-/// When the file is not an instrument this can read.
-pub fn read(path: &Path) -> Result<ir::Instrument, Box<dyn std::error::Error>> {
+pub fn read(path: &Path) -> Result<ir::Instrument, Error> {
     read_saved(path, &[], &[])
 }
 
-/// Reads an ordinary instrument with separate format read and translation timings.
-///
-/// # Errors
-/// As [`read`]. For other formats the translation time is unavailable.
-pub fn read_timed(
-    path: &Path,
-) -> Result<
-    (
-        ir::Instrument,
-        std::time::Duration,
-        Option<std::time::Duration>,
-    ),
-    Box<dyn std::error::Error>,
-> {
-    let start = std::time::Instant::now();
+pub fn read_timed(path: &Path) -> Result<(ir::Instrument, Duration, Option<Duration>), Error> {
+    let start = Instant::now();
     let (instrument, timings) = contra_format::timing::collect(|| read(path));
     Ok((
         instrument?,
@@ -63,25 +94,30 @@ pub fn read_timed(
     ))
 }
 
-/// [`read`], with the scripts' `saved` values (by instrument script) in
-/// place of a user preset's own. A snapshot with no base near it binds to
-/// one of `known` ([`preset`]).
-///
-/// # Errors
-/// As [`read`].
 pub fn read_saved(
     path: &Path,
     saved: &[Vec<String>],
     known: &[PathBuf],
-) -> Result<ir::Instrument, Box<dyn std::error::Error>> {
-    // A user preset: its base with its values, unless a project gave its own.
+) -> Result<ir::Instrument, Error> {
+    read_saved_with_options(path, saved, known, &BTreeMap::new())
+}
+
+pub fn read_saved_with_options(
+    path: &Path,
+    saved: &[Vec<String>],
+    known: &[PathBuf],
+    overrides: &BTreeMap<String, String>,
+) -> Result<ir::Instrument, Error> {
     if let Some(user) = crate::presets::read(path) {
         let saved = if saved.is_empty() {
             &user.scripts
         } else {
             saved
         };
-        let mut out = read_saved(&user.base, saved, known)?;
+        // The preset's own load options, with the caller's over them.
+        let mut options = user.load_overrides.clone();
+        options.extend(overrides.iter().map(|(k, v)| (k.clone(), v.clone())));
+        let mut out = read_saved_with_options(&user.base, saved, known, &options)?;
         for (script, saved) in out.scripts.iter_mut().zip(saved) {
             script.saved.clone_from(saved);
         }
@@ -90,32 +126,161 @@ pub fn read_saved(
         }
         return Ok(out);
     }
-    Ok(contra_format_kontakt::load_known(path, known)?)
+    let Some(key) = read_key_with_options(path, saved, known, overrides) else {
+        return read_file(path, saved, known, overrides);
+    };
+    if let Some(hit) = recalled(&key) {
+        return Ok(hit);
+    }
+    let out = read_file(path, saved, known, overrides)?;
+    remember(key, &out);
+    Ok(out)
 }
 
-/// Saved script values for an instrument held in another file, which
-/// [`crate::rack::Rack::recall`] can apply to a part playing that file.
+pub(crate) type ReadKey = (
+    PathBuf,
+    Option<std::time::SystemTime>,
+    u64,
+    Vec<Vec<String>>,
+    Vec<PathBuf>,
+    BTreeMap<String, String>,
+    u64,
+);
+
+static TRANSLATED: AtomicU64 = AtomicU64::new(0);
+static RECENT_READS: LruCache<ReadKey, ir::Instrument, 4> = LruCache::new();
+
+#[must_use]
+pub fn reads_translated() -> u64 {
+    TRANSLATED.load(Ordering::Relaxed)
+}
+
+pub(crate) fn read_key(path: &Path, saved: &[Vec<String>], known: &[PathBuf]) -> Option<ReadKey> {
+    read_key_with_options(path, saved, known, &BTreeMap::new())
+}
+
+pub(crate) fn read_key_with_options(
+    path: &Path,
+    saved: &[Vec<String>],
+    known: &[PathBuf],
+    overrides: &BTreeMap<String, String>,
+) -> Option<ReadKey> {
+    let meta = path.ancestors().find_map(|p| std::fs::metadata(p).ok())?;
+    Some((
+        path.to_owned(),
+        meta.modified().ok(),
+        meta.len(),
+        saved.to_vec(),
+        known.to_vec(),
+        overrides.clone(),
+        contra_format::moved_generation(),
+    ))
+}
+
+pub(crate) fn recalled(key: &ReadKey) -> Option<ir::Instrument> {
+    RECENT_READS.get_by(|k| k == key).map(|arc| (*arc).clone())
+}
+
+pub(crate) fn remember(key: ReadKey, instrument: &ir::Instrument) {
+    TRANSLATED.fetch_add(1, Ordering::Relaxed);
+    RECENT_READS.insert(key, Arc::new(instrument.clone()));
+}
+
+fn read_file(
+    path: &Path,
+    saved: &[Vec<String>],
+    known: &[PathBuf],
+    overrides: &BTreeMap<String, String>,
+) -> Result<ir::Instrument, Error> {
+    if let Some((multi, slot)) = multi_slot(path) {
+        let loaded = contra_format_kontakt::multi_load(
+            multi,
+            Some(slot),
+            &contra_library::kontakt::candidates(),
+        )?;
+        let mut out = loaded
+            .slots
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::Multi(loaded.failed.join("; ")))?
+            .instrument;
+        for (script, saved) in out.scripts.iter_mut().zip(saved) {
+            script.saved.clone_from(saved);
+        }
+        out.source_path = Some(path.to_owned());
+        return Ok(out);
+    }
+    match registry()
+        .sniff_file(path)
+        .map_err(|e| FormatError::io(path, e))?
+    {
+        Some((fmt, _)) if fmt.id() == FormatId::Uvi => {
+            let next = std::cell::Cell::new(0);
+            let swaps = |script: &ir::Script| {
+                let n = next.replace(next.get() + 1);
+                script_swaps(script, saved.get(n).unwrap_or(&script.saved))
+            };
+            Ok(contra_format_uvi::load_with(path, &swaps)?)
+        }
+        Some((fmt, _)) => {
+            let mut notes = Notes::default();
+            let options = LoadOptions {
+                known_instruments: known.to_vec(),
+                overrides: overrides.clone(),
+            };
+            Ok(fmt.load(&EntryRef::new(path), &mut LoadCx::new(&mut notes, &options))?)
+        }
+        None => {
+            Err(FormatError::unsupported(path, "no registered format recognizes this file").into())
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Preset {
     pub name: String,
-    /// The instrument file the values are for, absolute, as its IR's
-    /// `source_path` names it.
     pub base: PathBuf,
-    /// Saved values by script slot ([`ir::Script::slot`]); an empty slot
-    /// means the base's own, which only a full load reads.
     pub saved: Vec<Vec<String>>,
-    /// It saves the instrument's effects too: a recall rebuilds them.
     pub effects: bool,
 }
 
-/// The file at `path` as a [`Preset`] (a Kontakt snapshot), read without
-/// its base instrument, which is near it or else the one of `known` (the
-/// instruments the player has) it names; None for anything else, or a
-/// snapshot this cannot read (its full load then reports why).
+#[must_use]
+pub fn sf2_slot(path: &Path) -> Option<(&Path, u16, u16)> {
+    contra_format_sf2::parse_slot(path)
+}
+
+#[must_use]
+pub fn multi_slot(path: &Path) -> Option<(&Path, u16)> {
+    let multi = path
+        .parent()
+        .filter(|p| contra_format_kontakt::is_multi(p))?;
+    Some((multi, path.file_name()?.to_str()?.parse().ok()?))
+}
+
+pub fn multi_parts(path: &Path) -> Result<Vec<PathBuf>, Error> {
+    let multi =
+        contra_format_kontakt::multi_load(path, None, &contra_library::kontakt::candidates())?;
+    Ok(multi
+        .slots
+        .iter()
+        .map(|s| path.join(s.index.to_string()))
+        .collect())
+}
+
+#[must_use]
+pub fn is_preset(path: &Path) -> bool {
+    crate::presets::ours(path)
+        || path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("nksn"))
+}
+
 #[must_use]
 pub fn preset(path: &Path, known: &[PathBuf]) -> Option<Preset> {
-    let snapshot = (path.extension()).is_some_and(|e| e.eq_ignore_ascii_case("nksn"));
-    let p = snapshot.then(|| contra_format_kontakt::preset(path, known).ok())??;
+    let p = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("nksn"))
+        .then(|| contra_format_kontakt::preset(path, known).ok())??;
     Some(Preset {
         name: p.name,
         base: p.base,
@@ -124,78 +289,182 @@ pub fn preset(path: &Path, known: &[PathBuf]) -> Option<Preset> {
     })
 }
 
-/// Reads the instrument at `path` for an engine at `rate`.
-///
-/// # Errors
-/// When the file is not an instrument this can read.
-pub fn load(
-    path: &Path,
-    rate: u32,
-    store: &mut Store,
-) -> Result<Loaded, Box<dyn std::error::Error>> {
+pub fn load(path: &Path, rate: u32, store: &mut Store) -> Result<Loaded, Error> {
     Ok(build(read(path)?, rate, store))
+}
+
+static COMPILES: AtomicU64 = AtomicU64::new(0);
+
+#[must_use]
+pub fn script_compiles() -> u64 {
+    COMPILES.load(Ordering::Relaxed)
+}
+
+type KspKey = (
+    String,
+    Vec<String>,
+    Vec<(String, contra_ksp::ControlKind, Vec<i32>)>,
+);
+static RECENT_KSP: LruCache<KspKey, contra_ksp::Script, 8> = LruCache::new();
+
+fn compile_ksp(
+    source: &str,
+    set: &[&str],
+    view: &[(&str, contra_ksp::ControlKind, &[i32])],
+) -> Result<Arc<contra_ksp::Script>, contra_ksp::Error> {
+    if let Some(hit) = RECENT_KSP.get_by(|(s, c, v)| {
+        s == source
+            && c.iter().map(String::as_str).eq(set.iter().copied())
+            && v.iter()
+                .map(|(n, k, p)| (n.as_str(), *k, p.as_slice()))
+                .eq(view.iter().copied())
+    }) {
+        return Ok(hit);
+    }
+    COMPILES.fetch_add(1, Ordering::Relaxed);
+    let script = Arc::new(contra_ksp::compile_with_view(source, set, view)?);
+    let key = (
+        source.to_owned(),
+        set.iter().map(|&c| c.to_owned()).collect(),
+        view.iter()
+            .map(|&(n, k, p)| (n.to_owned(), k, p.to_vec()))
+            .collect(),
+    );
+    RECENT_KSP.insert(key, Arc::clone(&script));
+    Ok(script)
 }
 
 /// Builds the plan for an instrument already read into the IR.
 #[must_use]
 pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded {
-    // Each file once, however many samples it holds.
     if let Some(progress) = store.progress() {
-        progress.stage(contra_protocol::LoadStage::Samples);
+        progress.set_stage(contra_protocol::LoadStage::Samples as u8);
     }
-    let start = std::time::Instant::now();
+    let start = Instant::now();
     let files = contra_stream::Files::new(instrument.samples.iter().map(|s| s.file.as_path()));
     let files_time = start.elapsed();
-    let start = std::time::Instant::now();
+    let start = Instant::now();
     let (mut plan, mut diagnostics) = prepare(&instrument, rate, store, &|s| files.open(s));
     let prepare_time = start.elapsed();
     if let Some(progress) = store.progress() {
-        progress.stage(contra_protocol::LoadStage::Scripts);
+        progress.set_stage(contra_protocol::LoadStage::Scripts as u8);
     }
-    let scripts_start = std::time::Instant::now();
-    let mut faces_time = std::time::Duration::ZERO;
-    let mut faces = Vec::new();
-    let mut persist = Vec::new();
-    let mut symbols = Vec::new();
+    let scripts_start = Instant::now();
+    let (mut faces_time, mut faces, mut pages) = (Duration::ZERO, Vec::new(), Vec::new());
+    let (mut persist, mut symbols, mut lua_runtimes) = (Vec::new(), Vec::new(), Vec::new());
     diagnostics.extend(instrument.diagnostics);
-    // ponytail: a slot that fails to compile is dropped, and the slots after
-    // it move up one ($EVENT_PAR_SOURCE then counts from the gap).
-    // Discovery walks the disk, so only a KSP script triggers it, and once.
-    let mut factory_folder = None;
-    // `SET_CONDITION` symbols pass on to the following slots (KSP manual,
-    // "Preprocessor & System Scripts"), and Kontakt's own script runs after
-    // the last: what is set when every slot has run is what it reads.
-    let mut conditions: Vec<String> = Vec::new();
+    plan.knob_blends = instrument.knob_blends.clone();
+    plan.knob_lfos = instrument.knob_lfos.clone();
+    let (mut factory_folder, mut conditions, mut origin) = (None, Vec::<String>::new(), None);
+
     for (n, script) in instrument.scripts.iter().enumerate() {
+        if script.dialect == ir::Dialect::Lua {
+            COMPILES.fetch_add(1, Ordering::Relaxed);
+            match contra_lua::compile(&script.source, &lua_modules(script), &script.saved) {
+                Ok(mut compiled) => {
+                    lua_runtimes.push((compiled.enable_runtime(), lua_script_dir(script)));
+                    persist.push(crate::persist::Vars::lua(n, &compiled.ui));
+                    pages.push(Some(std::mem::take(&mut compiled.ui)));
+                    let slot = u8::try_from(plan.scripts.len()).unwrap_or(u8::MAX);
+                    for k in instrument.knob_mods.iter().filter(|k| k.script == n) {
+                        let found = contra_engine::Foreign::controls(&compiled)
+                            .iter()
+                            .rposition(|c| *c == k.name);
+                        if let Some(id) = found.and_then(|i| i32::try_from(i).ok()) {
+                            plan.knob_mods.push(contra_engine::KnobModPlan {
+                                slot,
+                                id,
+                                source: k.source,
+                                scale: k.scale,
+                            });
+                        } else {
+                            diagnostics.push(ir::Diagnostic {
+                                impact: ir::Impact::Audible,
+                                feature: "script knob route to a missing control".into(),
+                                detail: format!("{}: {}", script.name, k.name),
+                            });
+                        }
+                    }
+                    plan.scripts.push(crate::script::lua_plan(compiled));
+                    symbols.push(Box::default());
+                    faces.push(None);
+                }
+                Err(e) => diagnostics.push(ir::Diagnostic {
+                    impact: ir::Impact::Broken,
+                    feature: "script compile".into(),
+                    detail: format!("{}: {e}", script.name),
+                }),
+            }
+            continue;
+        }
+        if script.container != origin {
+            conditions.clear();
+            origin.clone_from(&script.container);
+        }
         let set: Vec<&str> = conditions.iter().map(String::as_str).collect();
         let view = crate::perf_view::find(&script.data).map(|(_, v)| v);
-        let view: Vec<(&str, &[i32])> = (view.iter().flat_map(|v| &v.controls))
-            .map(|c| (c.name.as_str(), c.params.as_slice()))
+        let view: Vec<_> = view
+            .iter()
+            .flat_map(|v| &v.controls)
+            .map(|c| (c.name.as_str(), c.kind, c.params.as_slice()))
             .collect();
-        match contra_ksp::compile_with_view(&script.source, &set, &view) {
+        match compile_ksp(&script.source, &set, &view) {
             Ok(compiled) => {
                 conditions.clone_from(&compiled.conditions);
                 let mut planned = crate::script::plan(&compiled, &script.saved, &script.data);
                 planned.source_folder =
                     crate::script::source_folder(instrument.source_path.as_deref());
                 planned.library_folder = crate::script::folder(instrument.library_path.as_deref());
-                planned.files = Some(std::sync::Arc::new(crate::rack::DiskFiles::default()));
+                if let Some(own) = &script.container {
+                    planned.rc_folder = crate::script::folder(Some(own));
+                } else if script.source.contains("GET_FOLDER_RC_DIR") {
+                    planned.rc_folder = instrument.source_path.as_deref().and_then(|p| {
+                        crate::script::folder(
+                            contra_format_kontakt::Resources::open(p)
+                                .container_folder()
+                                .as_deref(),
+                        )
+                    });
+                }
+                planned.files = Some(Arc::new(crate::rack::DiskFiles::default()));
                 planned.factory_folder = *factory_folder.get_or_insert_with(|| {
                     factory_folder_of(contra_library::kontakt::candidates())
                 });
                 planned.links = crate::script::links(&compiled, &script.links);
-                if planned.links.len() < script.links.len() {
-                    diagnostics.push(ir::Diagnostic {
-                        impact: ir::Impact::Audible,
-                        feature: "MIDI automation of a missing script control".into(),
-                        detail: script.name.clone(),
-                    });
+                let absent = script
+                    .links
+                    .iter()
+                    .filter(|l| crate::script::linked(&compiled, l).is_none())
+                    .count();
+                let unranged = script.links.len() - planned.links.len() - absent;
+                for (count, impact, feature) in [
+                    (
+                        absent,
+                        ir::Impact::Cosmetic,
+                        "MIDI automation of a missing script control",
+                    ),
+                    (
+                        unranged,
+                        ir::Impact::Audible,
+                        "MIDI automation of an unranged script control",
+                    ),
+                ] {
+                    if count > 0 {
+                        diagnostics.push(ir::Diagnostic {
+                            impact,
+                            feature: feature.into(),
+                            detail: script.name.clone(),
+                        });
+                    }
                 }
                 plan.scripts.push(planned);
                 symbols.push(compiled.symbols.clone().into_boxed_slice());
-                let start = std::time::Instant::now();
-                faces.push(Some(crate::ui::Face::of(&compiled, &script.data)));
+                let start = Instant::now();
+                let mut face = crate::ui::Face::of(&compiled, &script.data);
+                face.player = script.player;
+                faces.push(Some(face));
                 faces_time += start.elapsed();
+                pages.push(None);
                 persist.push(crate::persist::Vars::of(n, &compiled));
             }
             Err(e) => diagnostics.push(ir::Diagnostic {
@@ -210,14 +479,27 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
             }),
         }
     }
-    // Kontakt's own script plays release triggers and holds notes under the
-    // sustain pedal unless the slots leave that part switched off.
     let declares = |part: &str| conditions.iter().any(|c| c.eq_ignore_ascii_case(part));
     if declares("NO_SYS_SCRIPT_RLS_TRIG") {
         plan.release_zones = contra_engine::ReleaseZones::WithNote;
     }
     if declares("NO_SYS_SCRIPT_PEDAL") {
         plan.sustain_pedal = contra_engine::SustainPedal::ToScripts;
+    }
+    let mut lua_slot_samples = HashMap::new();
+    if !lua_runtimes.is_empty() {
+        for (g, group) in instrument.groups.iter().enumerate() {
+            let Ok(group_id) = u32::try_from(g) else {
+                continue;
+            };
+            for z in &group.zones {
+                if let Some(s) = instrument.samples.get(z.sample) {
+                    lua_slot_samples
+                        .entry((group_id, z.slot))
+                        .or_insert_with(|| (s.file.clone(), s.offset));
+                }
+            }
+        }
     }
     Loaded {
         timings: BuildTimings {
@@ -230,30 +512,80 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
         plan,
         diagnostics,
         faces,
+        pages,
         persist,
         symbols,
+        lua_runtimes,
+        lua_slot_samples,
     }
 }
 
-/// The source line holding byte `at`.
+fn lua_script_dir(script: &ir::Script) -> String {
+    let Some((_, bytes)) = script.data.iter().find(|(name, _)| name == "__dir.lua") else {
+        return String::new();
+    };
+    let text = String::from_utf8_lossy(bytes);
+    text.trim()
+        .strip_prefix("return")
+        .map(str::trim)
+        .and_then(|s| s.strip_prefix('"')?.strip_suffix('"'))
+        .map(|inner| inner.replace("\\\"", "\"").replace("\\\\", "\\"))
+        .unwrap_or_default()
+}
+
+fn script_swaps(script: &ir::Script, saved: &[String]) -> Vec<contra_format_uvi::Swap> {
+    contra_lua::sample_loads(&script.source, &lua_modules(script), saved)
+        .into_iter()
+        .map(|l| contra_format_uvi::Swap {
+            group: l.group,
+            slot: l.slot,
+            path: l.path,
+            root: l.root,
+        })
+        .collect()
+}
+
+fn lua_modules(script: &ir::Script) -> Vec<(String, String)> {
+    script
+        .data
+        .iter()
+        .map(|(name, bytes)| (name.clone(), String::from_utf8_lossy(bytes).into_owned()))
+        .collect()
+}
+
 fn line_at(source: &str, at: usize) -> &str {
     let at = at.min(source.len());
-    let start = source[..at].rfind('\n').map_or(0, |i| i + 1);
-    let end = source[at..].find('\n').map_or(source.len(), |i| at + i);
+    let start = source
+        .get(..at)
+        .and_then(|s| s.rfind('\n'))
+        .map_or(0, |i| i + 1);
+    let end = source
+        .get(at..)
+        .and_then(|s| s.find('\n'))
+        .map_or(source.len(), |i| at + i);
     source.get(start..end).unwrap_or_default()
 }
 
-/// The folder holding the first installed executable: Kontakt's factory data
-/// folder, as `get_folder($GET_FOLDER_FACTORY_DIR)` reports it.
-fn factory_folder_of(candidates: Vec<std::path::PathBuf>) -> Option<contra_engine::Text> {
+fn factory_folder_of(candidates: Vec<PathBuf>) -> Option<contra_engine::Text> {
     candidates
         .into_iter()
-        .find(|path| path.is_file())
-        .and_then(|path| crate::script::folder(path.parent()))
+        .find(|p| p.is_file())
+        .and_then(|p| crate::script::folder(p.parent()))
 }
-
 #[cfg(test)]
 mod tests {
+    /// A native file quoting an SFZ tag stays native with SFZ registered.
+    #[test]
+    fn a_quoted_sfz_tag_does_not_take_a_native_file() {
+        let (fmt, _) = super::registry()
+            .sniff(
+                std::path::Path::new("Piano.contra"),
+                b"name = \"<region>\"\nversion = 1\n",
+            )
+            .expect("native recognizes its extension");
+        assert_eq!(fmt.id(), contra_format::FormatId::Native);
+    }
+
     /// A slot's `SET_CONDITION` reaches the slots after it and Kontakt's own
     /// script after the last; a later `RESET_CONDITION` takes it back.
     #[test]
@@ -266,6 +598,8 @@ mod tests {
             saved: Vec::new(),
             data: Vec::new(),
             links: Vec::new(),
+            container: None,
+            player: false,
         };
         let set = "on init\nSET_CONDITION(NO_SYS_SCRIPT_PEDAL)\nSET_CONDITION(NO_SYS_SCRIPT_RLS_TRIG)\nend on";
         let reset = "on init\nRESET_CONDITION(NO_SYS_SCRIPT_PEDAL)\nend on";
@@ -283,6 +617,36 @@ mod tests {
         let undone = plan(vec![ksp(0, set), ksp(1, reset)]);
         assert_eq!(undone.sustain_pedal, SustainPedal::Holds);
         assert_eq!(undone.release_zones, ReleaseZones::WithNote);
+        // A folded multi player (its own container folder) keeps its
+        // conditions: the synth after it holds the pedal as before.
+        let mut player = ksp(0, set);
+        player.container = Some("Tools/Chords/Samples".into());
+        let folded = plan(vec![player, ksp(1, "on init\nend on")]);
+        assert_eq!(folded.sustain_pedal, SustainPedal::Holds);
+        assert_eq!(folded.release_zones, ReleaseZones::AtRelease);
+    }
+
+    /// A second read of an unchanged file translates nothing; an edit to it
+    /// reads the new file.
+    #[test]
+    fn a_reread_translates_only_what_changed() {
+        let dir = std::env::temp_dir().join(format!("contra-reread-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Reread.sfz");
+        std::fs::write(&path, "<region> sample=a.wav lokey=60 hikey=60\n").unwrap();
+        let zones =
+            |i: &super::ir::Instrument| i.groups.iter().map(|g| g.zones.len()).sum::<usize>();
+        let first = super::read(&path).unwrap();
+        let translated = super::reads_translated();
+        assert_eq!(super::read(&path).unwrap(), first);
+        assert_eq!(super::reads_translated(), translated);
+        std::fs::write(
+            &path,
+            "<region> sample=a.wav lokey=60 hikey=60\n<region> sample=b.wav lokey=61 hikey=61\n",
+        )
+        .unwrap();
+        assert_eq!(zones(&super::read(&path).unwrap()), zones(&first) + 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -299,5 +663,37 @@ mod tests {
         );
         assert!(super::factory_folder_of(vec![missing]).is_none());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    use std::path::Path;
+
+    /// Augmented Orchestra's saved state picks each part's layers
+    /// (`loadedLayer`): a project's state, not the program's, picks the
+    /// samples the load pass puts on the oscillators.
+    #[test]
+    fn a_projects_saved_state_picks_the_samples_a_program_loads() {
+        let path = Path::new(
+            "/data/main/Libraries/UVI/UVI - Augmented Orchestra v1.1.2-R2R/Augmented Orchestra.ufs/Presets/00 Orchestra/01 Strings/V Strings Bartok.uvip",
+        );
+        if !path.ancestors().any(Path::is_file) {
+            eprintln!("skipped: no {}", path.display());
+            return;
+        }
+        // Zones playing a sample of that articulation.
+        let names = |i: &contra_engine::ir::Instrument, of: &str| {
+            let zones = i.groups.iter().flat_map(|g| &g.zones);
+            zones
+                .filter(|z| i.samples.get(z.sample).is_some_and(|s| s.name.contains(of)))
+                .count()
+        };
+        let program = super::read(path).unwrap();
+        let mut saved: Vec<Vec<String>> = program.scripts.iter().map(|s| s.saved.clone()).collect();
+        let state = r#"__state={{{["loadedLayer"]="Strings Ensemble/Strings Ensemble Marcato M"},{["loadedLayer"]="Strings Ensemble/Strings Ensemble Marcato ST"}},{{["loadedLayer"]="Strings Ensemble/Strings Ensemble Marcato M"},{["loadedLayer"]="Strings Ensemble/Strings Ensemble Marcato ST"}}}"#;
+        saved[0].push(state.to_owned());
+        let project = super::read_saved(path, &saved, &[]).unwrap();
+        let (b, m) = (names(&program, "Bartok"), names(&program, "Marcato"));
+        let (b2, m2) = (names(&project, "Bartok"), names(&project, "Marcato"));
+        println!("program: {b} Bartok, {m} Marcato; project: {b2} Bartok, {m2} Marcato");
+        assert!(b > 0 && b2 < b && m2 > m, "{b}/{m} → {b2}/{m2}");
     }
 }

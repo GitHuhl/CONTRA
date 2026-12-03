@@ -1,358 +1,453 @@
-//! Each slot's processor from its IR effect: the wet processors (reverbs,
-//! delays, dynamics, drives, a cascade) and the summed EQ and filter stages,
-//! with their settings in DSP terms. Not real-time unless a function says so.
+//! Each slot's processor from its IR effect: static-dispatch [`DspUnit`]
+//! (zero trait-object dispatch) and summed EQ/filter stages.
 
-use contra_dsp::delay::{CombBank, CombSettings, MAX_MS, ModDelay, Phaser, PhaserSettings};
-use contra_dsp::drive::{self, Circuit, Clipper, Crush, Overdrive, Reduction, Shaper, Voicing};
+use contra_dsp::delay::{
+    BeatMasher, BeatMasherSettings, BeatSlicer, BeatSlicerSettings, CombBank, CombSettings,
+    DUAL_MAX_MS, DualDelay, DualDelaySettings, Gater, GaterSettings, MAX_MS, ModDelay, Phaser,
+    PhaserSettings, ReverseGrain, ReverseGrainSettings, Scanner, ScannerSettings, Shifter,
+    ShifterSettings, TransposeStretch, TransposeStretchSettings,
+};
+use contra_dsp::drive::{
+    self, AmpStack, AmpStackSettings, AmpVoicing, Cabinet, CabinetSettings, Circuit, Clipper,
+    ColorSat, ColorSatSettings, Converter, Crush, Drive, Overdrive, Reduction, Shaper, Voicing,
+};
 use contra_dsp::dynamics::{
-    Compressor, CompressorSettings, Detector, Limiter, LimiterSettings, Transient,
+    Compressor, CompressorSettings, Detector, Dynamics, Limiter, LimiterSettings, Transient,
     TransientSettings,
 };
 use contra_dsp::filter::{
-    Cascade, CascadeSettings, CascadeStage, Clocked, ClockedShape, NotchSettings, Notches, Svf,
+    Cascade, CascadeSettings, CascadeStage, Clocked, ClockedShape, NotchSettings, Notches,
+    SpectralMorph, SpectralMorphSettings, Svf, Wah, WahSettings,
 };
-use contra_dsp::reverb::{Combs, Convolver, Fdn, Hadamard, Network, Settings};
+use contra_dsp::reverb::{Convolver, Settings, Space};
+use contra_dsp::spatial::{
+    Ring, RingMod, RingSource, Rotary, RotarySettings, StereoDetune, StereoDetuneSettings,
+};
 use contra_ir as ir;
 use contra_voice::Gain;
 
+use crate::ensemble::Ensemble;
 use crate::{MAX_SPAN, Response, matrix as effects, summed as filters};
+
+/// Copies matching fields from an IR settings struct into its DSP counterpart,
+/// with optional computed overrides placed before `;`.
+macro_rules! map_fields {
+    ($src:ident => $($Dst:ident)::+ { $( $k:ident : $v:expr ),+ $(,)? ; $( $f:ident ),* $(,)? }) => {
+        $($Dst)::+ { $( $k: $v, )+ $( $f: $src.$f, )* }
+    };
+    ($src:ident => $($Dst:ident)::+ { $( $f:ident ),* $(,)? }) => {
+        $($Dst)::+ { $( $f: $src.$f, )* }
+    };
+}
+
+/// Maps 1-to-1 unit/tuple/struct enum variants between `ir` and `contra_dsp`.
+macro_rules! map_enum {
+    ($val:expr, $Src:path => $Dst:path {
+        $($V:ident $(($($t:ident),*))? $({ $($f:ident),* })?),* $(,)?
+    }) => {{
+        use $Src as __Src;
+        use $Dst as __Dst;
+        match $val {
+            $(
+                __Src::$V $(($($t),*))? $({ $($f),* })? => __Dst::$V $(($($t),*))? $({ $($f),* })?,
+            )*
+        }
+    }};
+}
 
 pub enum Dsp {
     None,
     Eq(Box<[filters::Stage]>),
     /// An EQ routes move: all its bands, retuned each span.
     Bells(Box<filters::VoiceEq>),
-    /// A filter, following its slot each span (a script may move or
-    /// reshape it).
+    /// A filter, following its slot each span (a script may move or reshape it).
     Filter(Box<Svf>),
-    /// A wet path (convolver or reverb) and a span of its output.
-    Wet(Box<dyn Wet>, Box<[[f32; 2]]>),
+    /// A wet path (static-dispatch [`DspUnit`]) and a span of its output.
+    Wet(DspUnit, Box<[[f32; 2]]>),
 }
 
-/// A processor whose span replaces the slot's output; the slot's dry level
-/// mixes the input back.
-pub trait Wet: Send {
-    fn process(&mut self, io: &mut [[f32; 2]]);
-    /// The slot's settings as scripts left them, at the host's tempo,
-    /// before each block. Never allocates.
-    fn set(&mut self, _kind: ir::EffectKind, _tempo: f32) {}
-    /// Frames after which silent input leaves it silent, once nothing
-    /// louder than silence went into its state for as long; `None`: it
-    /// always runs.
-    fn memory(&self) -> Option<usize> {
-        None
-    }
-    /// The loudest value the last [`Wet::process`] wrote into its state
-    /// (its lines, rings and filters), heard or not: a muted output may
-    /// hide a tail a later setting lets out.
-    fn written(&self) -> f32 {
-        0.0
-    }
-    /// `silence.len()` silent frames pass unprocessed: its clocks (an LFO,
-    /// a glide) move on as [`Wet::process`] would move them. `silence` is
-    /// scratch. Only called on processors with a [`Wet::memory`].
-    fn idle(&mut self, _silence: &mut [[f32; 2]]) {}
-    /// Whether its input gains are all 0, so its input reaches neither its
-    /// state nor its output: the slot hears it as silence.
-    fn deaf(&self) -> bool {
-        false
-    }
+/// Static-dispatch wet DSP processor for audio-thread slot execution.
+pub enum DspUnit {
+    Space(Space),
+    Dynamics(Dynamics),
+    Drive(Drive),
+    Strip(Box<Compressor>, Box<Shaper>, u32),
+    Cascade(Box<Cascade>),
+    Clocked(Box<Clocked>),
+    Notches(Box<Notches>),
+    Wah(Box<Wah>),
+    SpectralMorph(Box<SpectralMorph>),
+    ModDelay(Box<ModDelay>),
+    DualDelay(Box<DualDelay>),
+    Scanner(Box<Scanner>),
+    Shifter(Box<Shifter>),
+    Phaser(Box<Phaser>),
+    Ensemble(Box<Ensemble>),
+    CombBank(Box<CombBank>),
+    Ring(Box<Ring>, u32),
+    Rotary(Box<Rotary>),
+    StereoDetune(Box<StereoDetune>),
+    Gater(Box<Gater>),
+    BeatMasher(Box<BeatMasher>),
+    BeatSlicer(Box<BeatSlicer>),
+    ReverseGrain(Box<ReverseGrain>),
+    TransposeStretch(Box<TransposeStretch>),
 }
 
-impl Wet for Convolver {
-    fn process(&mut self, io: &mut [[f32; 2]]) {
-        Convolver::process(self, io);
-    }
-
-    // No clocks and no feedback: its state is its last `taps` inputs (and
-    // the sums made of them), so silent input alone settles it; the slot's
-    // output gain sits after it, in the rack. `written` stays 0.
-    fn memory(&self) -> Option<usize> {
-        Some(self.taps())
-    }
-}
-
-// Dynamics follow their slot each span: a script may move any setting
-// (Una Corda's compressor amount and transient knobs).
-impl Wet for Rated<Compressor> {
-    fn process(&mut self, io: &mut [[f32; 2]]) {
-        self.0.process(io);
-    }
-
-    fn set(&mut self, kind: ir::EffectKind, _tempo: f32) {
-        if let ir::EffectKind::Compressor(c) = kind {
-            self.0.set(compressor(c), self.1);
+impl DspUnit {
+    pub fn process(&mut self, io: &mut [[f32; 2]]) {
+        macro_rules! run {
+            ($($V:ident),* $(,)?) => {
+                match self {
+                    Self::Strip(c, s, _) => { c.process(io); s.process(io); }
+                    Self::Ring(u, _) => u.process(io),
+                    $(Self::$V(u) => u.process(io),)*
+                }
+            };
         }
-    }
-}
-
-impl Wet for Rated<Limiter> {
-    fn process(&mut self, io: &mut [[f32; 2]]) {
-        self.0.process(io);
-    }
-
-    fn set(&mut self, kind: ir::EffectKind, _tempo: f32) {
-        if let ir::EffectKind::Limiter(l) = kind {
-            self.0.set(limiter(l), self.1);
-        }
-    }
-}
-
-impl Wet for Transient {
-    fn process(&mut self, io: &mut [[f32; 2]]) {
-        Transient::process(self, io);
-    }
-
-    fn set(&mut self, kind: ir::EffectKind, _tempo: f32) {
-        if let ir::EffectKind::Transient(t) = kind {
-            Transient::set(self, transient(t));
-        }
-    }
-}
-
-impl Wet for Cascade {
-    fn process(&mut self, io: &mut [[f32; 2]]) {
-        Cascade::process(self, io);
+        run!(
+            Space,
+            Dynamics,
+            Drive,
+            Cascade,
+            Clocked,
+            Notches,
+            Wah,
+            SpectralMorph,
+            ModDelay,
+            DualDelay,
+            Scanner,
+            Shifter,
+            Phaser,
+            Ensemble,
+            CombBank,
+            Rotary,
+            StereoDetune,
+            Gater,
+            BeatMasher,
+            BeatSlicer,
+            ReverseGrain,
+            TransposeStretch,
+        );
     }
 
-    fn set(&mut self, kind: ir::EffectKind, _tempo: f32) {
-        if let ir::EffectKind::Cascade(c) = kind {
-            Cascade::set(self, cascade(c));
-        }
-    }
-}
-
-impl Wet for Clocked {
-    fn process(&mut self, io: &mut [[f32; 2]]) {
-        Clocked::process(self, io);
-    }
-
-    fn set(&mut self, kind: ir::EffectKind, _tempo: f32) {
-        if let ir::EffectKind::Clocked(c) = kind {
-            Clocked::set(self, [c.cutoff, c.resonance]);
-        }
-    }
-}
-
-impl Wet for Fdn {
-    fn process(&mut self, io: &mut [[f32; 2]]) {
-        Fdn::process(self, io);
-    }
-
-    fn set(&mut self, kind: ir::EffectKind, _tempo: f32) {
-        if let ir::EffectKind::Reverb(r) = kind {
-            Fdn::set(self, settings(r));
-        }
-    }
-}
-
-impl Wet for Combs {
-    fn process(&mut self, io: &mut [[f32; 2]]) {
-        Combs::process(self, io);
-    }
-
-    fn set(&mut self, kind: ir::EffectKind, _tempo: f32) {
-        if let ir::EffectKind::Reverb(r) = kind {
-            Combs::set(self, settings(r));
-        }
-    }
-}
-
-impl Wet for Hadamard {
-    fn process(&mut self, io: &mut [[f32; 2]]) {
-        Hadamard::process(self, io);
-    }
-
-    fn set(&mut self, kind: ir::EffectKind, _tempo: f32) {
-        if let ir::EffectKind::Reverb(r) = kind {
-            Hadamard::set(self, settings(r));
-        }
-    }
-}
-
-impl Wet for Network {
-    fn process(&mut self, io: &mut [[f32; 2]]) {
-        Network::process(self, io);
-    }
-
-    fn memory(&self) -> Option<usize> {
-        Some(Network::memory(self))
-    }
-
-    fn written(&self) -> f32 {
-        Network::written(self)
-    }
-
-    fn idle(&mut self, silence: &mut [[f32; 2]]) {
-        Network::idle(self, silence);
-    }
-
-    fn set(&mut self, kind: ir::EffectKind, _tempo: f32) {
-        if let ir::EffectKind::Reverb(r) = kind {
-            Network::set(self, settings(r));
-        }
-    }
-}
-
-impl Wet for ModDelay {
-    fn process(&mut self, io: &mut [[f32; 2]]) {
-        ModDelay::process(self, io);
-    }
-
-    fn memory(&self) -> Option<usize> {
-        Some(ModDelay::memory(self))
-    }
-
-    fn written(&self) -> f32 {
-        ModDelay::written(self)
-    }
-
-    fn idle(&mut self, silence: &mut [[f32; 2]]) {
-        ModDelay::idle(self, silence.len());
-    }
-
-    fn deaf(&self) -> bool {
-        ModDelay::deaf(self)
-    }
-
-    fn set(&mut self, kind: ir::EffectKind, tempo: f32) {
-        if let ir::EffectKind::Delay(d) = kind {
-            ModDelay::set(self, delay(d, tempo));
-        }
-    }
-}
-
-impl Wet for CombBank {
-    fn process(&mut self, io: &mut [[f32; 2]]) {
-        CombBank::process(self, io);
-    }
-
-    fn memory(&self) -> Option<usize> {
-        Some(CombBank::memory(self))
-    }
-
-    fn written(&self) -> f32 {
-        CombBank::written(self)
-    }
-
-    fn idle(&mut self, silence: &mut [[f32; 2]]) {
-        CombBank::idle(self, silence.len());
-    }
-
-    fn set(&mut self, kind: ir::EffectKind, tempo: f32) {
-        if let ir::EffectKind::CombBank(c) = kind {
-            CombBank::set(self, comb_bank(c, tempo));
-        }
-    }
-}
-
-impl Wet for Phaser {
-    fn process(&mut self, io: &mut [[f32; 2]]) {
-        Phaser::process(self, io);
-    }
-
-    fn set(&mut self, kind: ir::EffectKind, tempo: f32) {
-        if let ir::EffectKind::Phaser(p) = kind {
-            Phaser::set(self, phaser(p, tempo));
-        }
-    }
-}
-
-impl Wet for Notches {
-    fn process(&mut self, io: &mut [[f32; 2]]) {
-        Notches::process(self, io);
-    }
-
-    fn memory(&self) -> Option<usize> {
-        Some(Notches::memory(self))
-    }
-
-    fn written(&self) -> f32 {
-        Notches::written(self)
-    }
-
-    fn idle(&mut self, silence: &mut [[f32; 2]]) {
-        Notches::idle(self, silence.len());
-    }
-
-    fn set(&mut self, kind: ir::EffectKind, tempo: f32) {
-        if let ir::EffectKind::Notches(n) = kind {
-            Notches::set(self, notches(n, tempo));
-        }
-    }
-}
-
-impl Wet for Rated<Shaper> {
-    fn process(&mut self, io: &mut [[f32; 2]]) {
-        self.0.process(io);
-    }
-
-    fn set(&mut self, kind: ir::EffectKind, _tempo: f32) {
-        if let ir::EffectKind::Shaper(s) = kind {
-            self.0.retune(curve(s.curve), tone(s), self.1);
+    pub fn process_sidechain(&mut self, io: &mut [[f32; 2]], key: &[[f32; 2]]) {
+        match self {
+            Self::Dynamics(u) => u.process_sidechain(io, key),
+            Self::Strip(c, s, _) => {
+                c.process_sidechain(io, key);
+                s.process(io);
+            }
+            _ => self.process(io),
         }
     }
 
-    // A memoryless curve between filters whose slowest pole (a 12.5 Hz
-    // Butterworth high-pass) is down 120 dB after a quarter second: silent
-    // input for that long leaves it silent.
-    fn memory(&self) -> Option<usize> {
-        Some(self.1 as usize / 4)
-    }
-}
-
-/// A drive unit on summed audio and the rate its settings retune at.
-struct Rated<T>(T, u32);
-
-impl Wet for Rated<Overdrive> {
-    fn process(&mut self, io: &mut [[f32; 2]]) {
-        self.0.process(io);
-    }
-
-    fn set(&mut self, kind: ir::EffectKind, _tempo: f32) {
-        if let ir::EffectKind::Overdrive(o) = kind {
-            self.0.set(voicing(o), self.1);
+    /// Updates parameters from `kind` at `tempo` before a block. Never allocates.
+    pub fn set(&mut self, kind: &ir::EffectKind, tempo: f32) {
+        use ir::EffectKind as K;
+        macro_rules! set_direct {
+            (
+                plain: [ $($Vp:ident / $Kp:ident => $fp:ident),* $(,)? ]
+                tempo: [ $($Vt:ident / $Kt:ident => $ft:ident),* $(,)? ]
+            ) => {
+                match (self, kind) {
+                    (Self::Space(u), K::Reverb(r)) => u.set(settings(r)),
+                    (Self::Dynamics(Dynamics::Compressor(c, rate)), K::Compressor(k)) => c.set(compressor(*k), *rate),
+                    (Self::Dynamics(Dynamics::Limiter(l, rate)), K::Limiter(k)) => l.set(limiter(*k), *rate),
+                    (Self::Dynamics(Dynamics::Transient(t)), K::Transient(k)) => t.set(transient(*k)),
+                    (Self::Drive(Drive::Shaper(s, rate)), K::Shaper(k) | K::Strip(ir::Strip { shaper: k, .. })) => {
+                        s.retune(curve(&k.curve), tone(k), *rate);
+                    }
+                    (Self::Drive(Drive::Overdrive(o, rate)), K::Overdrive(k)) => o.set(voicing(k), *rate),
+                    (Self::Drive(Drive::Crush(c, rate)), K::Crush(k)) => c.set(reduction(*k, *rate)),
+                    (Self::Drive(Drive::AmpStack(a)), K::AmpStack(k)) => a.set(amp_stack(*k)),
+                    (Self::Drive(Drive::ColorSat(c)), K::ColorSat(k)) => c.set(color_sat(*k)),
+                    (Self::Drive(Drive::Cabinet(c)), K::Cabinet(k)) => c.set(cabinet(*k)),
+                    (Self::Strip(c, s, rate), K::Strip(ir::Strip { compressor: ck, shaper: sk })) => {
+                        c.set(compressor(*ck), *rate);
+                        s.retune(curve(&sk.curve), tone(sk), *rate);
+                    }
+                    (Self::Strip(c, s, rate), K::Shaper(sk)) => {
+                        c.set(compressor(PASS), *rate);
+                        s.retune(curve(&sk.curve), tone(sk), *rate);
+                    }
+                    (Self::Clocked(u), K::Clocked(k)) => u.set([k.cutoff, k.resonance]),
+                    (Self::ModDelay(u), K::Delay(k)) => u.set(delay(k, tempo)),
+                    (Self::Ensemble(u), kind @ K::Ensemble(_)) => u.set(kind, tempo),
+                    (Self::Ring(u, rate), K::RingMod(k)) => u.set(ring(*k, tempo), *rate),
+                    $( (Self::$Vp(u), K::$Kp(k)) => u.set($fp(*k)), )*
+                    $( (Self::$Vt(u), K::$Kt(k)) => u.set($ft(*k, tempo)), )*
+                    _ => {}
+                }
+            };
+        }
+        set_direct! {
+            plain: [
+                Cascade / Cascade => cascade,
+                Wah / Wah => wah,
+                SpectralMorph / SpectralMorph => spectral_morph,
+                Scanner / Scanner => scanner,
+                Rotary / Rotary => rotary,
+                StereoDetune / StereoDetune => stereo_detune,
+                ReverseGrain / ReverseGrain => reverse_grain,
+            ]
+            tempo: [
+                Notches / Notches => notches,
+                DualDelay / DualDelay => dual_delay,
+                Shifter / Shifter => shifter,
+                Phaser / Phaser => phaser,
+                CombBank / CombBank => comb_bank,
+                Gater / Gater => gater,
+                BeatMasher / BeatMasher => beat_masher,
+                BeatSlicer / BeatSlicer => beat_slicer,
+                TransposeStretch / TransposeStretch => transpose_stretch,
+            ]
         }
     }
+
+    #[must_use]
+    pub fn memory(&self) -> Option<usize> {
+        macro_rules! mem { ($($V:ident),* $(,)?) => { match self {
+            Self::Space(u) => u.memory(),
+            Self::Ensemble(u) => u.memory(),
+            Self::Drive(Drive::Shaper(_, rate)) => Some(*rate as usize / 3),
+            $(Self::$V(u) => Some(u.memory()),)*
+            _ => None,
+        } }; }
+        mem!(
+            Notches,
+            ModDelay,
+            DualDelay,
+            Shifter,
+            CombBank,
+            Rotary,
+            BeatMasher,
+            BeatSlicer,
+            ReverseGrain,
+            TransposeStretch
+        )
+    }
+
+    #[must_use]
+    pub fn written(&self) -> f32 {
+        macro_rules! wr { ($($V:ident),* $(,)?) => { match self {
+            $(Self::$V(u) => u.written(),)*
+            _ => 0.0,
+        } }; }
+        wr!(
+            Space,
+            Notches,
+            ModDelay,
+            DualDelay,
+            Shifter,
+            Ensemble,
+            CombBank,
+            Rotary,
+            Gater,
+            BeatMasher,
+            BeatSlicer,
+            ReverseGrain,
+            TransposeStretch
+        )
+    }
+
+    pub fn idle(&mut self, silence: &mut [[f32; 2]]) {
+        let len = silence.len();
+        macro_rules! idl { ($($V:ident),* $(,)?) => { match self {
+            Self::Space(u) => u.idle(silence),
+            Self::Shifter(u) => u.idle(silence),
+            Self::Ensemble(u) => u.idle(silence),
+            $(Self::$V(u) => u.idle(len),)*
+            _ => {}
+        } }; }
+        idl!(
+            Notches,
+            ModDelay,
+            DualDelay,
+            CombBank,
+            Rotary,
+            Gater,
+            BeatMasher,
+            BeatSlicer,
+            ReverseGrain,
+            TransposeStretch
+        );
+    }
+
+    #[must_use]
+    pub fn deaf(&self) -> bool {
+        matches!(self, Self::ModDelay(u) if u.deaf())
+    }
 }
 
-impl Wet for Rated<Crush> {
-    fn process(&mut self, io: &mut [[f32; 2]]) {
-        self.0.process(io);
-    }
+const PASS: ir::Compressor = ir::Compressor {
+    threshold_db: 0.0,
+    ratio: 1.0,
+    knee_db: 0.0,
+    attack_ms: 1.0,
+    release_ms: 1.0,
+    makeup_db: 0.0,
+    makeup_slope: 0.0,
+    link: true,
+    mix: 0.0,
+    detector: ir::Detector::Input,
+    sidechain_hz: None,
+};
 
-    fn set(&mut self, kind: ir::EffectKind, _tempo: f32) {
-        if let ir::EffectKind::Crush(c) = kind {
-            self.0.set(reduction(c, self.1));
-        }
+fn scanner(s: ir::Scanner) -> ScannerSettings {
+    map_fields!(s => ScannerSettings {
+        sections: usize::from(s.sections);
+        henry, farad, last_farad, load_ohm, shunt_ohm, taps, hz, lead, split_hz, high, blend, mix
+    })
+}
+
+fn rotary(r: ir::Rotary) -> RotarySettings {
+    map_fields!(r => RotarySettings {
+        fast, horn_slow_hz, horn_fast_hz, drum_slow_hz, drum_fast_hz, accel_hi, accel_lo,
+        crossover_hz, balance, distance, mix
+    })
+}
+
+fn gater(g: ir::Gater, tempo: f32) -> GaterSettings {
+    map_fields!(g => GaterSettings { rate_hz: hz(g.rate, tempo); shape, noise, mix, stutter, mute_input, active })
+}
+
+fn beat_masher(m: ir::BeatMasher, tempo: f32) -> BeatMasherSettings {
+    map_fields!(m => BeatMasherSettings { tempo_bpm: tempo; length_beats, rotate, gate, mix, reverse, wrap, mash })
+}
+
+fn beat_slicer(s: ir::BeatSlicer, tempo: f32) -> BeatSlicerSettings {
+    map_fields!(s => BeatSlicerSettings { tempo_bpm: tempo; bars, pattern, style, buzz, gate, slice, mix })
+}
+
+fn reverse_grain(r: ir::ReverseGrain) -> ReverseGrainSettings {
+    map_fields!(r => ReverseGrainSettings { speed, grain_ms, pitch_ratio, mix, forward, invert_grains, reverse })
+}
+
+fn transpose_stretch(t: ir::TransposeStretch, tempo: f32) -> TransposeStretchSettings {
+    map_fields!(t => TransposeStretchSettings { tempo_bpm: tempo; semitones, amount, grain_ms, mix, stretch, grain_mode, bars })
+}
+
+fn ring(r: ir::RingMod, tempo: f32) -> RingMod {
+    let source = match r.source {
+        ir::RingSource::Oscillator => RingSource::Oscillator,
+        ir::RingSource::Sidechain {
+            contour,
+            attack,
+            release,
+            bandpass_hz,
+        } => RingSource::Sidechain {
+            contour,
+            attack,
+            release,
+            bandpass_hz,
+        },
+        ir::RingSource::Radio {
+            gain,
+            tuned_hz,
+            damping,
+            makeup,
+            product,
+            noise,
+        } => RingSource::Radio {
+            gain,
+            tuned_hz,
+            damping,
+            makeup,
+            product,
+            noise,
+        },
+        ir::RingSource::Modulated {
+            edge,
+            fm_ms,
+            lfo_rate,
+            lfo_depth,
+            lfo_square,
+        } => RingSource::Modulated {
+            edge,
+            fm_ms,
+            lfo_hz: hz(lfo_rate, tempo),
+            lfo_depth,
+            lfo_square,
+        },
+    };
+    map_fields!(r => RingMod {
+        source: source;
+        hz, spread, bias, quadrature, drive, highpass_hz, gate, feedback, wet, dry
+    })
+}
+
+fn delay_ms(t: ir::DelayTime, tempo: f32) -> f32 {
+    match t {
+        ir::DelayTime::Ms(ms) => ms,
+        ir::DelayTime::Beats(beats) => beats * 60_000.0 / tempo.max(1.0),
     }
 }
 
-impl Wet for Clipper {
-    fn process(&mut self, io: &mut [[f32; 2]]) {
-        Clipper::process(self, io);
+fn dual_delay(d: ir::DualDelay, tempo: f32) -> DualDelaySettings {
+    DualDelaySettings {
+        predelay_ms: [d.predelay_l, d.predelay_r]
+            .map(|t| delay_ms(t, tempo).clamp(0.0, DUAL_MAX_MS)),
+        time_ms: [d.time_l, d.time_r].map(|t| delay_ms(t, tempo).clamp(0.0, DUAL_MAX_MS)),
+        feedback: [d.feedback_l, d.feedback_r],
+        cross_feedback: d.cross_feedback,
+        level: [d.level_l, d.level_r],
+        width: d.width,
     }
+}
+
+fn stereo_detune(s: ir::StereoDetune) -> StereoDetuneSettings {
+    map_fields!(s => StereoDetuneSettings { split_hz, ratio, spread, mix })
+}
+
+pub fn wah(w: ir::Wah) -> WahSettings {
+    map_fields!(w => WahSettings {
+        peak_hz, peak_q, peak_gain, low_hz, low_gain, mid_hz, mid_gain, high_hz, high_gain, mono
+    })
+}
+
+pub fn amp_stack(a: ir::AmpStack) -> AmpStackSettings {
+    let voicing = map_enum!(a.voicing, ir::AmpVoicing => AmpVoicing {
+        CleanCombo, BritishHighGain, ModernHighGain, ClassACombo,
+        LeadHighGain, HardClipPedal, BassTube, MidOverdrive(mode),
+    });
+    map_fields!(a => AmpStackSettings {
+        voicing: voicing;
+        preamp_gain, drive, master, high_gain, bright, low_boost, high_boost,
+        bass_db, mid_db, mid_hz, treble_db, presence_db, resonance_db, tone_cut_hz,
+        tremolo_hz, tremolo_depth, geq_enabled, geq_db, geq_gain_db, mono
+    })
+}
+
+pub fn cabinet(c: ir::Cabinet) -> CabinetSettings {
+    map_fields!(c => CabinetSettings { model, size, air, bass_db, treble_db })
+}
+
+pub fn color_sat(c: ir::ColorSat) -> ColorSatSettings {
+    map_fields!(c => ColorSatSettings {
+        character, drive, boost, boost_db, bass_saver, lpf_hz, hpf_hz,
+        bass_db, mid_db, mid_hz, mid_q, treble_db, mix
+    })
+}
+
+pub fn spectral_morph(m: ir::SpectralMorph) -> SpectralMorphSettings {
+    map_fields!(m => SpectralMorphSettings { morph, amount, bank, tracking })
 }
 
 fn transient(t: ir::Transient) -> TransientSettings {
-    TransientSettings {
-        attack: t.attack,
-        sustain: t.sustain,
-        gain_db: t.gain_db,
-        clip: t.clip,
-    }
+    map_fields!(t => TransientSettings { attack, sustain, gain_db, clip })
 }
 
-/// A convolution playing `r`. Not real-time.
 pub fn convolver(r: &Response) -> Dsp {
-    wet(Box::new(Convolver::new(&r.left, &r.right)))
+    wet(DspUnit::Space(Space::convolver(Convolver::new(
+        &r.left, &r.right,
+    ))))
 }
 
-fn wet(processor: Box<dyn Wet>) -> Dsp {
-    Dsp::Wet(processor, vec![[0.0; 2]; MAX_SPAN as usize].into())
+fn wet(unit: DspUnit) -> Dsp {
+    Dsp::Wet(unit, vec![[0.0; 2]; MAX_SPAN as usize].into())
 }
 
-/// The plan's responses, then those scripts loaded ([`Engine::load_ir_sample`]).
 #[derive(Clone, Copy)]
 pub struct Responses<'a>(
     pub &'a [Option<Response>],
@@ -368,40 +463,28 @@ impl Responses<'_> {
     }
 }
 
-/// A response file's name as [`Plan::responses`] keys it (there in
-/// lowercase): without its folder and extension.
 pub fn stem(name: &str) -> &str {
     let file = name.rsplit(['/', '\\']).next().unwrap_or(name);
     file.rsplit_once('.').map_or(file, |(s, _)| s)
 }
 
-fn compressor(c: ir::Compressor) -> CompressorSettings {
-    CompressorSettings {
-        threshold_db: c.threshold_db,
-        ratio: c.ratio,
-        knee_db: c.knee_db,
-        attack_ms: c.attack_ms,
-        release_ms: c.release_ms,
+pub fn compressor(c: ir::Compressor) -> CompressorSettings {
+    let detector = map_enum!(c.detector, ir::Detector => Detector {
+        Input, Output, Trigger, Enhanced, Bus { auto_release },
+    });
+    map_fields!(c => CompressorSettings {
         makeup_db: c.makeup(),
-        link: c.link,
-        mix: c.mix,
-        detector: match c.detector {
-            ir::Detector::Input => Detector::Input,
-            ir::Detector::Output => Detector::Output,
-            ir::Detector::Trigger => Detector::Trigger,
-        },
-    }
+        detector: detector;
+        threshold_db, ratio, knee_db, attack_ms, release_ms, link, mix, sidechain_hz
+    })
 }
 
 fn limiter(l: ir::Limiter) -> LimiterSettings {
-    LimiterSettings {
-        input_db: l.input_db,
-        ceiling_db: l.ceiling_db,
-        release_ms: l.release_ms,
-    }
+    map_fields!(l => LimiterSettings {
+        input_db, ceiling_db, release_ms, knee_db, attack_ms, smooth_ms, slow, lookahead_ms, clip
+    })
 }
 
-/// LFO cycles per second at `tempo`.
 fn hz(rate: ir::Rate, tempo: f32) -> f32 {
     match rate {
         ir::Rate::Hz(hz) => hz,
@@ -410,222 +493,140 @@ fn hz(rate: ir::Rate, tempo: f32) -> f32 {
     }
 }
 
-fn delay(d: ir::Delay, tempo: f32) -> contra_dsp::delay::Settings {
-    contra_dsp::delay::Settings {
-        ms: match d.time {
-            ir::DelayTime::Ms(ms) => ms,
-            ir::DelayTime::Beats(beats) => beats * 60_000.0 / tempo.max(1.0),
-        }
-        .clamp(0.0, MAX_MS),
-        depth_ms: d.depth_ms,
-        second_head: d.second_head,
-        input: d.input,
-        feedback: d.feedback,
-        output: d.output,
-        damping_hz: d.damping_hz,
-        low_cut_hz: d.low_cut_hz,
-        steep_low_cut: d.steep_low_cut,
-        high_shelf: d
-            .high_shelf
-            .filter(|b| b.gain_db != 0.0)
-            .map(|b| contra_dsp::delay::Shelf {
-                hz: b.hz,
-                gain_db: b.gain_db,
-                slope: b.q,
-            }),
-        spread_ms: d.spread_ms,
-        lfo_hz: hz(d.rate, tempo),
-        phase: d.phase,
-    }
+fn shifter(s: ir::Shifter, tempo: f32) -> ShifterSettings {
+    let ms = delay_ms(s.time, tempo);
+    map_fields!(s => ShifterSettings { ms: [ms, ms * s.right]; speed, feedback, cross })
+}
+
+fn delay(d: &ir::Delay, tempo: f32) -> contra_dsp::delay::Settings {
+    map_fields!(d => contra_dsp::delay::Settings {
+        ms: delay_ms(d.time, tempo).clamp(0.0, MAX_MS),
+        body: d.body.clone(),
+        shape: d.shape.clone(),
+        high_shelf: d.high_shelf.filter(|b| b.gain_db != 0.0).map(|b| contra_dsp::delay::Shelf {
+            hz: b.hz,
+            gain_db: b.gain_db,
+            slope: b.q,
+        }),
+        lfo_hz: hz(d.rate, tempo);
+        depth_ms, second_head, input, feedback, output, damping_hz, low_cut_hz, steep_low_cut,
+        triangle_s, noise, spread_ms, phase, direct
+    })
 }
 
 fn notches(n: ir::Notches, tempo: f32) -> NotchSettings {
-    NotchSettings {
-        stages: n.stages,
-        hz: n.hz,
-        octaves: n.octaves,
-        spread: n.spread,
-        spread_swing: n.spread_swing,
-        spread_limit: n.spread_limit,
-        feedback: n.feedback,
-        loop_width: n.loop_width,
-        loop_top: n.loop_top,
+    map_fields!(n => NotchSettings {
         lfo_hz: hz(n.rate, tempo),
-        rounding: n.rounding,
-        depth: n.depth,
-        warp: n.warp,
-        phase: n.phase,
-        sign: match n.polarity {
-            ir::Polarity::Normal => 1.0,
-            ir::Polarity::Inverted => -1.0,
-        },
-        mix: n.mix,
-        low_cut_hz: n.low_cut_hz,
-        internal_hz: n.internal_hz,
-    }
+        sign: if n.polarity == ir::Polarity::Normal { 1.0 } else { -1.0 };
+        stages, hz, octaves, spread, spread_swing, spread_limit, feedback, loop_width, loop_top,
+        rounding, depth, warp, phase, mix, low_cut_hz, internal_hz
+    })
 }
 
 fn comb_bank(c: ir::CombBank, tempo: f32) -> CombSettings {
     use contra_dsp::delay::ScanShape;
     let blend = |on: bool| if on { 1.0 } else { 0.0 };
-    CombSettings {
-        root_hz: c.root_hz,
-        ratio: c.ratio,
-        detune: c.detune,
-        feedback: c.feedback,
-        voices: c.voices,
-        damping: c.damping,
-        depth: c.depth,
+    map_fields!(c => CombSettings {
         lfo_hz: hz(c.rate, tempo),
-        offset: c.offset,
-        polarity: match c.polarity {
-            ir::Polarity::Normal => 1.0,
-            ir::Polarity::Inverted => -1.0,
-        },
+        polarity: if c.polarity == ir::Polarity::Normal { 1.0 } else { -1.0 },
         thru_zero: blend(c.mode == ir::CombMode::ThruZero),
         scan: blend(c.mode == ir::CombMode::Scan),
-        scan_depth: c.scan_depth,
-        scan_shape: match c.scan_shape {
-            ir::ScanShape::Triangle => ScanShape::Triangle,
-            ir::ScanShape::SawUp => ScanShape::SawUp,
-            ir::ScanShape::SawDown => ScanShape::SawDown,
-        },
-        width: c.width,
-        mix: c.mix,
-    }
+        scan_shape: map_enum!(c.scan_shape, ir::ScanShape => ScanShape { Triangle, SawUp, SawDown });
+        root_hz, ratio, detune, feedback, voices, damping, depth, offset, scan_depth, width, mix
+    })
 }
 
 fn phaser(p: ir::Phaser, tempo: f32) -> PhaserSettings {
-    PhaserSettings {
-        stages: p.stages,
-        triangle: p.triangle,
-        hz: p.hz,
-        spread_hz: p.spread_hz,
-        exponent: p.exponent,
-        feedback: p.feedback,
-        lfo_hz: hz(p.rate, tempo),
-        phase: p.phase,
-    }
+    map_fields!(p => PhaserSettings {
+        lfo_hz: hz(p.rate, tempo);
+        stages, triangle, hz, spread_hz, exponent, feedback, phase
+    })
 }
 
 fn cascade(c: ir::Cascade) -> CascadeSettings {
-    let stage = |s: ir::CascadeStage| CascadeStage {
-        q: s.q,
-        limit: s.limit,
-        peak: s.peak,
-        morph: s.morph,
-        wet: s.wet,
-    };
-    CascadeSettings {
-        hz: c.hz,
-        shifts: c.shifts,
-        stages: c.stages.map(stage),
-        gain: c.gain,
-    }
+    let stage = |s: ir::CascadeStage| map_fields!(s => CascadeStage { q, limit, peak, morph, wet });
+    map_fields!(c => CascadeSettings { stages: c.stages.map(stage); hz, shifts, gain })
 }
 
-fn settings(r: ir::Reverb) -> Settings {
-    Settings {
-        seconds: r.seconds,
-        size: r.size,
-        damping: r.damping,
-        diffusion: r.diffusion,
-        predelay_ms: r.predelay_ms,
-        high_cut_hz: r.high_cut_hz,
-        low_shelf_db: r.low_shelf_db,
-        stereo: r.stereo,
-        modulation_ms: r.modulation_ms,
-        modulation_hz: r.modulation_hz,
-    }
+fn settings(r: &ir::Reverb) -> Settings {
+    map_fields!(r => Settings {
+        seconds, size, damping, diffusion, predelay_ms, high_cut_hz, low_shelf_db, stereo,
+        modulation_ms, modulation_hz
+    })
 }
 
 /// The processor slot `slot` runs. Not real-time.
-pub fn processor(slot: Option<ir::Effect>, rate: u32, impulses: &Responses<'_>) -> Dsp {
-    match slot.map(|e| e.kind) {
-        // Retuned from its slot each span: a route or a script may move any
-        // band, and one saved flat (no stages) may be raised later.
-        Some(ir::EffectKind::Eq(bells)) => Dsp::Bells(Box::new(filters::VoiceEq::new(bells, rate))),
-        Some(ir::EffectKind::Filter(f)) => {
-            let mut svf = Svf::new(filters::shape(&f));
-            svf.set_cutoff(f.hz, rate);
-            // A script may switch it to any ladder on the audio thread.
-            svf.keep_spare();
-            Dsp::Filter(Box::new(svf))
-        }
-        // Built even while bypassed: a script may enable it later.
-        Some(ir::EffectKind::Formant(_)) => {
-            let live = slot.map(|e| ir::Effect { bypass: false, ..e });
-            let sections = filters::sections(&[live]);
-            Dsp::Eq(filters::stages(&sections, rate))
-        }
-        Some(ir::EffectKind::Convolution { impulse }) => match impulses.get(usize::from(impulse)) {
-            Some(r) => convolver(r),
-            None => Dsp::None,
-        },
-        Some(ir::EffectKind::Reverb(r)) => match r.network {
-            Some(ir::Network::Lines(law)) => wet(Box::new(Network::new(law, settings(r), rate))),
-            Some(ir::Network::Combs(law)) => wet(Box::new(Combs::new(law, settings(r), rate))),
-            Some(ir::Network::Hadamard(law)) => {
-                wet(Box::new(Hadamard::new(law, settings(r), rate)))
+pub fn processor(slot: Option<&ir::Effect>, rate: u32, impulses: &Responses<'_>) -> Dsp {
+    use ir::EffectKind as K;
+    macro_rules! make_wet {
+        (
+            plain: [ $($Vp:ident => $fp:ident),* $(,)? ]
+            tempo: [ $($Vt:ident => $ft:ident),* $(,)? ]
+            drive: [ $($Vd:ident => $fd:ident),* $(,)? ]
+        ) => {
+            match slot.map(|e| &e.kind) {
+                Some(K::Eq(bells)) => Dsp::Bells(Box::new(filters::VoiceEq::new(*bells, rate))),
+                Some(K::EqPass { bands, hp_hz, lp_hz }) => {
+                    Dsp::Bells(Box::new(filters::VoiceEq::with_pass(*bands, *hp_hz, *lp_hz, rate)))
+                }
+                Some(K::Filter(f)) => {
+                    let mut svf = Svf::new(filters::shape(f));
+                    svf.set_cutoff(f.hz, rate);
+                    svf.keep_spare();
+                    Dsp::Filter(Box::new(svf))
+                }
+                Some(K::Formant(_)) => {
+                    let live = slot.map(|e| ir::Effect { bypass: false, ..e.clone() });
+                    Dsp::Eq(filters::stages(&filters::sections(&[live]), rate))
+                }
+                Some(K::Convolution { impulse }) => impulses.get(usize::from(*impulse)).map_or(Dsp::None, convolver),
+                Some(K::Reverb(r)) => wet(DspUnit::Space(match &r.network {
+                    Some(ir::Network::Lines(law)) => Space::network(law, settings(r), rate),
+                    Some(ir::Network::Combs(law)) => Space::combs(law, settings(r), rate),
+                    Some(ir::Network::Hadamard(law)) => Space::hadamard(*law, settings(r), rate),
+                    Some(ir::Network::Plate) => Space::plate(settings(r), rate),
+                    None => Space::fdn(settings(r), rate),
+                })),
+                Some(K::Compressor(c)) => wet(DspUnit::Dynamics(Dynamics::Compressor(Box::new(Compressor::new(compressor(*c), rate)), rate))),
+                Some(K::Limiter(l)) => wet(DspUnit::Dynamics(Dynamics::Limiter(Box::new(Limiter::new(limiter(*l), rate)), rate))),
+                Some(K::Transient(t)) => wet(DspUnit::Dynamics(Dynamics::Transient(Box::new(Transient::new(transient(*t), rate))))),
+                Some(K::Delay(d)) => {
+                    let max_ms = match d.time { ir::DelayTime::Ms(ms) if d.depth_ms > 0.0 => ms, _ => MAX_MS };
+                    wet(DspUnit::ModDelay(Box::new(ModDelay::new(delay(d, 120.0), rate, max_ms))))
+                }
+                Some(K::Ensemble(e)) => wet(DspUnit::Ensemble(Box::new(Ensemble::new(e, rate)))),
+                Some(K::CombBank(c)) => wet(DspUnit::CombBank(Box::new(CombBank::new(comb_bank(*c, 120.0), rate, c.lowest_hz)))),
+                Some(K::DualDelay(d)) => wet(DspUnit::DualDelay(Box::new(DualDelay::new(dual_delay(*d, 120.0), rate, DUAL_MAX_MS)))),
+                Some(K::Clocked(c)) => {
+                    let shape = map_enum!(c.shape, ir::ClockedShape => ClockedShape { Allpass, VowelLow, VowelHigh });
+                    wet(DspUnit::Clocked(Box::new(Clocked::new(shape, [c.cutoff, c.resonance], rate))))
+                }
+                Some(K::Shaper(s)) => wet(DspUnit::Drive(Drive::Shaper(Box::new(shaper(s, rate)), rate))),
+                Some(K::Strip(s)) => wet(DspUnit::Strip(Box::new(Compressor::new(compressor(s.compressor), rate)), Box::new(shaper(&s.shaper, rate)), rate)),
+                Some(K::Overdrive(o)) => wet(DspUnit::Drive(Drive::Overdrive(Box::new(Overdrive::new(voicing(o), rate)), rate))),
+                Some(K::Crush(c)) => wet(DspUnit::Drive(Drive::Crush(Box::new(Crush::new(reduction(*c, rate), 1)), rate))),
+                Some(K::Clipper(c)) => wet(DspUnit::Drive(Drive::Clipper(Box::new(Clipper::new(
+                    map_fields!(c => Circuit { drive, limit, tone_hz, coupling_hz, saturation, slope, asymmetry, dc_hz }),
+                    rate,
+                ))))),
+                Some(K::RingMod(r)) => wet(DspUnit::Ring(Box::new(Ring::new(ring(*r, 120.0), rate)), rate)),
+                $( Some(K::$Vp(x)) => wet(DspUnit::$Vp(Box::new($Vp::new($fp(*x), rate)))), )*
+                $( Some(K::$Vt(x)) => wet(DspUnit::$Vt(Box::new($Vt::new($ft(*x, 120.0), rate)))), )*
+                $( Some(K::$Vd(x)) => wet(DspUnit::Drive(Drive::$Vd(Box::new($Vd::new($fd(*x), rate))))), )*
+                _ => Dsp::None,
             }
-            None => wet(Box::new(Fdn::new(settings(r), rate))),
-        },
-        Some(ir::EffectKind::Compressor(c)) => {
-            wet(Box::new(Rated(Compressor::new(compressor(c), rate), rate)))
-        }
-        Some(ir::EffectKind::Limiter(l)) => {
-            wet(Box::new(Rated(Limiter::new(limiter(l), rate), rate)))
-        }
-        // ponytail: an echo gets the longest line, so a script or a
-        // tempo can lengthen it; a swept line only what it needs.
-        Some(ir::EffectKind::Delay(d)) => {
-            let max_ms = match d.time {
-                ir::DelayTime::Ms(ms) if d.depth_ms > 0.0 => ms,
-                _ => MAX_MS,
-            };
-            wet(Box::new(ModDelay::new(delay(d, 120.0), rate, max_ms)))
-        }
-        Some(ir::EffectKind::Phaser(p)) => wet(Box::new(Phaser::new(phaser(p, 120.0), rate))),
-        Some(ir::EffectKind::Notches(n)) => wet(Box::new(Notches::new(notches(n, 120.0), rate))),
-        Some(ir::EffectKind::Ensemble(e)) => wet(Box::new(crate::ensemble::Ensemble::new(e, rate))),
-        Some(ir::EffectKind::CombBank(c)) => wet(Box::new(CombBank::new(
-            comb_bank(c, 120.0),
-            rate,
-            c.lowest_hz,
-        ))),
-        Some(ir::EffectKind::Cascade(c)) => wet(Box::new(Cascade::new(cascade(c), rate))),
-        Some(ir::EffectKind::Clocked(c)) => {
-            let shape = match c.shape {
-                ir::ClockedShape::Allpass => ClockedShape::Allpass,
-                ir::ClockedShape::VowelLow => ClockedShape::VowelLow,
-                ir::ClockedShape::VowelHigh => ClockedShape::VowelHigh,
-            };
-            wet(Box::new(Clocked::new(shape, [c.cutoff, c.resonance], rate)))
-        }
-        // Drive effects run in any rack: on one voice in a group rack, on
-        // the sum in a bus or instrument rack.
-        Some(ir::EffectKind::Shaper(s)) => wet(Box::new(Rated(shaper(s, rate), rate))),
-        Some(ir::EffectKind::Overdrive(o)) => {
-            wet(Box::new(Rated(Overdrive::new(voicing(o), rate), rate)))
-        }
-        Some(ir::EffectKind::Crush(c)) => {
-            wet(Box::new(Rated(Crush::new(reduction(c, rate), 1), rate)))
-        }
-        Some(ir::EffectKind::Clipper(c)) => wet(Box::new(Clipper::new(
-            Circuit {
-                drive: c.drive,
-                limit: c.limit,
-                tone_hz: c.tone_hz,
-                coupling_hz: c.coupling_hz,
-                saturation: c.saturation,
-                slope: c.slope,
-                asymmetry: c.asymmetry,
-                dc_hz: c.dc_hz,
-            },
-            rate,
-        ))),
-        Some(ir::EffectKind::Transient(t)) => wet(Box::new(Transient::new(transient(t), rate))),
-        _ => Dsp::None,
+        };
+    }
+    make_wet! {
+        plain: [
+            Scanner => scanner, Cascade => cascade, Rotary => rotary, ReverseGrain => reverse_grain,
+            StereoDetune => stereo_detune, Wah => wah, SpectralMorph => spectral_morph,
+        ]
+        tempo: [
+            Shifter => shifter, Phaser => phaser, Notches => notches, Gater => gater,
+            BeatMasher => beat_masher, BeatSlicer => beat_slicer, TransposeStretch => transpose_stretch,
+        ]
+        drive: [ AmpStack => amp_stack, Cabinet => cabinet, ColorSat => color_sat ]
     }
 }
 
@@ -640,48 +641,43 @@ pub fn apply(m: Gain, io: &mut [[f32; 2]]) {
     }
 }
 
-/// The waveshaper for `s` at `rate`, in a group rack or a bus rack.
-pub fn shaper(s: ir::Shaper, rate: u32) -> Shaper {
-    Shaper::new(curve(s.curve), tone(s), rate)
+pub fn shaper(s: &ir::Shaper, rate: u32) -> Shaper {
+    Shaper::new(curve(&s.curve), tone(s), rate)
 }
 
-/// The filters around `s`'s curve.
-pub fn tone(s: ir::Shaper) -> drive::Tone {
-    drive::Tone {
-        pre_lowpass_hz: s.pre_lowpass_hz,
-        lowpass_hz: s.lowpass_hz,
-        highpass_hz: s.highpass_hz,
-        sections: s.sections,
-    }
+pub fn tone(s: &ir::Shaper) -> drive::Tone {
+    map_fields!(s => drive::Tone { pre_lowpass_hz, lowpass_hz, highpass_hz, sections })
 }
 
-pub fn curve(c: ir::DriveCurve) -> drive::Curve {
+pub fn curve(c: &ir::DriveCurve) -> drive::Curve {
     match c {
-        ir::DriveCurve::Soft(x) => drive::Curve::Soft(x),
-        ir::DriveCurve::Tube(x) => drive::Curve::Tube(x),
-        ir::DriveCurve::Power(x) => drive::Curve::Power(x),
-        ir::DriveCurve::Sine(x) => drive::Curve::Sine(x),
-        ir::DriveCurve::Fold(x) => drive::Curve::Fold(x),
-        ir::DriveCurve::Tanh(x) => drive::Curve::Tanh(x),
-        ir::DriveCurve::Atan(x) => drive::Curve::Atan(x),
-        ir::DriveCurve::Saturate(x) => drive::Curve::Saturate(x),
-        ir::DriveCurve::Table { drive, points } => drive::Curve::Table { drive, points },
+        ir::DriveCurve::Soft(x) => drive::Curve::Soft(*x),
+        ir::DriveCurve::Power(x) => drive::Curve::Power(*x),
+        ir::DriveCurve::Sine(x) => drive::Curve::Sine(*x),
+        ir::DriveCurve::Fold(x) => drive::Curve::Fold(*x),
+        ir::DriveCurve::Tanh(x) => drive::Curve::Tanh(*x),
+        ir::DriveCurve::Atan(x) => drive::Curve::Atan(*x),
+        ir::DriveCurve::Saturate(x) => drive::Curve::Saturate(*x),
+        ir::DriveCurve::Table { drive, points } => drive::Curve::Table {
+            drive: *drive,
+            points: points.clone(),
+        },
+        ir::DriveCurve::Blend { drive, rows, t } => drive::Curve::Blend {
+            drive: *drive,
+            rows: rows.clone(),
+            t: *t,
+        },
+        ir::DriveCurve::AsymBlend { rows, t } => drive::Curve::AsymBlend {
+            rows: rows.clone(),
+            t: *t,
+        },
     }
 }
 
-/// Multiband overdrive settings in DSP terms.
-pub fn voicing(o: ir::Overdrive) -> Voicing {
-    Voicing {
-        split_hz: o.split_hz,
-        smooth_hz: o.smooth_hz,
-        drive: o.drive,
-        mix: o.mix,
-        level: o.level,
-        curve: o.curve,
-    }
+pub fn voicing(o: &ir::Overdrive) -> Voicing {
+    map_fields!(o => Voicing { curve: o.curve.clone(); split_hz, smooth_hz, drive, mix, level })
 }
 
-/// Sample-and-bit reduction settings in DSP terms: sample hold, bits and noise.
 pub fn reduction(c: ir::Crush, rate: u32) -> Reduction {
     let hold = if c.rate < 1.0 {
         (1.0 / c.rate.max(1e-6)).min(rate as f32 / 50.0) + 1.0
@@ -693,6 +689,13 @@ pub fn reduction(c: ir::Crush, rate: u32) -> Reduction {
         bits: (c.bits < 16.0).then_some(c.bits.max(1.0)),
         noise: c.noise,
         noise_tone: c.noise_tone,
+        converter: c.converter.map(|v| {
+            map_fields!(v => Converter {
+                clock_hz, jitter, pre_hz, post_hz, highpass_hz, step, mu, midrise,
+                dither, drive_in, drive_out, soft, trim, wet, dry
+            })
+        }),
+        rate,
     }
 }
 
@@ -708,23 +711,24 @@ mod tests {
             drive: 4.0,
             mix: 1.0,
             level: 1.0,
-            curve: Box::leak(Box::new(std::array::from_fn(|i| (i as f32 - 128.0) / 64.0))),
+            curve: std::borrow::Cow::Owned((0..256).map(|i| (i as f32 - 128.0) / 64.0).collect()),
         };
         let c = ir::Crush {
             rate: 0.25,
             bits: 8.0,
             noise: 0.0,
             noise_tone: 0.0,
+            converter: None,
         };
         for kind in [ir::EffectKind::Overdrive(o), ir::EffectKind::Crush(c)] {
             let slot = ir::Effect {
-                kind,
+                kind: kind.clone(),
                 bypass: false,
                 output: 1.0,
                 dry: 0.0,
             };
-            let Dsp::Wet(mut unit, _) = processor(Some(slot), 48_000, &Responses(&[], &[])) else {
-                panic!("{kind:?} has no bus processor");
+            let Dsp::Wet(mut unit, _) = processor(Some(&slot), 48_000, &Responses(&[], &[])) else {
+                panic!("{:?} has no bus processor", slot.kind);
             };
             let mut io: Vec<[f32; 2]> = (0..256)
                 .map(|n| [(n as f32 * 0.05).sin() * 0.8; 2])

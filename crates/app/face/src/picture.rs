@@ -1,7 +1,9 @@
 //! Library pictures. Kontakt's: `Resources/pictures/<name>.png` and the
-//! `.txt` beside it that says how the image animates and stretches.
+//! `.txt` beside it that says how the image animates and stretches. A UVI
+//! script's: a path from its folder inside the program's bank.
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
 
 use contra_format_kontakt::Resources;
 use contra_ui_model as ui;
@@ -9,19 +11,56 @@ use contra_ui_model as ui;
 /// A library's resource files, read by tree asset path.
 pub enum Library {
     Kontakt(Resources),
+    Uvi(Box<contra_format_uvi::Resources>),
+    Toontrack(PathBuf),
 }
 
 impl Library {
     /// The library the instrument at `path` belongs to.
     #[must_use]
     pub fn open(path: &Path) -> Self {
-        Self::Kontakt(Resources::open(path))
+        if contra_format_uvi::is_uvi(path) {
+            Self::Uvi(Box::new(contra_format_uvi::Resources::open(path)))
+        } else if contra_format_toontrack::format::is_preset(path) {
+            let dir = contra_format_toontrack::format::inspect_kit(
+                path,
+                &contra_format_toontrack::format::library_roots(),
+                &BTreeMap::new(),
+            )
+            .map(|v| v.library_dir)
+            .unwrap_or_else(|_| {
+                path.parent()
+                    .and_then(Path::parent)
+                    .unwrap_or(path)
+                    .to_path_buf()
+            });
+            Self::Toontrack(dir)
+        } else if contra_format_toontrack::library::is_library(path) {
+            Self::Toontrack(path.to_path_buf())
+        } else {
+            Self::Kontakt(Resources::open(path))
+        }
     }
 
     /// The bytes of the file at a tree asset path.
     pub fn read(&mut self, path: &str) -> Option<Vec<u8>> {
         match self {
             Self::Kontakt(r) => r.read(path.strip_prefix("Resources/").unwrap_or(path)),
+            Self::Uvi(r) => r.read(path),
+            Self::Toontrack(dir) => {
+                let rel = Path::new(path);
+                if rel.is_absolute()
+                    || rel.components().any(|c| {
+                        matches!(
+                            c,
+                            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                        )
+                    })
+                {
+                    return None;
+                }
+                std::fs::read(dir.join(rel)).ok()
+            }
         }
     }
 

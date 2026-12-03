@@ -153,6 +153,28 @@ impl WindowHandle {
         }
     }
 
+    pub fn set_title(&self, title: &str) -> Result<()> {
+        if !self.state.is_alive.get() {
+            return Ok(());
+        }
+        match self.hwnd.get() {
+            Some(hwnd) => {
+                let wide = HSTRING::from(title);
+                // SAFETY: `hwnd` is live on this owning thread and `wide` is NUL-terminated UTF-16.
+                unsafe {
+                    SetWindowTextW(hwnd.as_raw(), wide.as_ptr());
+                }
+            }
+            None => {
+                if let Some(mut init) = self.init.take() {
+                    init.settings.title = title.to_owned();
+                    self.init.set(Some(init));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn suggest_scale_factor(&self, scale_factor: f64) -> Result<()> {
         if !self.state.is_alive.get() {
             return Ok(());
@@ -774,6 +796,40 @@ impl WindowImpl for BaseviewWindow {
     }
 }
 
+impl BaseviewWindow {
+    pub(super) fn captures_key(&self, wparam: WPARAM, lparam: LPARAM) -> bool {
+        let key = self.window_state.keyboard_state.borrow().key_down(wparam, lparam);
+        self.handler.with(|handler| handler.captures_key(&key)).unwrap_or(false)
+    }
+
+    pub(super) unsafe fn offer_keyboard_message(
+        &self, window: HWnd, msg: u32, wparam: WPARAM, lparam: LPARAM, reservation: Option<bool>,
+    ) -> bool {
+        if let Some(captured) = reservation {
+            let key = self.window_state.keyboard_state.borrow().key_down(wparam, lparam);
+            self.handle_event(Event::KeyboardCapture { key, captured });
+        }
+        let event = self.window_state.keyboard_state.borrow_mut().process_message(
+            window.as_raw(),
+            msg,
+            wparam,
+            lparam,
+        );
+        let captured = if let Some(mut event) = event {
+            if self.window_state.ime.composing.get()
+                && matches!(event.key, keyboard_types::Key::Character(_))
+            {
+                event.key = keyboard_types::Key::Named(keyboard_types::NamedKey::Process);
+            }
+            self.handle_event(Event::Keyboard(event)) == EventStatus::Captured
+        } else {
+            false
+        };
+        self.finish_close(window);
+        captured
+    }
+}
+
 /// Our custom `wnd_proc` handler. If the result contains a value, then this is returned after
 /// handling any deferred tasks. otherwise the default window procedure is invoked.
 unsafe fn wnd_proc_inner(
@@ -1020,21 +1076,7 @@ unsafe fn wnd_proc_inner(
         WM_IME_CHAR => Some(0),
         WM_CHAR | WM_SYSCHAR | WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP
         | WM_INPUTLANGCHANGE => {
-            let opt_event = window_state.keyboard_state.borrow_mut().process_message(
-                window.as_raw(),
-                msg,
-                wparam,
-                lparam,
-            );
-
-            if let Some(mut event) = opt_event {
-                if window_state.ime.composing.get()
-                    && matches!(event.key, keyboard_types::Key::Character(_))
-                {
-                    event.key = keyboard_types::Key::Named(keyboard_types::NamedKey::Process);
-                }
-                window_bv.handle_event(Event::Keyboard(event));
-            }
+            window_bv.offer_keyboard_message(window, msg, wparam, lparam, None);
 
             if msg != WM_SYSKEYDOWN {
                 Some(0)

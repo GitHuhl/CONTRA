@@ -55,6 +55,8 @@ use std::time::{Duration, Instant};
 
 use crossbeam_queue::ArrayQueue;
 
+use crate::info::HostIdentity;
+use crate::main_thread::ProcessWaker;
 use crate::snapshot::SnapshotPublisher;
 
 /// Preallocated inbound-queue capacity per instance. Mirrors
@@ -478,8 +480,19 @@ fn start_pool(pin_module: bool) -> bool {
 /// never wake into unmapped code after host teardown. Hot logic generations
 /// do not use this: their loader closes every lane, stops and joins their
 /// workers, and separately retains the mapping for editor/vtable safety.
+/// Pin this module for a process-lifetime shared worker set (the global
+/// [`crate::rt_pool::RtWorkerPool`]).
+pub(crate) fn pin_module_for_shared_workers() {
+    pin_current_module();
+}
+
 #[cfg(all(unix, not(miri)))]
 fn pin_current_module() {
+    let _ = try_pin_current_module();
+}
+
+#[cfg(all(unix, not(miri)))]
+fn try_pin_current_module() -> bool {
     // Field names mirror the platform's `Dl_info`; only `dli_fname` is
     // read, the rest are here for correct C layout (`dladdr` writes all).
     #[repr(C)]
@@ -494,26 +507,60 @@ fn pin_current_module() {
         fn dladdr(addr: *const c_void, info: *mut DlInfo) -> c_int;
         fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
     }
-    // RTLD_NOLOAD | RTLD_NODELETE: re-reference the already-loaded object
-    // and mark it non-deletable. The flag values differ between glibc and
-    // Darwin.
+    // Re-reference the mapped object (NOLOAD) and mark it non-deletable
+    // (NODELETE). Linux also requires a binding mode (NOW).
     #[cfg(target_os = "linux")]
-    const FLAGS: c_int = 0x0004 | 0x1000;
+    const FLAGS: c_int = 0x0002 | 0x0004 | 0x1000;
     #[cfg(not(target_os = "linux"))]
     const FLAGS: c_int = 0x0010 | 0x0080;
 
-    // SAFETY: `dladdr` reads the address of a live function in this module
-    // and fills `info` with loader-owned strings valid for the immediate
-    // `dlopen`. NOLOAD only re-references the already-mapped object; the
-    // returned handle is intentionally leaked so NODELETE persists.
-    unsafe {
-        let mut info: DlInfo = core::mem::zeroed();
-        if dladdr(pin_current_module as *const c_void, &raw mut info) != 0
-            && !info.dli_fname.is_null()
-        {
-            let _ = dlopen(info.dli_fname, FLAGS);
-        }
+    let mut info = std::mem::MaybeUninit::<DlInfo>::uninit();
+    // SAFETY: `dladdr` reads the address of a live function in this
+    // module and writes loader-owned strings to the out parameter.
+    if unsafe { dladdr(try_pin_current_module as *const c_void, info.as_mut_ptr()) } == 0 {
+        return false;
     }
+    // SAFETY: successful dladdr initialized info; dli_fname is valid for
+    // the immediate dlopen. NOLOAD re-references the already-mapped object.
+    let info = unsafe { info.assume_init() };
+    if info.dli_fname.is_null() {
+        return false;
+    }
+    // SAFETY: dli_fname is a live C string returned by dladdr. Leak the
+    // reference so the module stays pinned.
+    if !unsafe { dlopen(info.dli_fname, FLAGS) }.is_null() {
+        return true;
+    }
+    // dlopen refuses PIE executables, which cannot be unloaded anyway.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        // SAFETY: dladdr returned a non-null, loader-owned C string.
+        let image = unsafe { std::ffi::CStr::from_ptr(info.dli_fname) };
+        std::env::current_exe()
+            .and_then(std::fs::canonicalize)
+            .is_ok_and(|exe| {
+                std::fs::canonicalize(std::ffi::OsStr::from_bytes(image.to_bytes()))
+                    .is_ok_and(|path| path == exe)
+            })
+    }
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+/// Keep the Linux plugin image mapped while an independent worker may outlive
+/// the instance. Callers must not detach work if pinning fails.
+#[cfg(all(target_os = "linux", not(miri)))]
+#[doc(hidden)]
+pub fn pin_linux_image_for_detached_work() -> bool {
+    static PINNED: OnceLock<bool> = OnceLock::new();
+    *PINNED.get_or_init(try_pin_current_module)
+}
+
+#[cfg(all(target_os = "linux", miri))]
+#[doc(hidden)]
+pub fn pin_linux_image_for_detached_work() -> bool {
+    false
 }
 
 #[cfg(all(windows, not(miri)))]
@@ -1304,13 +1351,54 @@ impl TaskSpawnerBundle {
 /// work before the first block. Concrete (not generic over the task
 /// type) because `init`'s signature lives on the leaf trait; recover the
 /// typed spawner with [`Self::tasks`]. Params arrive as the separate
-/// `init` argument.
+/// `init` argument. Cheap to clone (a few `Arc`s).
+#[derive(Clone, Default)]
 pub struct InitContext {
     tasks: Option<AnyTaskSpawner>,
     /// Handle for the off-thread snapshot lane (large state save), when
     /// the shell wired one. `None` in `--shell` hot-reload builds, where the
     /// off-thread snapshot path is not threaded across the dylib boundary.
     snapshot: Option<SnapshotPublisher>,
+    instance: Option<InstanceContext>,
+}
+
+/// What a format wrapper knows about the host when it instantiates a
+/// plugin. Handed to `PluginExport::create_for` and from there into the
+/// [`InitContext`] the plugin's `init` receives. Cheap to clone.
+#[derive(Clone, Debug)]
+pub struct InstanceContext {
+    host: HostIdentity,
+    process_waker: Option<ProcessWaker>,
+}
+
+impl InstanceContext {
+    /// A context for a plugin instantiated by `host`.
+    #[must_use]
+    pub fn new(host: HostIdentity) -> Self {
+        Self {
+            host,
+            process_waker: None,
+        }
+    }
+
+    /// Attach the wrapper's process waker (CLAP).
+    #[must_use]
+    pub fn with_process_waker(mut self, waker: ProcessWaker) -> Self {
+        self.process_waker = Some(waker);
+        self
+    }
+
+    /// The instantiating wrapper and host application.
+    #[must_use]
+    pub fn host(&self) -> &HostIdentity {
+        &self.host
+    }
+
+    /// The wrapper's process waker, if the format has one.
+    #[must_use]
+    pub fn process_waker(&self) -> Option<&ProcessWaker> {
+        self.process_waker.as_ref()
+    }
 }
 
 impl InitContext {
@@ -1319,6 +1407,24 @@ impl InitContext {
         Self {
             tasks,
             snapshot: None,
+            instance: None,
+        }
+    }
+
+    /// Attach the instantiating wrapper's context (see [`InstanceContext`]).
+    /// `None` leaves [`Self::host`] and [`Self::process_waker`] empty.
+    #[must_use]
+    pub fn with_instance(mut self, instance: Option<InstanceContext>) -> Self {
+        self.instance = instance;
+        self
+    }
+
+    /// Replace the host identity with the one a later activation reported
+    /// (a VST3 host may name itself only at `IComponent::initialize`).
+    pub fn set_host(&mut self, host: HostIdentity) {
+        match &mut self.instance {
+            Some(instance) => instance.host = host,
+            None => self.instance = Some(InstanceContext::new(host)),
         }
     }
 
@@ -1343,6 +1449,27 @@ impl InitContext {
     #[must_use]
     pub fn snapshot_publisher(&self) -> Option<SnapshotPublisher> {
         self.snapshot.clone()
+    }
+
+    /// The format wrapper and host application that instantiated this
+    /// plugin. Set through every wrapper and both shells (static and
+    /// hot-reload); `None` only for a context built outside a wrapper
+    /// (tests, offline drivers). VST3 learns the host name at `init` only
+    /// when the factory received a host context; the name from
+    /// `IComponent::initialize` arrives in
+    /// [`crate::plugin::PreparationConfig::host`].
+    #[must_use]
+    pub fn host(&self) -> Option<&HostIdentity> {
+        self.instance.as_ref().map(InstanceContext::host)
+    }
+
+    /// Handle that asks the host to resume processing a sleeping instance
+    /// (CLAP `request_process`). `None` where the format has no such
+    /// request: those hosts keep calling `process`. Call it after `init`
+    /// returns, e.g. from a background task that queued audio-thread work.
+    #[must_use]
+    pub fn process_waker(&self) -> Option<ProcessWaker> {
+        self.instance.as_ref().and_then(|i| i.process_waker.clone())
     }
 }
 
@@ -1370,6 +1497,36 @@ mod tests {
         assert_eq!(slot.read(), Some(vec![1, 2, 3]));
         // No snapshot wired (the `--shell` / no-slot case) yields None.
         assert!(InitContext::new(None).snapshot_publisher().is_none());
+    }
+
+    #[test]
+    fn init_context_carries_explicit_instance_context() {
+        use crate::info::HostFormat;
+        let woke = Arc::new(AtomicU32::new(0));
+        let waker = ProcessWaker::new({
+            let woke = Arc::clone(&woke);
+            move || {
+                woke.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let host = HostIdentity::new(HostFormat::Clap)
+            .with_name("Host")
+            .with_version("2.0");
+        let mut cx = InitContext::new(None).with_instance(Some(
+            InstanceContext::new(host.clone()).with_process_waker(waker),
+        ));
+        assert_eq!(cx.host(), Some(&host));
+        cx.process_waker().expect("waker").wake();
+        assert_eq!(woke.load(Ordering::Relaxed), 1);
+        // A later activation can rename the host; the waker stays.
+        let renamed = HostIdentity::new(HostFormat::Clap).with_name("Later");
+        cx.set_host(renamed.clone());
+        assert_eq!(cx.host(), Some(&renamed));
+        assert!(cx.process_waker().is_some());
+        // No implicit inheritance: a fresh context is empty.
+        let bare = InitContext::new(None);
+        assert!(bare.host().is_none());
+        assert!(bare.process_waker().is_none());
     }
 
     fn wait_until(deadline: Duration, mut done: impl FnMut() -> bool) -> bool {
@@ -1573,7 +1730,8 @@ mod tests {
 
         // First task is picked up and blocks a worker; fill the rest.
         let mut rejected = 0u32;
-        for n in 0..(TASK_QUEUE_PREALLOC as u32 + 64) {
+        let attempts = TASK_QUEUE_PREALLOC as u32 + if cfg!(miri) { 4 } else { 64 };
+        for n in 0..attempts {
             if spawner.try_spawn(n).is_err() {
                 rejected += 1;
             }
@@ -1606,10 +1764,15 @@ mod tests {
         let spawner = TaskSpawner::<u32>::new(move |n| {
             l.store(n, Ordering::Relaxed);
         });
-        for n in 0..(TASK_QUEUE_PREALLOC as u32 * 4) {
+        let count = if cfg!(miri) {
+            32
+        } else {
+            TASK_QUEUE_PREALLOC as u32 * 4
+        };
+        for n in 0..count {
             spawner.spawn_coalescing(n); // never panics, never blocks
         }
-        let target = TASK_QUEUE_PREALLOC as u32 * 4 - 1;
+        let target = count - 1;
         assert!(
             wait_until(Duration::from_secs(2), || last.load(Ordering::Relaxed)
                 == target),
@@ -1621,7 +1784,7 @@ mod tests {
     fn serialized_runs_one_at_a_time_and_drops_nothing() {
         // One-slot mode: the handler must never run concurrently with
         // itself for this instance, and every FIFO task must still run.
-        const N: u32 = 64;
+        const N: u32 = if cfg!(miri) { 8 } else { 64 };
         warm_pool(); // never lazy; Miri runs tests one at a time
         let in_flight = Arc::new(AtomicU32::new(0));
         let peak = Arc::new(AtomicU32::new(0));
@@ -1673,13 +1836,14 @@ mod tests {
         // the burst collapses in the slot rather than racing a worker.
         // Then drain once and confirm the whole burst ran a single time,
         // as the newest target.
-        for n in 1..=1000 {
+        let count = if cfg!(miri) { 32 } else { 1000 };
+        for n in 1..=count {
             let _ = spawner.sink.coalesced.force_push(n);
         }
         spawner.sink.drain();
 
         assert_eq!(runs.load(Ordering::Relaxed), 1, "the burst ran once");
-        assert_eq!(last.load(Ordering::Relaxed), 1000, "and it was the newest");
+        assert_eq!(last.load(Ordering::Relaxed), count, "and it was the newest");
     }
 }
 

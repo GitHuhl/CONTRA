@@ -194,6 +194,13 @@ impl Window {
         Ok(())
     }
 
+    /// Updates the title of a detached top-level window.
+    #[inline]
+    pub fn set_title(&self, title: &str) -> Result<(), Error> {
+        self.inner.set_title(title)?;
+        Ok(())
+    }
+
     /// Suggests a fallback scale factor, if Baseview couldn't get one from the platform.
     ///
     /// If the platform does already provide an accurate scaling factor, this doesn't do anything.
@@ -346,7 +353,8 @@ impl Window {
     }
 }
 
-/// An X11-only controller that can move between host threads.
+/// A Linux window controller that can move between host threads: an X11
+/// worker, or a native Wayland toplevel with [`WindowSettings::with_wayland`].
 ///
 /// Native state, the handler, and [`WindowContext`] remain on the X11 worker.
 /// Construction cannot attach non-Send [`host::HostCallbacks`]. This type is
@@ -362,7 +370,7 @@ pub struct ThreadedWindow {
 
 #[cfg(target_os = "linux")]
 impl ThreadedWindow {
-    /// Creates a hidden X11 window without main-thread host callbacks.
+    /// Creates a hidden window without main-thread host callbacks.
     ///
     /// Dock settings still select X11 here, even in a Wayland session.
     pub fn create<H: WindowHandler>(
@@ -387,6 +395,12 @@ impl ThreadedWindow {
     #[inline]
     pub fn run_until_closed(self) -> Result<(), Error> {
         self.inner.run_until_closed()?;
+        Ok(())
+    }
+
+    /// Updates the title of a detached top-level window (Wayland or X11).
+    pub fn set_title(&self, title: &str) -> Result<(), Error> {
+        self.inner.set_title(title)?;
         Ok(())
     }
 
@@ -520,6 +534,91 @@ impl ThreadedWindow {
     pub fn hide(&self) -> Result<(), Error> {
         self.inner.hide()?;
         Ok(())
+    }
+}
+
+/// A window embedded in a host's Wayland surface (VST3 `WaylandSurfaceID`, CLAP
+/// `wayland-surface-embedding-v1`) and driven by the host's run loop: it has no thread. Watch [`Self::fd`] and call
+/// [`Self::dispatch`] when it is readable and on a ~16 ms timer, all on the
+/// thread that opened it; the type is `!Send`. Dropping it destroys the surface.
+#[cfg(target_os = "linux")]
+pub struct EmbeddedWaylandWindow {
+    // Same drop order as `ThreadedWindow`: scheduled work closes first.
+    _work: crate::work::WindowWorkOwner,
+    inner: platform::EmbeddedWayland,
+}
+
+#[cfg(target_os = "linux")]
+impl EmbeddedWaylandWindow {
+    /// Opens a visible subsurface at the origin of the host's `surface`.
+    ///
+    /// # Safety
+    /// `display` is the host's live `wl_display*` and `surface` a live
+    /// `wl_surface*` proxy on it; both outlive the returned window.
+    ///
+    /// # Errors
+    /// The compositor lacks `wl_subcompositor`, `surface` is not a
+    /// `wl_surface`, or `handler` fails.
+    pub unsafe fn open<H: WindowHandler>(
+        settings: WindowSettings, display: std::ptr::NonNull<std::ffi::c_void>,
+        surface: std::ptr::NonNull<std::ffi::c_void>,
+        handler: impl FnOnce(WindowContext) -> Result<H, HandlerError> + Send + 'static,
+    ) -> Result<Self, Error> {
+        let builder = WindowHandlerBuilder::new(handler);
+        let work = std::sync::Arc::clone(&builder.work);
+        // SAFETY: forwarded from this function's contract.
+        let inner =
+            unsafe { platform::EmbeddedWayland::open(settings, builder, display, surface) }?;
+        work.bind_wake(inner.frame_requester());
+        Ok(Self { _work: crate::work::WindowWorkOwner(work), inner })
+    }
+
+    /// Opens a surface that a host's nested compositor embeds in its window
+    /// (CLAP `wayland-surface-embedding-v1`, a draft): a connection of our own
+    /// on `socket`, which leads to that compositor, and the slot `token` names.
+    ///
+    /// # Errors
+    /// The compositor lacks `clap_surface_embedding_v1`, or `handler` fails.
+    /// A token the compositor refuses closes the window afterwards instead.
+    pub fn open_nested<H: WindowHandler>(
+        settings: WindowSettings, socket: std::os::fd::OwnedFd, token: &str,
+        handler: impl FnOnce(WindowContext) -> Result<H, HandlerError> + Send + 'static,
+    ) -> Result<Self, Error> {
+        let builder = WindowHandlerBuilder::new(handler);
+        let work = std::sync::Arc::clone(&builder.work);
+        let inner = platform::EmbeddedWayland::open_nested(settings, builder, socket, token)?;
+        work.bind_wake(inner.frame_requester());
+        Ok(Self { _work: crate::work::WindowWorkOwner(work), inner })
+    }
+
+    /// The fd to watch: readable when [`Self::dispatch`] has work.
+    pub fn fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.inner.fd()
+    }
+
+    /// Handles pending Wayland events and draws a due frame, without blocking.
+    pub fn dispatch(&mut self) -> Result<(), Error> {
+        self.inner.dispatch()?;
+        Ok(())
+    }
+
+    /// Keep the next frame synchronized with the host parent while resizing.
+    pub fn synchronize_next_resize(&mut self) {
+        self.inner.synchronize_next_resize();
+    }
+
+    /// False once the editor asked to close.
+    pub fn is_open(&self) -> bool {
+        self.inner.is_open()
+    }
+
+    pub fn size(&self) -> WindowSize {
+        self.inner.size()
+    }
+
+    /// A thread-safe frame wake; it makes [`Self::fd`] readable.
+    pub fn frame_requester(&self) -> FrameRequester {
+        self.inner.frame_requester()
     }
 }
 

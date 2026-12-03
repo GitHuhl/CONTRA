@@ -5,6 +5,8 @@
 //! translator could not carry into the IR. Writes a ranked markdown report.
 //! `cargo run --release -p contra-host --example coverage -- <out.md> <library dir>...`
 
+#![allow(clippy::disallowed_types)]
+
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -14,7 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use contra_engine::{Action, Engine, Event, HostNote, HostPattern, SampleTime, Timed, ir};
-use contra_host::script::{runs, understood};
+use contra_host::script::understood;
 use contra_ksp::Builtin;
 use contra_stream::{Store, StoreConfig};
 
@@ -564,8 +566,7 @@ fn judge(key: &str, status_of: &BTreeMap<u16, &str>) -> (bool, &'static str, Str
         "c" => {
             let good = contra_ksp::CallbackKind::ALL
                 .iter()
-                .find(|k| format!("{k:?}") == name)
-                .is_some_and(|&k| runs(k));
+                .any(|k| format!("{k:?}") == name);
             (good, "callback", "never runs".into(), 3)
         }
         "g" => {

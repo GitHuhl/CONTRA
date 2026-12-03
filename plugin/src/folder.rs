@@ -1,84 +1,284 @@
-//! The editor's "Add folder": the desktop portal's folder picker
-//! (`mui-native-dialog`), off the editor's thread, so no frame waits on it.
-//! [`crate::Tick`] takes what was picked and scans it.
+//! The editor's "Add folder": the system's folder picker, off the editor's
+//! thread, so no frame waits on it. [`crate::Tick`] takes what was picked
+//! and scans it.
 //!
-//! Dropping [`Dialog`] at plugin teardown cancels an open picker and joins
-//! its worker, so no thread is left running in an unloaded binary.
+//! On Linux the picker uses the desktop portal through `morf-native-dialog`.
+//! Closing the editor cancels its request. The dialog service joins its
+//! workers at plugin teardown.
+//!
+//! On macOS rfd runs the picker on the host's main thread. On Windows the
+//! dialog disables its Win32 owner while open. A host that forcibly unloads
+//! the plugin during a Windows dialog may leave the worker running.
 
 use std::path::PathBuf;
 use std::sync::Mutex;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicIsize, Ordering};
 
 use crate::lock;
 
-/// What a picked folder is for.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// What a picked path is for.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Wanted {
     /// One more folder of libraries to scan.
     #[default]
     Libraries,
     /// Kontakt's user snapshot folder ([`contra_library::Prefs::kontakt_snapshots`]).
     Snapshots,
+    /// Save the formatted diagnostics report to the chosen file.
+    ExportReport(String),
+    /// The folder offline library `n` of the catalog moved to
+    /// ([`contra_host::browser::Browser::locate`]).
+    Locate(usize),
 }
 
 impl Wanted {
-    fn title(self) -> &'static str {
+    fn title(&self) -> &'static str {
         match self {
             Self::Libraries => "A folder of libraries",
             Self::Snapshots => "Kontakt's user snapshot folder (User Content)",
+            Self::ExportReport(_) => "Export CONTRA diagnostics report",
+            Self::Locate(_) => "The folder the missing library is in now",
         }
     }
+
+    fn save_file_name(&self) -> Option<&'static str> {
+        match self {
+            Self::ExportReport(_) => Some("contra-report.txt"),
+            Self::Libraries | Self::Snapshots | Self::Locate(_) => None,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+type Job = morf_native_dialog::DialogJob;
+#[cfg(not(target_os = "linux"))]
+type Job = std::thread::JoinHandle<Option<PathBuf>>;
+
+enum Picker {
+    Open(Wanted, Job),
+    #[cfg(target_os = "linux")]
+    Ready(Wanted, PathBuf),
+    Failed(String),
 }
 
 /// The "Add folder" picker while it is open.
 #[derive(Default)]
 pub struct Dialog {
-    service: mui_native_dialog::DialogService,
-    job: Mutex<Option<mui_native_dialog::DialogJob>>,
-    /// What the open picker's folder is for.
-    wanted: Mutex<Wanted>,
+    #[cfg(target_os = "linux")]
+    service: morf_native_dialog::DialogService,
+    picker: Mutex<Option<Picker>>,
+    /// The host's Win32 window the editor opened in; 0 when none.
+    owner: AtomicIsize,
+    /// The editor's X11 window on Linux; 0 when none or running native Wayland.
+    #[cfg(target_os = "linux")]
+    x11_parent: AtomicU32,
 }
 
 impl Dialog {
-    /// Opens the picker at `from` for a folder `wanted` for, unless one is
-    /// open.
-    pub fn ask(&self, wanted: Wanted, from: Option<PathBuf>) {
-        let mut job = lock(&self.job);
-        if job.is_some() {
-            return;
-        }
-        *lock(&self.wanted) = wanted;
-        let from = from.or_else(dirs::home_dir);
-        *job = self.open(wanted.title(), from);
+    /// The host's Win32 window the editor opened in, or `None` as it closes.
+    pub fn set_owner(&self, hwnd: Option<isize>) {
+        self.owner.store(hwnd.unwrap_or(0), Ordering::Release);
     }
 
-    fn open(&self, title: &str, from: Option<PathBuf>) -> Option<mui_native_dialog::DialogJob> {
-        use mui_native_dialog::{DialogKind, DialogRequest};
+    /// The editor's X11 window on Linux, or `None` when closed / Wayland.
+    #[cfg(target_os = "linux")]
+    pub fn set_x11_parent(&self, xid: Option<u32>) {
+        self.x11_parent.store(xid.unwrap_or(0), Ordering::Release);
+    }
+
+    /// Opens the picker at `from` for a folder or save target `wanted`, unless
+    /// one is already open.
+    pub fn ask(&self, wanted: Wanted, from: Option<PathBuf>) {
+        let mut picker = lock(&self.picker);
+        if matches!(*picker, Some(Picker::Open(..))) {
+            return;
+        }
+        let title = wanted.title();
+        let save_name = wanted.save_file_name();
+        *picker = Some(
+            match self.open(title, save_name, from.or_else(dirs::home_dir)) {
+                Ok(job) => Picker::Open(wanted, job),
+                Err(err) => Picker::Failed(err),
+            },
+        );
+    }
+
+    /// Opens a native Save dialog for exporting a diagnostics report.
+    pub fn ask_save_report(&self, contents: String, from: Option<PathBuf>) {
+        self.ask(Wanted::ExportReport(contents), from);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open(
+        &self,
+        title: &str,
+        save_name: Option<&str>,
+        from: Option<PathBuf>,
+    ) -> Result<Job, String> {
+        use morf_native_dialog::{DialogKind, DialogRequest, Parent};
+        let xid = self.x11_parent.load(Ordering::Acquire);
+        let kind = match save_name {
+            Some(file_name) => DialogKind::SaveFile {
+                file_name: Some(file_name.into()),
+            },
+            None => DialogKind::PickFolder { multiple: false },
+        };
         let request = DialogRequest {
-            parent: None,
+            parent: (xid != 0).then_some(Parent::X11(xid)),
             title: title.into(),
-            kind: DialogKind::PickFolder { multiple: false },
+            kind,
             directory: from,
             filters: Vec::new(),
         };
-        self.service.spawn(request).ok()
+        self.service.spawn(request)
     }
 
-    /// The folder picked and what for, once the picker closed.
-    pub fn picked(&self) -> Option<(Wanted, PathBuf)> {
-        let path = self.closed()?;
-        Some((*lock(&self.wanted), path))
+    #[cfg(not(target_os = "linux"))]
+    fn open(
+        &self,
+        title: &'static str,
+        save_name: Option<&'static str>,
+        from: Option<PathBuf>,
+    ) -> Result<Job, String> {
+        let owner = self.owner.load(Ordering::Acquire);
+        std::thread::Builder::new()
+            .name("contra-folder-dialog".into())
+            .spawn(move || {
+                let mut d = rfd::FileDialog::new().set_title(title);
+                if let Some(from) = from {
+                    d = d.set_directory(from);
+                }
+                if cfg!(windows) && owner != 0 {
+                    d = d.set_parent(&moose::morf::ParentWindow::win32(owner));
+                }
+                if let Some(file_name) = save_name {
+                    d.set_file_name(file_name).save_file()
+                } else {
+                    d.pick_folder()
+                }
+            })
+            .map_err(|err| err.to_string())
     }
 
-    /// The folder picked, once the picker closed.
-    fn closed(&self) -> Option<PathBuf> {
-        let mut job = lock(&self.job);
-        // Finished first: the worker sends its answer before it finishes.
-        let finished = job.as_ref()?.is_finished();
-        let result = job.as_ref()?.try_result();
-        if result.is_none() && !finished {
-            return None;
+    /// Whether a picker answer or error is waiting for [`Self::picked`].
+    pub fn has_result(&self) -> bool {
+        match lock(&self.picker).as_ref() {
+            Some(Picker::Open(_, job)) => job.is_finished(),
+            #[cfg(target_os = "linux")]
+            Some(Picker::Ready(..)) => true,
+            Some(Picker::Failed(_)) => true,
+            None => false,
         }
-        job.take();
-        result?.ok()??.into_iter().next()
+    }
+
+    /// The folder picked (or a portal/spawn error) and what for, once the
+    /// picker closed. `None` while still open or if the user cancelled.
+    pub fn picked(&self) -> Option<Result<(Wanted, PathBuf), String>> {
+        let picker = {
+            let mut slot = lock(&self.picker);
+            if matches!(slot.as_ref(), Some(Picker::Open(_, job)) if !job.is_finished()) {
+                return None;
+            }
+            slot.take()?
+        };
+        let (wanted, job) = match picker {
+            Picker::Open(wanted, job) => (wanted, job),
+            #[cfg(target_os = "linux")]
+            Picker::Ready(wanted, path) => return Some(Ok((wanted, path))),
+            Picker::Failed(err) => return Some(Err(err)),
+        };
+        #[cfg(target_os = "linux")]
+        let result = job
+            .try_result()?
+            .map(|paths| paths.and_then(|paths| paths.into_iter().next()));
+        #[cfg(not(target_os = "linux"))]
+        let result = job
+            .join()
+            .map_err(|_| "Folder picker worker stopped unexpectedly".into());
+        result
+            .map(|path| path.map(|path| (wanted, path)))
+            .transpose()
+    }
+
+    /// Cancel an in-flight portal request without waiting on the GUI thread.
+    /// Any answer or error already queued by the worker is retained so the
+    /// background tick still consumes it even if `is_finished()` has not yet
+    /// flipped.
+    #[cfg(target_os = "linux")]
+    pub fn cancel(&self) {
+        let mut slot = lock(&self.picker);
+        if !matches!(slot.as_ref(), Some(Picker::Open(..))) {
+            return;
+        }
+        let Some(Picker::Open(wanted, job)) = slot.take() else {
+            return;
+        };
+        match job.try_result() {
+            Some(Ok(Some(paths))) => {
+                if let Some(path) = paths.into_iter().next() {
+                    *slot = Some(Picker::Ready(wanted, path));
+                }
+            }
+            Some(Err(err)) => {
+                *slot = Some(Picker::Failed(err));
+            }
+            // User cancelled (`Some(Ok(None))`) or still in-flight (`None`):
+            // drop `job` to cancel any active portal request without blocking.
+            Some(Ok(None)) | None => {}
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_error_for_test(&self, err: impl Into<String>) {
+        *lock(&self.picker) = Some(Picker::Failed(err.into()));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use morf_native_dialog::{DialogKind, DialogRequest, Parent};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn portal_readiness_preserves_the_result() -> Result<(), String> {
+        let dialog = Dialog::default();
+        let job = dialog.service.spawn(DialogRequest {
+            // Invalid before contacting D-Bus, so this needs no desktop session.
+            parent: Some(Parent::X11(0)),
+            title: "Pick a folder".into(),
+            kind: DialogKind::PickFolder { multiple: false },
+            directory: None,
+            filters: Vec::new(),
+        })?;
+        *lock(&dialog.picker) = Some(Picker::Open(Wanted::Libraries, job));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !dialog.has_result() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(dialog.has_result());
+        assert_eq!(
+            dialog.picked(),
+            Some(Err("File picker parent has no X11 window".into()))
+        );
+        assert!(!dialog.has_result());
+        Ok(())
+    }
+
+    #[test]
+    fn cancel_preserves_ready_and_failed_results() {
+        let dialog = Dialog::default();
+        let ready_path = std::path::PathBuf::from("/tmp/contra-lib");
+        *lock(&dialog.picker) = Some(Picker::Ready(Wanted::Libraries, ready_path.clone()));
+        dialog.cancel();
+        assert!(dialog.has_result());
+        assert_eq!(dialog.picked(), Some(Ok((Wanted::Libraries, ready_path))));
+
+        dialog.record_error_for_test("portal error");
+        dialog.cancel();
+        assert!(dialog.has_result());
+        assert_eq!(dialog.picked(), Some(Err("portal error".into())));
     }
 }

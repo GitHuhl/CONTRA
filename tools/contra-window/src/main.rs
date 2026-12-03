@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use contra_host::state::{Saved, SavedPart, VERSION};
+use contra_host::state::{Saved, SavedPart};
 use moose::core::export::PluginExport;
 use moose::core::state::snapshot_plugin;
 
@@ -29,26 +29,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (Some(path), Some(out)) = (args.next(), args.next()) else {
             return Err("usage: contra-window state <instrument> <file>".into());
         };
-        let plugin = contra_plugin::Plugin::create();
-        let saved = Saved {
-            version: VERSION,
-            parts: vec![SavedPart {
-                part: 0,
-                path: PathBuf::from(path),
-                channel: 0,
-                output: 0,
-                gain: 1.,
-                pan: 0.,
-                solo: false,
-                mute: false,
-                scripts: Vec::new(),
-                delays: None,
-                slot_types: Vec::new(),
-                slot_responses: Vec::new(),
-                preset: None,
-                modified: false,
-            }],
-        };
+        let plugin = contra_plugin::PluginShell::create();
+        let saved = Saved::new(vec![SavedPart {
+            part: 0,
+            path: PathBuf::from(path),
+            channel: 0,
+            output: 0,
+            gain: 1.,
+            pan: 0.,
+            solo: false,
+            mute: false,
+            scripts: Vec::new(),
+            delays: None,
+            slot_types: Vec::new(),
+            slot_responses: Vec::new(),
+            mixer: Vec::new(),
+            load_overrides: Default::default(),
+            note_length: false,
+            preset: None,
+            modified: false,
+        }]);
         let params = plugin.params_arc();
         if let Ok(mut s) = params.saved.write() {
             *s = saved.write();
@@ -56,6 +56,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::fs::write(out, snapshot_plugin(&plugin))?;
         return Ok(());
     }
-    moose_standalone::run::<contra_plugin::Plugin>();
+    moose_standalone::run::<contra_plugin::PluginShell>();
     Ok(())
 }

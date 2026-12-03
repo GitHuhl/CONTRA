@@ -11,6 +11,7 @@
 //! `u = x + fb·band(A·u + B)` is solved for `u` before the stages run.
 
 use contra_dsp_core::Halfband;
+use contra_dsp_core::simd::fx::{NotchesCoeffs as Coeffs, NotchesParams, notches_process_block};
 
 /// Ticks the LFO and the coefficients hold for.
 const CONTROL: u32 = 8;
@@ -62,20 +63,6 @@ pub struct NotchSettings {
     pub internal_hz: f32,
 }
 
-/// One channel's coefficients at this frame's LFO: the stages' corner `g`,
-/// `h` and `k = 4R`; the loop band-pass's `gb`, `kb`, `hb` and its upper
-/// share.
-#[derive(Clone, Copy, Debug, Default)]
-struct Coeffs {
-    g: f64,
-    h: f64,
-    k: f64,
-    gb: f64,
-    kb: f64,
-    hb: f64,
-    share: f64,
-}
-
 /// Everything but the resampler.
 #[derive(Debug)]
 struct Core {
@@ -95,9 +82,13 @@ struct Core {
     until: u32,
     /// The high-pass coefficient `G/(1 + G)`, `G = tan(π·f/rate)`.
     low_cut: f64,
-    /// Of the settings alone: `expm1(warp)` and the output level.
+    /// Of the settings alone: `expm1(warp)`, output level, and cached f64 params.
     warp_m1: f64,
     level: f64,
+    fb: f64,
+    mix: f64,
+    sign: f64,
+    lfo_inc: f64,
     written: f32,
 }
 
@@ -134,6 +125,12 @@ impl Core {
             .exp2();
         let h = 1.0 / (1.0 + 2.0 * r * g + g * g);
         let k = 4.0 * r;
+        let pass = 1.0 - g * h * k;
+        let stages = usize::from(s.stages).clamp(1, MAX_STAGES);
+        let mut pass_pow = 1.0;
+        for _ in 0..stages {
+            pass_pow *= pass;
+        }
         // The loop band-pass: edges `g/a` and `min(g·a, top)`, centred
         // between them, unity at its peak, scaled by the upper share.
         let wide = f64::from(s.loop_width) * r;
@@ -143,92 +140,30 @@ impl Core {
         let kb = (low + high) / gb;
         let hb = 1.0 / (1.0 + kb * gb + gb * gb);
         let share = high / (low + high);
+        let loop_gain = self.sign * share * hb * gb * kb;
+        let loop_den = 1.0 - self.fb * loop_gain * pass_pow;
         Coeffs {
             g,
             h,
             k,
+            pass,
             gb,
             kb,
             hb,
             share,
+            loop_gain,
+            inv_loop_den: 1.0 / loop_den,
         }
     }
 
-    /// One frame at the running rate.
-    fn tick(&mut self, frame: [f32; 2]) -> [f32; 2] {
-        let s = self.s;
-        let stages = usize::from(s.stages).clamp(1, MAX_STAGES);
-        let fb = f64::from(s.feedback);
-        let mix = f64::from(s.mix);
-        let level = self.level;
-        let sign = f64::from(s.sign);
-        if self.until == 0 {
-            // At the middle of the ticks it holds for.
-            let mid = self.cycle + f64::from(CONTROL - 1) / 2.0 * f64::from(s.lfo_hz) / self.rate;
-            let lfo = [1.0, -1.0].map(|side| self.lfo(mid + side * f64::from(s.phase)));
-            self.held = lfo.map(|lfo| self.coeffs(lfo));
-            self.until = CONTROL;
-        }
-        self.until -= 1;
-        let c = self.held;
-        let x = frame.map(f64::from);
-        let used = self.stages.get_mut(..stages).unwrap_or_default();
-        // The cascade as `A·u + B`.
-        let (mut gain, mut offset) = ([1.0f64; 2], [0.0f64; 2]);
-        for stage in used.iter() {
-            for (((a, b), [i1, i2]), c) in gain.iter_mut().zip(&mut offset).zip(stage).zip(&c) {
-                let pass = 1.0 - c.g * c.h * c.k;
-                (*a, *b) = (*a * pass, *b * pass - c.h * (i1 - c.g * i2));
-            }
-        }
-        // The loop solved for `u`, then the stages run on it.
-        let mut u = [0.0f64; 2];
-        let solve = (u.iter_mut().zip(&x).zip(&self.band).zip(&c)).zip(gain.iter().zip(&offset));
-        for ((((u, &x), [b1, b2]), c), (&gain, &offset)) in solve {
-            let loop_gain = sign * c.share * c.hb * c.gb * c.kb;
-            *u = (x + fb * ((b1 - c.gb * b2) * c.hb + loop_gain * offset))
-                / (1.0 - fb * loop_gain * gain);
-        }
-        let mut tail = u;
-        for stage in used.iter_mut() {
-            for ((tail, [i1, i2]), c) in tail.iter_mut().zip(stage).zip(&c) {
-                let v = ((*tail * c.k - *i2) * c.g + *i1) * c.h;
-                *tail -= v;
-                *i1 = 2.0 * v - *i1;
-                *i2 += 2.0 * c.g * v;
-            }
-        }
-        let mut out = [0.0f32; 2];
-        let rest = (out
-            .iter_mut()
-            .zip(&x)
-            .zip(&mut self.band)
-            .zip(&mut self.low))
-        .zip(c.iter().zip(u.iter().zip(&tail)));
-        for ((((y, &x), band), low), (c, (&u, &tail))) in rest {
-            let tail = sign * tail;
-            let [b1, b2] = *band;
-            let v = ((c.share * tail * c.kb - b2) * c.gb + b1) * c.hb;
-            *band = [2.0 * v - b1, b2 + 2.0 * c.gb * v];
-            let wet = 0.5 * (u + tail);
-            let sum = (x + (wet - x) * mix) * level;
-            // The high-pass: what a trapezoidal one-pole low-pass leaves.
-            let d = (sum - *low) * self.low_cut;
-            let lp = d + *low;
-            *low = d + lp;
-            self.written = self.written.max(u.abs() as f32);
-            *y = (sum - lp) as f32;
-        }
-        // Only the stages in use move; the rest were flushed when they ran.
-        let moved = used.as_flattened_mut().as_flattened_mut();
-        for v in moved.iter_mut().chain(self.band.as_flattened_mut()) {
-            if v.abs() < 1e-20 {
-                *v = 0.0;
-            }
-        }
-        let next = self.cycle + f64::from(s.lfo_hz) / self.rate;
-        self.cycle = next - next.floor();
-        out
+    /// Refreshes `self.held` for the next `CONTROL` ticks.
+    #[cold]
+    #[inline(never)]
+    fn compute_held(&self, cycle: f64) -> [Coeffs; 2] {
+        let phase = f64::from(self.s.phase);
+        let mid = cycle + f64::from(CONTROL - 1) / 2.0 * self.lfo_inc;
+        let lfo = [1.0, -1.0].map(|side| self.lfo(mid + side * phase));
+        lfo.map(|lfo| self.coeffs(lfo))
     }
 
     fn set(&mut self, s: NotchSettings) {
@@ -238,6 +173,10 @@ impl Core {
         self.low_cut = g / (1.0 + g);
         self.warp_m1 = f64::from(s.warp).exp_m1();
         let (fb, mix) = (f64::from(s.feedback), f64::from(s.mix));
+        self.fb = fb;
+        self.mix = mix;
+        self.sign = f64::from(s.sign);
+        self.lfo_inc = f64::from(s.lfo_hz) / self.rate;
         self.level = 1.0 / (mix / (1.0 - fb) + 1.0 - mix).sqrt();
     }
 }
@@ -272,6 +211,10 @@ impl Notches {
             low_cut: 0.0,
             warp_m1: 0.0,
             level: 0.0,
+            fb: 0.0,
+            mix: 0.0,
+            sign: 1.0,
+            lfo_inc: 0.0,
             written: 0.0,
         };
         core.set(s);
@@ -282,13 +225,67 @@ impl Notches {
         self.core.set(s);
     }
 
+    fn process_stages<const S: usize>(&mut self, io: &mut [[f32; 2]]) {
+        let core = &self.core;
+        let params = NotchesParams {
+            fb: core.fb,
+            mix: core.mix,
+            level: core.level,
+            sign: core.sign,
+            low_cut: core.low_cut,
+            lfo_inc: core.lfo_inc,
+            control: CONTROL,
+        };
+        let mut stages: [[[f64; 2]; 2]; S] =
+            std::array::from_fn(|i| core.stages.get(i).copied().unwrap_or([[0.0; 2]; 2]));
+        let mut band = core.band;
+        let mut low = core.low;
+        let mut cycle = core.cycle;
+        let mut until = core.until;
+        let mut held = core.held;
+
+        let written = notches_process_block::<S>(
+            io,
+            self.halfband.as_mut(),
+            &mut stages,
+            &mut band,
+            &mut low,
+            &mut cycle,
+            &mut until,
+            &mut held,
+            params,
+            |cyc| core.compute_held(cyc),
+        );
+
+        let core = &mut self.core;
+        for (dst, src) in core.stages.iter_mut().zip(stages) {
+            *dst = src;
+        }
+        core.band = band;
+        core.low = low;
+        core.cycle = cycle;
+        core.until = until;
+        core.held = held;
+        core.written = written;
+    }
+
     /// Replaces `io` with the effect's output (its dry share included).
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
         self.core.written = 0.0;
-        let core = &mut self.core;
-        match &mut self.halfband {
-            Some(h) => h.process(io, |f| core.tick(f)),
-            None => io.iter_mut().for_each(|f| *f = core.tick(*f)),
+        let stages = usize::from(self.core.s.stages).clamp(1, MAX_STAGES);
+        match stages {
+            1 => self.process_stages::<1>(io),
+            2 => self.process_stages::<2>(io),
+            3 => self.process_stages::<3>(io),
+            4 => self.process_stages::<4>(io),
+            5 => self.process_stages::<5>(io),
+            6 => self.process_stages::<6>(io),
+            7 => self.process_stages::<7>(io),
+            8 => self.process_stages::<8>(io),
+            9 => self.process_stages::<9>(io),
+            10 => self.process_stages::<10>(io),
+            11 => self.process_stages::<11>(io),
+            _ => self.process_stages::<12>(io),
         }
     }
 

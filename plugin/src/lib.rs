@@ -22,9 +22,8 @@ mod readout;
 #[cfg(test)]
 mod tests;
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, TryLockError};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, TryLockError};
 
 use contra_host::rack::{Event, Rack, RackAudio, RenderMode, Store, StoreConfig};
 use contra_host::state::Saved;
@@ -32,13 +31,15 @@ use contra_host::view::Interfaces;
 use moose::core::LosslessEventRef;
 use moose::prelude::*;
 
-/// The build as About shows it: the version and its source revision.
-pub const BUILD: &str = concat!(
-    "Version ",
-    env!("CONTRA_VERSION"),
-    " · ",
-    env!("CONTRA_REVISION")
-);
+/// The build as About shows it (stamped by build.rs), with the changelog.
+pub const BUILD: contra_ui::app::Build = contra_ui::app::Build {
+    version: env!("CARGO_PKG_VERSION"),
+    revision: env!("CONTRA_REVISION"),
+    built: env!("CONTRA_BUILT"),
+    target: env!("CONTRA_TARGET"),
+    formats: env!("CONTRA_FORMATS"),
+    changelog: include_str!("../../CHANGELOG.md"),
+};
 
 /// Stereo outputs the plugin offers: one per rack part.
 pub const OUTPUTS: usize = contra_host::rack::OUTPUTS;
@@ -71,24 +72,12 @@ pub struct ContraParams {
     /// reports the latest part's attack delay as the plugin's latency.
     #[param(id = 1, name = "Auto-align", default = false)]
     pub align: BoolParam,
-    /// Host automation of panel controls, each assigned when the player
-    /// first moves one ([`macros`]).
-    #[param(id = 2, name = "Macro 1", range = "linear(0, 1)", default = 0.0)]
-    pub macro_1: FloatParam,
-    #[param(id = 3, name = "Macro 2", range = "linear(0, 1)", default = 0.0)]
-    pub macro_2: FloatParam,
-    #[param(id = 4, name = "Macro 3", range = "linear(0, 1)", default = 0.0)]
-    pub macro_3: FloatParam,
-    #[param(id = 5, name = "Macro 4", range = "linear(0, 1)", default = 0.0)]
-    pub macro_4: FloatParam,
-    #[param(id = 6, name = "Macro 5", range = "linear(0, 1)", default = 0.0)]
-    pub macro_5: FloatParam,
-    #[param(id = 7, name = "Macro 6", range = "linear(0, 1)", default = 0.0)]
-    pub macro_6: FloatParam,
-    #[param(id = 8, name = "Macro 7", range = "linear(0, 1)", default = 0.0)]
-    pub macro_7: FloatParam,
-    #[param(id = 9, name = "Macro 8", range = "linear(0, 1)", default = 0.0)]
-    pub macro_8: FloatParam,
+    /// Host automation slots, Kontakt's: a script's control takes the slot
+    /// its `AUTOMATION_ID` names, and a control the player moves takes a
+    /// free one ([`macros`]). Slot n is host id 2 + n, so sessions saved
+    /// with the earlier eight macros keep theirs.
+    #[param(id = 2, name = "#{i:03}", range = "linear(0, 1)", default = 0.0)]
+    pub slots: [FloatParam; 128],
     /// The rack as JSON ([`Saved`]): parts, presets, mix.
     #[persist = "rack"]
     pub saved: RwLock<String>,
@@ -106,28 +95,89 @@ pub struct ContraParams {
 
 use ContraParamsParamId as P;
 
-/// What the control threads share. The audio thread reads only `latency`.
+/// Coordinates `ContraParams::capture` with [`Tick`] without spinning or
+/// sleeping: `capture` blocks on `cv` only during short ticks and returns
+/// immediately (keeping pre-load `saved`) while a slow load holds the rack.
+#[derive(Default)]
+struct RackGate {
+    state: Mutex<GateState>,
+    cv: Condvar,
+}
+
+#[derive(Default)]
+struct GateState {
+    busy: bool,
+    holding: bool,
+}
+
+struct GateGuard<'a>(&'a RackGate);
+
+impl Drop for GateGuard<'_> {
+    fn drop(&mut self) {
+        let mut s = lock(&self.0.state);
+        s.busy = false;
+        s.holding = false;
+        self.0.cv.notify_all();
+    }
+}
+
+impl RackGate {
+    fn enter(&self) -> GateGuard<'_> {
+        lock(&self.state).busy = true;
+        GateGuard(self)
+    }
+
+    fn set_holding(&self, holding: bool) {
+        let mut s = lock(&self.state);
+        if s.holding != holding {
+            s.holding = holding;
+            self.cv.notify_all();
+        }
+    }
+
+    /// Waits while a short tick is running; returns `false` if a slow load or
+    /// restore is holding the rack (caller should keep the pre-load state).
+    fn wait_for_rack(&self) -> bool {
+        let mut s = lock(&self.state);
+        while s.busy && !s.holding {
+            s = self.cv.wait(s).unwrap_or_else(PoisonError::into_inner);
+        }
+        !s.holding
+    }
+}
+
+/// What the control threads share. The audio thread reads only `latency` and `shown`.
 #[derive(Default)]
 pub struct Shared {
     rack: Mutex<Option<Rack>>,
+    gate: RackGate,
     /// Each macro's host value as last applied to its control, as f64
     /// bits: the audio thread applies a host's in-block moves too.
-    macro_values: [AtomicU64; macros::COUNT],
+    macro_values: macros::PerSlot<AtomicU64>,
+    /// When the editor last moved each macro ([`macros::touch`]), in
+    /// [`macros::now`] milliseconds.
+    macro_touched: macros::PerSlot<AtomicU64>,
     /// What the audio side was last told each macro moves.
     /// Bumped when a macro's host name changes ([`macros::renamed`]), and
     /// the value the host was last asked to read the names at.
     macro_names: AtomicU64,
     macro_names_told: AtomicU64,
-    macro_targets: Mutex<[Option<contra_host::rack::MacroTarget>; macros::COUNT]>,
+    macro_targets: Mutex<macros::PerSlot<Option<contra_host::rack::MacroTarget>>>,
     /// The editor's keyboard into the rack, without the rack's lock.
     player: Mutex<Option<contra_host::rack::Player>>,
     requests: Mutex<Vec<Request>>,
+    /// The editor's edits asked for and carried out, in order: the
+    /// editor's copy says how many it shows ([`editor::Snapshot::applied`]).
+    ui_sent: AtomicU64,
+    ui_applied: AtomicU64,
     /// Opened on the first tick, so a plugin made and dropped by a host
     /// scanning plug-ins never scans libraries.
     browser: Mutex<Option<contra_host::browser::Browser>>,
     /// The editor's copy of the rack, refreshed by [`Tick`].
     view: Mutex<editor::Snapshot>,
-    dirty: std::sync::atomic::AtomicBool,
+    dirty: AtomicBool,
+    /// Coalesced wakeup handle for the currently open editor window.
+    waker: Mutex<Option<moose::morf::EditorWaker>>,
     progress: Arc<contra_protocol::LoadProgress>,
     /// Loads asked for and loads carried out: the editor shows one loading
     /// while the first is ahead.
@@ -136,16 +186,34 @@ pub struct Shared {
     /// A host's state is loading (a project opened, an undo): shown as a
     /// load too.
     restoring: AtomicBool,
+    /// Loads the rack's loader thread has not finished: shown as a load.
+    in_flight: AtomicUsize,
     /// The latency to report, in frames; the audio thread reads it.
     latency: AtomicU32,
     /// Moves when the host loads a state: the editor reads its view again.
     restored: AtomicU32,
+    /// The audio side a deactivation hands back, with its rate: the next
+    /// activation at that rate and block size takes it, parts and all.
+    /// Locked on the host's main thread only.
+    parked: Arc<Mutex<Option<(f64, RackAudio)>>>,
     /// The "Add folder" dialog; dropping it closes an open one.
     folder: folder::Dialog,
+    /// Task spawner captured from the editor context so UI actions still run
+    /// [`Tick`] when the host suspends audio processing (e.g. Bitwig track sleep
+    /// or stopped audio engine).
+    /// Shared with the rack's loader thread, which wakes the tick when a
+    /// load is ready.
+    tasks: Arc<Mutex<Option<moose::prelude::TaskSpawner<Tick>>>>,
+    /// A tick was requested before a task spawner was installed; consumed once
+    /// `activate` or `process` has a spawner available.
+    pending_tick: AtomicBool,
+    /// Whether the library browser has a background scan running.
+    scanning: AtomicBool,
     /// The editor is open: the tick keeps its copy of the rack current.
     shown: AtomicBool,
-    /// A load holds the rack; `saved` is the state from just before it.
-    holding: AtomicBool,
+    /// What the last editor window left (its faces, pictures and view
+    /// state), for the next one to take.
+    editor: Mutex<Option<editor::Kept>>,
     /// The audio thread caught a panic in the rack's render: the block went
     /// silent. The tick tells the player, once per fault.
     fault: AtomicBool,
@@ -169,10 +237,69 @@ pub enum Request {
     Browse(contra_ui::app::Action),
     /// A folder the player dropped, to scan for libraries.
     AddRoot(std::path::PathBuf),
+    /// Apply a live Editor Mode operation on `part`.
+    Edit {
+        part: usize,
+        tx_id: u64,
+        op: contra_protocol::edit::EditOp,
+    },
+    /// Undo the latest Editor Mode transaction on `part`.
+    UndoEdit(usize),
+    /// Redo the latest undone Editor Mode transaction on `part`.
+    RedoEdit(usize),
+    /// Toggle A/B original-vs-edited compare on `part`.
+    ToggleAb(usize),
+    /// Export `part`'s active Editor Mode delta overlay as `.contra.delta` TOML.
+    SaveDelta(usize),
 }
 
 impl Shared {
+    fn open_editor(&self) {
+        {
+            let mut view = lock(&self.view);
+            view.open_epoch = view.open_epoch.wrapping_add(1);
+            self.shown.store(true, Ordering::Release);
+        }
+        self.wake_tick();
+    }
+
+    pub fn set_waker(&self, waker: Option<moose::morf::EditorWaker>) {
+        *lock(&self.waker) = waker;
+    }
+
+    /// Marks the editor dirty and immediately wakes any open editor window
+    /// without waiting for a poll timer.
+    pub fn wake_editor(&self) {
+        self.dirty.store(true, Ordering::Release);
+        if let Some(waker) = lock(&self.waker).as_ref() {
+            waker.wake();
+        }
+    }
+
+    pub fn set_tasks(&self, tasks: Option<moose::prelude::TaskSpawner<Tick>>) {
+        if let Some(tasks) = tasks {
+            *lock(&self.tasks) = Some(tasks);
+        }
+    }
+
+    pub fn wake_tick(&self) {
+        if let Some(tasks) = lock(&self.tasks).as_ref() {
+            self.pending_tick.store(false, Ordering::Release);
+            tasks.spawn_coalescing(Tick);
+        } else {
+            self.pending_tick.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn has_pending_work(&self) -> bool {
+        !lock(&self.requests).is_empty() || self.folder.has_result()
+    }
+
     pub fn request(&self, r: Request) {
+        if let Request::Ui(edit) = r {
+            self.request_ui(edit);
+            return;
+        }
         if r.loads() {
             if !self.loading() {
                 self.progress.begin();
@@ -180,12 +307,43 @@ impl Shared {
             self.asked.fetch_add(1, Ordering::AcqRel);
         }
         lock(&self.requests).push(r);
+        self.wake_tick();
+    }
+
+    /// Asks for the editor's `edit`; its number in order, which the
+    /// editor's copy of the rack shows once it is carried out.
+    pub fn request_ui(&self, mut edit: editor::Edit) -> u64 {
+        let seq = {
+            let mut requests = lock(&self.requests);
+            let seq = self.ui_sent.fetch_add(1, Ordering::AcqRel) + 1;
+            edit.seq = seq;
+            requests.push(Request::Ui(edit));
+            seq
+        };
+        self.wake_tick();
+        seq
     }
 
     /// Whether a load asked for is not carried out yet.
     fn loading(&self) -> bool {
         self.asked.load(Ordering::Acquire) > self.done.load(Ordering::Acquire)
             || self.restoring.load(Ordering::Acquire)
+            || self.in_flight.load(Ordering::Acquire) > 0
+    }
+}
+
+/// Loads on the rack's own thread from now on. A finished load wakes the
+/// tick that installs it: nothing else need run (an input event, an audio
+/// block) for it to land.
+fn load_in_background(shared: &Shared, rack: &mut Rack) {
+    let tasks = Arc::clone(&shared.tasks);
+    rack.load_in_background(move || wake(&tasks));
+}
+
+/// Runs a [`Tick`] soon, if a spawner is known.
+fn wake(tasks: &Mutex<Option<moose::prelude::TaskSpawner<Tick>>>) {
+    if let Some(tasks) = lock(tasks).as_ref() {
+        tasks.spawn_coalescing(Tick);
     }
 }
 
@@ -226,15 +384,16 @@ impl ContraParams {
         }
         // A load holds the rack for seconds: the host's thread does not
         // wait for it, and keeps the state the tick saved just before it.
-        // Any other tick is over in milliseconds.
+        // Any other tick is over in milliseconds and notifies `gate.cv`.
         let rack = loop {
             match self.shared.rack.try_lock() {
                 Ok(rack) => break rack,
                 Err(TryLockError::Poisoned(e)) => break e.into_inner(),
-                Err(TryLockError::WouldBlock) if self.shared.holding.load(Ordering::Acquire) => {
-                    return;
+                Err(TryLockError::WouldBlock) => {
+                    if !self.shared.gate.wait_for_rack() {
+                        return;
+                    }
                 }
-                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(1)),
             }
         };
         if let Some(rack) = rack.as_ref() {
@@ -276,30 +435,44 @@ impl ContraParams {
         self.shared.restored.fetch_add(1, Ordering::Release);
         // The restored macros' names.
         macros::renamed(self);
-        let mut requests = lock(&self.shared.requests);
-        requests.retain(|r| !matches!(r, Request::Restore(_)));
-        // A damaged or foreign state loads an empty rack, and says so.
-        let saved = Saved::parse(&json).unwrap_or_else(|message| {
-            requests.push(Request::Notice(message));
-            Saved::new(Vec::new())
-        });
-        requests.push(Request::Restore(saved));
+        {
+            let mut requests = lock(&self.shared.requests);
+            requests.retain(|r| !matches!(r, Request::Restore(_)));
+            // A damaged or foreign state loads an empty rack, and says so.
+            let saved = Saved::parse(&json).unwrap_or_else(|message| {
+                requests.push(Request::Notice(message));
+                Saved::new(Vec::new())
+            });
+            requests.push(Request::Restore(saved));
+        }
+        // Wake the control tick so a project load restores libraries even
+        // when the editor window is never opened.
+        self.shared.wake_tick();
     }
 }
 
 /// The player's library browser, its prefs in the user's settings; tests
 /// keep nothing on disk.
-fn browse() -> contra_host::browser::Browser {
+fn browse(shared: &Shared) -> contra_host::browser::Browser {
     let (config, cache) = if cfg!(test) {
         (None, None)
     } else {
         (dirs::config_dir(), dirs::cache_dir())
     };
     let mut browser = contra_host::browser::Browser::open(config.as_deref(), cache.as_deref());
+    let tasks = Arc::clone(&shared.tasks);
+    browser.set_on_ready(move || wake(&tasks));
+    // Library folders found on their own (not in tests): NI/UVI
+    // registrations, default folders, a brief walk of home and the drives.
+    if config.is_some() {
+        browser.discover();
+    }
     // The player's own presets, listed with their libraries' (not in tests).
     if let Some(user) = config.and_then(|_| contra_host::presets::folder()) {
         browser.set_user(user);
     }
+    // The saved colours, for every editor in this process.
+    contra_ui::theme::set_look(contra_ui::theme::Look::from_tokens(&browser.theme()));
     browser
 }
 
@@ -307,10 +480,12 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The audio thread's state.
+/// The audio thread's state, built by [`Contra`]'s `activate`.
 #[derive(Default)]
 pub struct Dsp {
     audio: Option<RackAudio>,
+    /// [`Shared::parked`], where `deactivate` leaves `audio`.
+    park: Arc<Mutex<Option<(f64, RackAudio)>>>,
     input: Vec<(u32, Event)>,
     /// This chunk's share of `input`.
     chunk: Vec<(u32, Event)>,
@@ -319,6 +494,7 @@ pub struct Dsp {
     gain: f32,
     rate: f64,
     until_tick: usize,
+    was_active: bool,
     latency: u32,
 }
 
@@ -336,22 +512,131 @@ enum Change {
 /// second; moose runs one at a time.
 pub struct Tick;
 
+/// Whether `widget` on `rack` part `slot` is a continuous control whose
+/// consecutive identical-modifier drag moves can safely coalesce to
+/// latest-wins (buttons, switches, and `native_ui` tap areas preserve every
+/// press/release edge).
+fn is_continuous_control(rack: &Rack, slot: usize, widget: usize) -> bool {
+    let Some(w) = rack
+        .parts()
+        .get(slot)
+        .and_then(Option::as_ref)
+        .and_then(|p| p.view.as_ref())
+        .and_then(|v| v.tree().widgets.get(widget))
+    else {
+        return false;
+    };
+    if w.name.starts_with("native_ui tap") {
+        return false;
+    }
+    matches!(
+        w.kind,
+        contra_ui_model::Kind::Knob { .. }
+            | contra_ui_model::Kind::Slider { .. }
+            | contra_ui_model::Kind::ValueEdit { .. }
+            | contra_ui_model::Kind::Table { .. }
+            | contra_ui_model::Kind::Xy { .. }
+    )
+}
+
+/// Coalesces consecutive continuous `Request::Ui(Action::Control)` moves for
+/// the exact same `(slot, widget, cell, keys)` to latest-wins (preserving the
+/// highest `seq`), while keeping press/release edges and inter-control
+/// ordering intact.
+pub(crate) fn coalesce_requests(requests: Vec<Request>, rack: &Rack) -> Vec<Request> {
+    use contra_ui::app::Action;
+    let mut out: Vec<Request> = Vec::with_capacity(requests.len());
+    for req in requests {
+        let same_continuous = match (out.last(), &req) {
+            (
+                Some(Request::Ui(editor::Edit {
+                    slot: Some(s1),
+                    action:
+                        Action::Control {
+                            widget: w1,
+                            cell: c1,
+                            keys: k1,
+                            ..
+                        },
+                    ..
+                })),
+                Request::Ui(editor::Edit {
+                    slot: Some(s2),
+                    action:
+                        Action::Control {
+                            widget: w2,
+                            cell: c2,
+                            keys: k2,
+                            ..
+                        },
+                    ..
+                }),
+            ) => (s1, w1, c1, k1) == (s2, w2, c2, k2) && is_continuous_control(rack, *s2, *w2),
+            (
+                Some(Request::Ui(editor::Edit {
+                    slot: Some(s1),
+                    action: Action::BusVolume { bus: b1, .. },
+                    ..
+                })),
+                Request::Ui(editor::Edit {
+                    slot: Some(s2),
+                    action: Action::BusVolume { bus: b2, .. },
+                    ..
+                }),
+            )
+            | (
+                Some(Request::Ui(editor::Edit {
+                    slot: Some(s1),
+                    action: Action::BusPan { bus: b1, .. },
+                    ..
+                })),
+                Request::Ui(editor::Edit {
+                    slot: Some(s2),
+                    action: Action::BusPan { bus: b2, .. },
+                    ..
+                }),
+            ) => (s1, b1) == (s2, b2),
+            _ => false,
+        };
+        if same_continuous && let Some(last) = out.last_mut() {
+            *last = req;
+        } else {
+            out.push(req);
+        }
+    }
+    out
+}
+
 impl BackgroundTask for Tick {
     type Params = ContraParams;
     const SERIALIZED: bool = true;
 
     fn run(self, p: &ContraParams) {
+        let _gate = p.shared.gate.enter();
         let mut guard = lock(&p.shared.rack);
         let Some(rack) = guard.as_mut() else {
             return;
         };
-        let requests = std::mem::take(&mut *lock(&p.shared.requests));
-        let changed = !requests.is_empty();
-        let interfaces = if p.shared.shown.load(Ordering::Acquire) {
+        // Capture the opening before taking requests, so a tick that began
+        // before reopening cannot mark its older snapshot ready.
+        let open_epoch = {
+            let view = lock(&p.shared.view);
+            p.shared
+                .shown
+                .load(Ordering::Acquire)
+                .then_some(view.open_epoch)
+        };
+        let interfaces = if open_epoch.is_some() {
             Interfaces::Shown
         } else {
             Interfaces::Hidden
         };
+        // Clear any deferred wake before draining requests so work queued
+        // concurrently after this point still triggers a follow-up tick.
+        p.shared.pending_tick.store(false, Ordering::Release);
+        let raw_requests = std::mem::take(&mut *lock(&p.shared.requests));
+        let changed = !raw_requests.is_empty();
+        let requests = coalesce_requests(raw_requests, rack);
         let mut report = Vec::new();
         if p.shared.fault.swap(false, Ordering::AcqRel) {
             report.push(
@@ -360,7 +645,7 @@ impl BackgroundTask for Tick {
             );
         }
         let mut browser = lock(&p.shared.browser);
-        let browser = browser.get_or_insert_with(browse);
+        let browser = browser.get_or_insert_with(|| browse(&p.shared));
         browser.poll();
         rack.know(browser);
         // What the loads of this tick found missing comes after them.
@@ -377,16 +662,18 @@ impl BackgroundTask for Tick {
                 if loads && !restores && !requests_restoring(p) {
                     *p.saved.write().unwrap_or_else(PoisonError::into_inner) = rack.save().write();
                 }
-                p.shared.holding.store(true, Ordering::Release);
+                p.shared.gate.set_holding(true);
             }
             match r {
                 Request::Load { part, path } => {
                     let loaded = match (part, rack.free()) {
                         (Some(part), _) => rack.load(part, &path),
-                        (None, Some(new)) => {
-                            (rack.load(new, &path)).map(|()| editor::place(rack, browser, new))
-                        }
-                        (None, None) => Err("every part is in use".into()),
+                        (None, Some(new)) => rack.load(new, &path).map(|()| {
+                            if !rack.place_later(new) {
+                                editor::place(rack, browser, new);
+                            }
+                        }),
+                        (None, None) => Err(contra_host::Error::NoFreePart),
                     };
                     if let Err(e) = loaded {
                         report.push(format!("{}: {e}", path.display()));
@@ -400,20 +687,87 @@ impl BackgroundTask for Tick {
                     p.shared.restoring.store(false, Ordering::Release);
                 }
                 Request::Notice(message) => report.push(message),
-                Request::Ui(edit) => editor::apply(rack, edit),
+                Request::Ui(edit) => {
+                    let seq = edit.seq;
+                    editor::apply(rack, edit);
+                    if seq > 0 {
+                        p.shared.ui_applied.fetch_max(seq, Ordering::AcqRel);
+                    } else {
+                        p.shared.ui_applied.fetch_add(1, Ordering::AcqRel);
+                    }
+                }
                 Request::Browse(action) => editor::browse(rack, browser, action, &mut report),
                 Request::AddRoot(path) => browser.add_root(path),
+                Request::Edit { part, tx_id, op } => {
+                    let inverse = op.clone();
+                    let _ = rack.apply_edit(part, tx_id, op, inverse);
+                }
+                Request::UndoEdit(part) => {
+                    let _ = rack.undo_edit(part);
+                }
+                Request::RedoEdit(part) => {
+                    let _ = rack.redo_edit(part);
+                }
+                Request::ToggleAb(part) => {
+                    let _ = rack.toggle_ab(part);
+                }
+                Request::SaveDelta(part) => match rack.save_delta_toml(part) {
+                    Some(Ok(toml)) => {
+                        let name = rack
+                            .parts()
+                            .get(part)
+                            .and_then(Option::as_ref)
+                            .map_or("part", |p| p.name.as_str());
+                        report.push(format!(
+                            "Saved delta overlay for {name} ({} bytes)",
+                            toml.len()
+                        ));
+                    }
+                    Some(Err(err)) => {
+                        report.push(format!("Could not save delta overlay: {err}"));
+                    }
+                    None => {}
+                },
             }
-            p.shared.holding.store(false, Ordering::Release);
+            p.shared.gate.set_holding(false);
+            // Counted before `done`, so the load never looks finished.
+            p.shared
+                .in_flight
+                .store(rack.in_flight(), Ordering::Release);
             if loads {
                 p.shared.done.fetch_add(1, Ordering::AcqRel);
             }
         }
+        // The loads that finished on the loader thread go in now.
+        let (placed, failed) = rack.finish_loads();
+        for part in placed {
+            editor::place(rack, browser, part);
+        }
+        report.extend(failed);
+        p.shared
+            .in_flight
+            .store(rack.in_flight(), Ordering::Release);
+        // A scan reading the same disk waits while a load runs.
+        browser.pause(rack.in_flight() > 0);
         notices.extend(rack.take_notices());
+        notices.append(&mut browser.notices);
         report.extend(notices);
         match p.shared.folder.picked() {
-            Some((folder::Wanted::Libraries, path)) => browser.add_root(path),
-            Some((folder::Wanted::Snapshots, path)) => browser.set_kontakt(path),
+            Some(Ok((folder::Wanted::Libraries, path))) => browser.add_root(path),
+            Some(Ok((folder::Wanted::Snapshots, path))) => browser.set_kontakt(path),
+            Some(Ok((folder::Wanted::Locate(n), path))) => browser.locate(n, path),
+            Some(Ok((folder::Wanted::ExportReport(contents), path))) => {
+                match std::fs::write(&path, contents) {
+                    Ok(()) => report.push(format!("Exported diagnostics report to {}", path.display())),
+                    Err(err) => report.push(format!(
+                        "Could not export diagnostics report to {}: {err}",
+                        path.display()
+                    )),
+                }
+            }
+            Some(Err(err)) => report.push(format!(
+                "Could not open folder picker ({err}). You can also drag and drop a library folder onto CONTRA."
+            )),
             None => {}
         }
         let latency = align::update(p.align.value(), rack);
@@ -426,6 +780,16 @@ impl BackgroundTask for Tick {
                 let part = rack.parts().get(n).and_then(Option::as_ref);
                 part.map(|p| macros::instrument(p.path.as_deref()))
             });
+            // A script's controls with automation ids take their slots.
+            macros::declare(
+                p,
+                (rack.parts().iter().enumerate()).filter_map(|(n, part)| {
+                    let part = part.as_ref()?;
+                    let widgets = part.view.as_ref()?.tree().widgets.as_slice();
+                    let path = macros::instrument(part.path.as_deref());
+                    Some((n, part.name.as_str(), path, widgets))
+                }),
+            );
         }
         macros::send_targets(p, rack);
         for (part, name, value) in macros::moved(p) {
@@ -439,19 +803,26 @@ impl BackgroundTask for Tick {
         // The looks the scripts sent (a native_ui rebuild among them).
         frames::time("tick", || rack.tick());
         follow::follow(rack, browser);
+        p.shared
+            .scanning
+            .store(browser.scanning(), Ordering::Release);
         let mut view = lock(&p.shared.view);
+        view.applied = p.shared.ui_applied.load(Ordering::Acquire);
         // A closed editor's copy only keeps the report; it catches up on
         // the first tick after the editor opens.
-        let refreshed = match interfaces {
-            Interfaces::Shown => frames::time("copy", || view.refresh(rack, browser, report)),
-            Interfaces::Hidden => view.report(report),
+        let refreshed = match open_epoch {
+            Some(epoch) if epoch == view.open_epoch => {
+                let opened = !view.ready();
+                let changed = frames::time("copy", || view.refresh(rack, browser, report));
+                view.ready_epoch = epoch;
+                opened || changed
+            }
+            _ => view.report(report),
         };
-        // What the requests did shows, whether or not the editor's copy
-        // of the rack noticed (a script's answer to a click).
+        // What the requests did shows immediately via the coalesced editor
+        // waker instead of waiting on a poll timer.
         if refreshed | changed {
-            p.shared
-                .dirty
-                .store(true, std::sync::atomic::Ordering::Release);
+            p.shared.wake_editor();
         }
     }
 }
@@ -465,9 +836,10 @@ fn requests_restoring(p: &ContraParams) -> bool {
 
 pub struct Contra;
 
-impl PluginLogic for Contra {
-    type Params = ContraParams;
-    type DspState = Dsp;
+impl Plugin for Contra {
+    type Shared = ContraParams;
+    type MainThread = ();
+    type Processor = Dsp;
 
     fn bus_layouts() -> Vec<BusLayout> {
         const NAMES: [&str; OUTPUTS] = [
@@ -479,48 +851,67 @@ impl PluginLogic for Contra {
         })]
     }
 
-    /// A new rack at the host's rate. The parts of the one it replaces (a
-    /// rate change) load again into it on the next tick.
-    fn reset(s: &mut Dsp, p: &ContraParams, c: &AudioConfig) {
-        // A reset at the same rate (CLAP's plain reset, a host restarting
-        // its stream) keeps the loaded parts and only ends their notes.
-        if let Some(audio) = &s.audio
-            && s.rate == c.sample_rate
-            && audio.max_block() >= c.max_block_size
-            && let Some(rack) = lock(&p.shared.rack).as_mut()
-        {
-            rack.panic();
-            return;
-        }
-        s.rate = c.sample_rate;
-        s.gain = db_to_linear(p.volume.value());
-        s.input = Vec::with_capacity(EVENTS);
-        s.chunk = Vec::with_capacity(EVENTS);
-        s.moves = Vec::with_capacity(EVENTS);
-        s.until_tick = 0;
-        let rate = c.sample_rate.round() as u32;
-        let Ok(mut store) = Store::new(StoreConfig::DEFAULT) else {
-            s.audio = None;
-            return;
-        };
-        // Other instances in this host share this one's pinned pages.
-        store.share_pages_in_process();
-        store.set_progress(Arc::clone(&p.shared.progress));
-        // A part plays as soon as its plan exists; the sample heads follow.
-        store.defer_heads(true);
-        let (mut rack, audio) = Rack::new(rate, store, c.max_block_size);
-        if let Some(saves) = contra_host::rack::user_saves() {
-            rack.set_saves(saves);
-        }
-        *lock(&p.shared.player) = Some(rack.player());
-        let previous = lock(&p.shared.rack).replace(rack).map(|r| r.save());
-        if let Some(saved) = previous.filter(|s| !s.parts.is_empty()) {
-            let mut requests = lock(&p.shared.requests);
-            if !requests.iter().any(|r| matches!(r, Request::Restore(_))) {
-                requests.insert(0, Request::Restore(saved));
+    fn main_thread(_: &Arc<ContraParams>) {}
+
+    /// The audio side at the host's rate (allocates; main thread). The one
+    /// the last deactivation parked is kept whenever its sample rate matches
+    /// (resizing audio scratch/mix buffers on the main thread if the host's
+    /// `max_block_size` grew); otherwise a new rack is built and the previous
+    /// parts reload on the next tick.
+    fn activate(
+        p: &ContraParams,
+        c: &AudioConfig,
+        cx: &InitContext,
+    ) -> Result<Dsp, PreparationError> {
+        // The tick runs without an editor or an audio block (a load landing).
+        p.shared.set_tasks(cx.tasks::<Tick>());
+        let parked = lock(&p.shared.parked).take();
+        let mut audio = match parked {
+            Some((rate, mut audio)) if rate == c.sample_rate => {
+                audio.resize_max_block(c.max_block_size);
+                Some(audio)
             }
+            _ => build_rack(p, c),
+        };
+        if let Some(audio) = audio.as_mut() {
+            audio.panic();
         }
-        s.audio = Some(audio);
+        // Wake the control tick when an editor is waiting for its first
+        // snapshot or when host state / pending work arrived before activation
+        // (including a sample-rate change that queued a rack reload).
+        if p.shared.shown.load(Ordering::Acquire)
+            || p.shared.has_pending_work()
+            || p.shared.pending_tick.load(Ordering::Acquire)
+        {
+            p.shared.wake_tick();
+        }
+        Ok(Dsp {
+            audio,
+            park: Arc::clone(&p.shared.parked),
+            input: Vec::with_capacity(EVENTS),
+            chunk: Vec::with_capacity(EVENTS),
+            moves: Vec::with_capacity(EVENTS),
+            gain: db_to_linear(p.volume.value()),
+            rate: c.sample_rate,
+            until_tick: 0,
+            was_active: false,
+            latency: p.shared.latency.load(Ordering::Relaxed),
+        })
+    }
+
+    /// Parks the audio side for the next activation (main thread).
+    fn deactivate(s: Dsp) {
+        if let Some(audio) = s.audio {
+            *lock(&s.park) = Some((s.rate, audio));
+        }
+    }
+
+    /// May run on the audio thread (CLAP's plain reset, a host restarting
+    /// its stream): keeps the loaded parts and only ends their notes.
+    fn reset(s: &mut Dsp, _p: &ContraParams) {
+        if let Some(audio) = s.audio.as_mut() {
+            audio.panic();
+        }
     }
 
     fn process(
@@ -531,14 +922,6 @@ impl PluginLogic for Contra {
         cx: &mut ProcessContext,
     ) -> ProcessStatus {
         let frames = b.num_samples();
-        if s.until_tick <= frames {
-            if let Some(tasks) = cx.tasks::<Tick>() {
-                tasks.spawn_coalescing(Tick);
-            }
-            s.until_tick = (s.rate / 20.0) as usize;
-        } else {
-            s.until_tick -= frames;
-        }
         let Some(audio) = s.audio.as_mut() else {
             for ch in 0..b.num_output_channels() {
                 b.output(ch).fill(0.0);
@@ -610,6 +993,9 @@ impl PluginLogic for Contra {
         while start < frames {
             while let Some(&(_, change)) = moves.next_if(|m| m.0 as usize <= start) {
                 match change {
+                    // A host's echo of the editor's own move (one from
+                    // before the latest) would pull the control back.
+                    Change::Macro(n, _) if macros::held(p, n) => {}
                     Change::Macro(n, value) => {
                         if audio.move_macro(n, value)
                             && let Some(last) = p.shared.macro_values.get(n)
@@ -651,6 +1037,9 @@ impl PluginLogic for Contra {
             .is_err()
             {
                 p.shared.fault.store(true, Ordering::Release);
+                if let Some(tasks) = cx.tasks::<Tick>() {
+                    tasks.spawn_coalescing(Tick);
+                }
                 for ch in 0..b.num_output_channels() {
                     b.output(ch).fill(0.0);
                 }
@@ -671,6 +1060,31 @@ impl PluginLogic for Contra {
         }
         s.gain = target;
         cx.set_meter(&p.level, peak.min(1.0));
+        // Event-driven wake: whenever audio returned a LookFrame/Capture/
+        // request or advanced a part's UI/persist epoch, wake `Tick`
+        // immediately (≤ 1 block round-trip). While actively producing sound
+        // with an open editor, keep a 20 Hz housekeeping tick for meters/stats;
+        // when completely silent and idle, spawn 0 ticks.
+        let active = peak > 1e-6 || audio.active_voices() > 0;
+        let urgent = audio.take_wake() || p.shared.pending_tick.load(Ordering::Acquire);
+        let meter_tick = (active || s.was_active) && p.shared.shown.load(Ordering::Relaxed);
+        s.was_active = active;
+        if urgent {
+            if let Some(tasks) = cx.tasks::<Tick>() {
+                p.shared.pending_tick.store(false, Ordering::Release);
+                tasks.spawn_coalescing(Tick);
+            }
+            s.until_tick = (s.rate / 20.0) as usize;
+        } else if meter_tick {
+            if s.until_tick <= frames {
+                if let Some(tasks) = cx.tasks::<Tick>() {
+                    tasks.spawn_coalescing(Tick);
+                }
+                s.until_tick = (s.rate / 20.0) as usize;
+            } else {
+                s.until_tick -= frames;
+            }
+        }
         ProcessStatus::Normal
     }
 
@@ -678,9 +1092,194 @@ impl PluginLogic for Contra {
         s.latency
     }
 
-    fn editor(params: std::sync::Arc<ContraParams>) -> Box<dyn Editor> {
+    fn editor(params: Arc<ContraParams>) -> Box<dyn Editor> {
         editor::editor(params)
     }
 }
 
-moose::plugin! { logic: Contra, params: ContraParams, tasks: [Tick] }
+moose::plugin! { plugin: Contra, params: ContraParams, tasks: [Tick] }
+
+/// Build a fresh rack and its audio side for `c` (allocates; main thread);
+/// `None` when the sample store can't open.
+fn build_rack(p: &ContraParams, c: &AudioConfig) -> Option<RackAudio> {
+    let rate = c.sample_rate.round() as u32;
+    let mut store = Store::new(StoreConfig::DEFAULT).ok()?;
+    // Other instances in this host share this one's pinned pages.
+    store.share_pages_in_process();
+    store.set_progress(Arc::new(contra_host::ProtocolProgress(Arc::clone(
+        &p.shared.progress,
+    ))));
+    // A part plays as soon as its plan exists; the sample heads follow.
+    store.defer_heads(true);
+    let (mut rack, audio) = Rack::new(rate, store, c.max_block_size);
+    // Reads and sample loads run on the rack's own thread, never on the
+    // shared task pool or under the rack lock. Tests load where they ask.
+    if !cfg!(test) {
+        load_in_background(&p.shared, &mut rack);
+    }
+    if let Some(saves) = contra_host::rack::user_saves() {
+        rack.set_saves(saves);
+    }
+    *lock(&p.shared.player) = Some(rack.player());
+    let previous = lock(&p.shared.rack).replace(rack).map(|r| r.save());
+    if let Some(saved) = previous.filter(|s| !s.parts.is_empty()) {
+        let mut requests = lock(&p.shared.requests);
+        if !requests.iter().any(|r| matches!(r, Request::Restore(_))) {
+            requests.insert(0, Request::Restore(saved));
+        }
+    }
+    Some(audio)
+}
+
+moose::enable_rt_paranoid!();
+
+#[cfg(test)]
+mod headless_restore_tests {
+    use std::sync::atomic::Ordering;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use contra_host::state::{Saved, SavedPart};
+    use moose::prelude::*;
+
+    use crate::tests::{BLOCK, RATE, block};
+    use crate::{Contra, ContraParams, Tick};
+
+    fn note_on(key: u8) -> moose::prelude::Event {
+        moose::prelude::Event::new(
+            0,
+            EventBody::NoteOn {
+                group: 0,
+                channel: 0,
+                note: key,
+                velocity: 100,
+            },
+        )
+    }
+
+    /// Regression: opening a DAW project without ever opening the CONTRA editor
+    /// must still wake `Tick` and restore saved parts in both host callback orders
+    /// (`restore` before `activate`, `activate` before `restore`), and across a
+    /// sample-rate change that rebuilds the rack.
+    #[test]
+    fn project_load_restores_parts_without_opening_editor() {
+        moose::core::tasks::warm_pool();
+        let dir = std::env::temp_dir().join(format!(
+            "contra-headless-restore-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sfz = dir.join("tone.sfz");
+        std::fs::write(&sfz, "<region> sample=*sine key=60\n").unwrap();
+
+        let saved = Saved::new(vec![SavedPart::new(
+            0,
+            sfz,
+            contra_host::rack::Mix::DEFAULT,
+        )])
+        .write();
+
+        // Case 1: Host calls load_state (`restore`) BEFORE `activate`, editor never opened.
+        {
+            let (tx, rx) = mpsc::channel();
+            let spawner: moose::prelude::TaskSpawner<Tick> =
+                moose::prelude::TaskSpawner::new(move |_| {
+                    let _ = tx.send(());
+                });
+            let any_tasks = moose::core::tasks::AnyTaskSpawner::new(&spawner);
+            let init_cx = moose::prelude::InitContext::new(Some(any_tasks));
+
+            let params = ContraParams::new();
+            assert!(!params.shared.shown.load(Ordering::Acquire));
+            *params.saved.write().unwrap() = saved.clone();
+            params.restore();
+
+            let mut dsp =
+                <Contra as Plugin>::activate(&params, &AudioConfig::new(RATE, BLOCK), &init_cx)
+                    .expect("activate succeeds");
+            assert!(
+                rx.recv_timeout(Duration::from_millis(500)).is_ok(),
+                "activate must wake Tick for pending restore even when editor is closed"
+            );
+            Tick.run(&params);
+            assert!(
+                crate::lock(&params.shared.rack).as_ref().unwrap().parts()[0].is_some(),
+                "part must be loaded without opening editor (restore -> activate)"
+            );
+            let audio = block(&params, &mut dsp, &[note_on(60)]);
+            assert!(
+                audio.iter().any(|&s| s.abs() > 1e-4),
+                "headless restored part must produce audio"
+            );
+        }
+
+        // Case 2: Host calls `activate` BEFORE load_state (`restore`), editor never opened.
+        {
+            let (tx, rx) = mpsc::channel();
+            let spawner: moose::prelude::TaskSpawner<Tick> =
+                moose::prelude::TaskSpawner::new(move |_| {
+                    let _ = tx.send(());
+                });
+            let any_tasks = moose::core::tasks::AnyTaskSpawner::new(&spawner);
+            let init_cx = moose::prelude::InitContext::new(Some(any_tasks));
+
+            let params = ContraParams::new();
+            let dsp =
+                <Contra as Plugin>::activate(&params, &AudioConfig::new(RATE, BLOCK), &init_cx)
+                    .expect("activate succeeds");
+            // Empty fresh instance with closed editor should not wake Tick needlessly.
+            assert!(
+                rx.try_recv().is_err(),
+                "fresh empty headless instance must not spuriously wake Tick"
+            );
+
+            *params.saved.write().unwrap() = saved;
+            params.restore();
+            assert!(
+                rx.recv_timeout(Duration::from_millis(500)).is_ok(),
+                "restore must wake Tick immediately even when editor is closed"
+            );
+            Tick.run(&params);
+            assert!(
+                crate::lock(&params.shared.rack).as_ref().unwrap().parts()[0].is_some(),
+                "part must be loaded without opening editor (activate -> restore)"
+            );
+
+            // Case 3: Sample-rate change rebuilds the rack while editor stays closed.
+            while rx.try_recv().is_ok() {}
+            <Contra as Plugin>::deactivate(dsp);
+            let mut dsp2 =
+                <Contra as Plugin>::activate(&params, &AudioConfig::new(44_100.0, BLOCK), &init_cx)
+                    .expect("reactivate at new rate succeeds");
+            assert!(
+                rx.recv_timeout(Duration::from_millis(500)).is_ok(),
+                "sample-rate change must wake Tick to reload previous parts when editor is closed"
+            );
+            Tick.run(&params);
+            assert!(
+                crate::lock(&params.shared.rack).as_ref().unwrap().parts()[0].is_some(),
+                "part must reload after sample-rate change without opening editor"
+            );
+            let audio = block(&params, &mut dsp2, &[note_on(60)]);
+            assert!(
+                audio.iter().any(|&s| s.abs() > 1e-4),
+                "headless reloaded part must produce audio after sample-rate change"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, feature = "rt-paranoid"))]
+mod reset_realtime_tests {
+    #[test]
+    fn reset_is_realtime_after_prepare() {
+        moose_test::assert_reset_realtime::<moose::Lifecycle<super::Contra>, f32>(
+            &super::ContraParams::default(),
+            &moose::prelude::AudioConfig::new(48_000.0, 512),
+        );
+    }
+}

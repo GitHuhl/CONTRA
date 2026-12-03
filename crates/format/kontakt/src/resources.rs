@@ -48,7 +48,11 @@ impl Resources {
         path: &Path,
         shared: &mut dyn FnMut(&Path) -> Option<(File, Archive)>,
     ) -> Self {
-        let path = std::path::absolute(path).unwrap_or_else(|_| path.into());
+        let instrument = std::path::absolute(path).unwrap_or_else(|_| path.into());
+        let path = path
+            .canonicalize()
+            .or_else(|_| std::path::absolute(path))
+            .unwrap_or_else(|_| path.into());
         let root = root(&path);
         let mut places = vec![root.clone()];
         places.extend(
@@ -87,23 +91,38 @@ impl Resources {
         }
         Self {
             sources,
-            instrument: path,
+            instrument,
             key: None,
             keyed: false,
             unreadable,
         }
     }
 
+    /// The folder the library's resource container is saved in (a
+    /// `Resources` folder's parent, or the folder of the `.nkr` / `.nicnt`
+    /// holding it); `None` when the library has none.
+    #[must_use]
+    pub fn container_folder(&self) -> Option<PathBuf> {
+        let path = match self.sources.first()? {
+            Source::Loose(p) | Source::Nkr(_, _, p) | Source::Nicnt(_, _, p) => p,
+        };
+        path.parent().map(Path::to_path_buf)
+    }
+
     /// `Resources/<name>` (`data/x.nka`), matched without case; `None` if absent.
     pub fn read(&mut self, name: &str) -> Option<Vec<u8>> {
-        let want = format!("/{}", name.to_lowercase());
+        let normalized = contra_format::paths::normalize_separators(name);
+        let want = format!(
+            "/{}",
+            normalized.trim_start_matches('/').to_ascii_lowercase()
+        );
         let matches = |stored: &str| {
-            format!("/{}", stored.replace(['|', '\\'], "/").to_lowercase()).ends_with(&want)
+            format!("/{}", stored.replace(['|', '\\'], "/").to_ascii_lowercase()).ends_with(&want)
         };
         for i in 0..self.sources.len() {
             let found = match self.sources.get_mut(i)? {
                 Source::Loose(dir) => {
-                    let file = loose_path(dir, name).and_then(|path| File::open(path).ok());
+                    let file = loose_path(dir, &normalized).and_then(|path| File::open(path).ok());
                     file.and_then(|f| {
                         let mut bytes = Vec::new();
                         f.take(LIMIT).read_to_end(&mut bytes).ok()?;
@@ -154,10 +173,14 @@ impl Resources {
     /// Where `Resources/<name>` sits in a loose folder or a `.nicnt`, for a
     /// reader that opens it itself (a convolution response).
     pub(crate) fn locate(&self, name: &str) -> Option<crate::samples::Location> {
-        let want = format!("/{}", name.replace(['|', '\\'], "/").to_lowercase());
+        let normalized = contra_format::paths::normalize_separators(name);
+        let want = format!(
+            "/{}",
+            normalized.trim_start_matches('/').to_ascii_lowercase()
+        );
         self.sources.iter().find_map(|source| match source {
             Source::Loose(dir) => {
-                let file = loose_path(dir, name)?;
+                let file = loose_path(dir, &normalized)?;
                 // Inside the folder, `..` and symlinks resolved.
                 let real = |p: &Path| p.canonicalize().ok();
                 let inside = real(&file)
@@ -201,17 +224,23 @@ impl Resources {
     /// The files anywhere under `Resources/<folder>/` of every source, by
     /// their path from it (`a/b.nui`).
     pub(crate) fn under(&self, folder: &str) -> Vec<String> {
-        let want = format!("resources/{}/", folder.to_lowercase());
+        let folder_norm = contra_format::paths::normalize_separators(folder);
+        let folder_trimmed = folder_norm.trim_matches('/');
+        let want = format!("resources/{}/", folder_trimmed.to_ascii_lowercase());
         let inside = |stored: &str| {
             let stored = stored.replace(['|', '\\'], "/");
-            let at = stored.to_lowercase().find(&want)? + want.len();
+            let at = stored.to_ascii_lowercase().find(&want)? + want.len();
             let name = stored.get(at..)?;
             (!name.is_empty()).then(|| name.to_string())
         };
         let mut names: Vec<String> = Vec::new();
         for source in &self.sources {
             let found: Vec<String> = match source {
-                Source::Loose(dir) => walk(&dir.join(folder), ""),
+                Source::Loose(dir) => {
+                    contra_format::paths::resolve_case_insensitive(dir, folder_trimmed, None)
+                        .map(|sub| walk(&sub, ""))
+                        .unwrap_or_default()
+                }
                 Source::Nicnt(_, table, _) => table
                     .items
                     .iter()
@@ -238,10 +267,10 @@ impl Resources {
             match source {
                 Source::Loose(_) => {}
                 Source::Nicnt(_, table, _) => {
-                    names.extend(table.items.iter().map(|i| i.filename.clone()));
+                    names.extend(table.items.iter().map(|i| i.filename.clone()))
                 }
                 Source::Nkr(_, archive, _) => {
-                    names.extend(archive.members().map(|e| e.name.clone()));
+                    names.extend(archive.members().map(|e| e.name.clone()))
                 }
             }
         }
@@ -292,18 +321,74 @@ pub(crate) fn known_root(path: &Path) -> Option<PathBuf> {
 }
 
 fn find_root(path: &Path) -> Option<PathBuf> {
-    path.ancestors()
-        .skip(1)
-        .take(DEPTH)
-        .find(|dir| {
-            entries(dir).iter().any(|p| {
-                named(p, "Samples")
-                    || named(p, "Resources")
-                    || p.extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("nicnt"))
+    let ancestors: Vec<&Path> = path.ancestors().skip(1).take(DEPTH).collect();
+    // 1. Walk nearest-first: prefer the nearest `.nicnt` registration file so
+    //    libraries with nested `Instruments/Sub/Samples` folders still resolve
+    //    their root `.nicnt` and `Resources/`, unless a nearer ancestor is
+    //    already a complete unregistered library (having its own Instruments,
+    //    Samples and Resources folders) so an enclosing `.nicnt` cannot shadow
+    //    the child library's own resources.
+    for &dir in &ancestors {
+        let children = entries(dir);
+        let has_nicnt = children.iter().any(|p| {
+            p.is_file()
+                && p.extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("nicnt"))
+        });
+        if has_nicnt {
+            return Some(dir.to_path_buf());
+        }
+        let has_instruments = children
+            .iter()
+            .any(|p| p.is_dir() && (named(p, "Instruments") || named(p, "Multis")));
+        let has_samples = children.iter().any(|p| {
+            p.is_dir()
+                && (named(p, "Samples")
+                    || p.file_name().is_some_and(|n| {
+                        let lower = n.to_string_lossy().to_ascii_lowercase();
+                        lower.ends_with(" samples") || lower == "audio"
+                    }))
+        });
+        let has_resources = children.iter().any(|p| p.is_dir() && named(p, "Resources"));
+        if has_instruments && has_samples && has_resources {
+            return Some(dir.to_path_buf());
+        }
+    }
+    // 2. Prefer structural markers anywhere among the ancestors. Only fall
+    //    back to an archive or cache marker when no such structure exists.
+    let mut archive_root = None;
+    for dir in ancestors {
+        let children = entries(dir);
+        let has_core = children
+            .iter()
+            .any(|p| p.is_dir() && (named(p, "Samples") || named(p, "Resources")));
+        let has_instruments = children
+            .iter()
+            .any(|p| p.is_dir() && (named(p, "Instruments") || named(p, "Multis")));
+        let has_named_samples = children.iter().any(|p| {
+            p.is_dir()
+                && p.file_name().is_some_and(|n| {
+                    let lower = n.to_string_lossy().to_ascii_lowercase();
+                    lower.ends_with(" samples") || lower == "audio"
+                })
+        });
+        if has_core || (has_instruments && has_named_samples) {
+            return Some(dir.to_path_buf());
+        }
+        if archive_root.is_none()
+            && children.iter().any(|p| {
+                p.is_file()
+                    && p.extension().is_some_and(|e| {
+                        ["nkr", "nkx", "nkc"]
+                            .iter()
+                            .any(|ext| e.eq_ignore_ascii_case(ext))
+                    })
             })
-        })
-        .map(Path::to_path_buf)
+        {
+            archive_root = Some(dir.to_path_buf());
+        }
+    }
+    archive_root
 }
 
 /// The files under `dir`, by their path from it after `prefix`.
@@ -331,24 +416,13 @@ fn entries(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// Match every component of a loose resource as archive members are matched.
-fn loose_path(root: &Path, name: &str) -> Option<PathBuf> {
-    let normalized = name.replace(['|', '\\'], "/");
-    let mut path = root.to_path_buf();
-    for component in Path::new(&normalized).components() {
-        let std::path::Component::Normal(part) = component else {
-            return None;
-        };
-        let exact = path.join(part);
-        path = if exact.exists() {
-            exact
-        } else {
-            entries(&path)
-                .into_iter()
-                .find(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(part)))?
-        };
-    }
-    Some(path)
+/// A loose resource name consists of normal components relative to Resources.
+fn loose_path(root: &Path, normalized: &str) -> Option<PathBuf> {
+    Path::new(normalized)
+        .components()
+        .all(|part| matches!(part, std::path::Component::Normal(_)))
+        .then(|| contra_format::paths::resolve_case_insensitive(root, normalized, None))
+        .flatten()
 }
 
 fn named(path: &Path, name: &str) -> bool {
@@ -381,11 +455,36 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn resource_key_lookup_keeps_the_caller_alias() {
+        let base =
+            std::env::temp_dir().join(format!("contra-resource-key-alias-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real = base.join("real/Instruments/Patch.nki");
+        let alias = base.join("alias/Patch.nki");
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(alias.parent().unwrap()).unwrap();
+        std::fs::write(&real, b"").unwrap();
+        std::fs::write(
+            base.join("alias/Library.nicnt"),
+            format!("<JDX>{}</JDX><HU>{}</HU>", "aa".repeat(32), "bb".repeat(16)),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let resources = super::Resources::open(&alias);
+        assert_eq!(resources.instrument, alias);
+        assert!(crate::access::library_key(&resources.instrument).is_ok());
+        assert!(crate::access::library_key(&real).is_err());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
     #[test]
     fn library_root_requires_one_unambiguous_nicnt() {
-        let base = std::env::current_dir()
-            .unwrap()
-            .join(format!(".library-root-test-{}", std::process::id()));
+        // Not the crate dir (the test's cwd): writing there touches the source
+        // tree, which reruns contra-plugin's build script and relinks it.
+        let base = std::env::temp_dir().join(format!(".library-root-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base); // a killed run with a reused pid leaves files
         let scratch = Scratch(base.clone());
         let instrument_dir = base.join("Instruments");
         std::fs::create_dir_all(instrument_dir.join("Resources")).unwrap();
@@ -399,4 +498,56 @@ mod tests {
         assert_eq!(super::known_root(&instrument), None);
         drop(scratch);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn structural_library_roots_outrank_a_nearer_archive_cache() {
+    let dir = std::env::temp_dir().join(format!("contra-kontakt-root-{}", std::process::id()));
+    let instruments = dir.join("Instruments");
+    let samples = dir.join("Samples");
+    std::fs::create_dir_all(&instruments).unwrap();
+    std::fs::create_dir_all(&samples).unwrap();
+    std::fs::write(instruments.join("Cache.nkc"), b"").unwrap();
+    let preset = instruments.join("Patch.nki");
+    assert_eq!(find_root(&preset), Some(dir.clone()));
+    std::fs::remove_dir(&samples).unwrap();
+    assert_eq!(find_root(&preset), Some(instruments));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn complete_unregistered_nested_library_is_not_shadowed_by_enclosing_nicnt() {
+    let dir =
+        std::env::temp_dir().join(format!("contra-kontakt-nested-root-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Enclosing bundle with its own `.nicnt` and `Resources/`.
+    std::fs::create_dir_all(dir.join("Resources")).unwrap();
+    std::fs::write(dir.join("Outer.nicnt"), b"").unwrap();
+    std::fs::write(dir.join("Resources/script.txt"), b"outer").unwrap();
+
+    // Complete unregistered nested library with its own Instruments/Samples/Resources.
+    let child = dir.join("ChildLib");
+    std::fs::create_dir_all(child.join("Instruments")).unwrap();
+    std::fs::create_dir_all(child.join("Samples")).unwrap();
+    std::fs::create_dir_all(child.join("Resources")).unwrap();
+    std::fs::write(child.join("Resources/script.txt"), b"child").unwrap();
+    let child_preset = child.join("Instruments/Patch.nki");
+    std::fs::write(&child_preset, b"").unwrap();
+
+    assert_eq!(find_root(&child_preset), Some(child.clone()));
+    let mut child_res = Resources::open(&child_preset);
+    assert_eq!(child_res.read("script.txt").as_deref(), Some(&b"child"[..]));
+
+    // Incomplete nested subfolder (like Evolve R2's `Instruments/Sub/Samples`)
+    // still resolves up to the enclosing `.nicnt` root.
+    let sub = dir.join("Instruments/4 Tonality");
+    std::fs::create_dir_all(sub.join("Samples")).unwrap();
+    let sub_preset = sub.join("Tone.nki");
+    std::fs::write(&sub_preset, b"").unwrap();
+    assert_eq!(find_root(&sub_preset), Some(dir.clone()));
+
+    std::fs::remove_dir_all(&dir).unwrap();
 }

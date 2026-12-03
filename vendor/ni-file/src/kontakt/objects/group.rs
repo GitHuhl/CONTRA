@@ -158,6 +158,14 @@ const PRIVATE_RECORDS: usize = 136;
 const PRIVATE_TRAILER: usize = 24;
 
 impl Group {
+    /// The group's optional `BParGroupDynamics` (`0x4A`) child chunk, if present.
+    pub fn dynamics(&self) -> Result<Option<super::GroupDynamics>, Error> {
+        let Some(chunk) = self.0.find_first(0x4A) else {
+            return Ok(None);
+        };
+        super::GroupDynamics::try_from(chunk).map(Some)
+    }
+
     /// The group insert effect rack (8 slots), stored in the private data.
     pub fn insert_fx(&self) -> Result<super::BParamArrayBParFX8, Error> {
         super::BParamArrayBParFX8::read(self.private_rack_reader()?, 8)
@@ -277,6 +285,33 @@ impl Group {
         let mut bytes = [0; 99];
         source.write(Cursor::new(bytes.as_mut_slice()))?;
         self.0.private_data[start..start + bytes.len()].copy_from_slice(&bytes);
+        Ok(())
+    }
+
+    /// Writes a group snapshot's 24 public bytes over the group's own, as
+    /// Kontakt's snapshot reader sets them: volume, pan, tune
+    /// in octaves (held as the ratio `2^tune`), key tracking, reverse,
+    /// release trigger, its note-monophonic flag, the release-trigger counter
+    /// and the interpolation quality (0 normal, 1 high, 2 ultra). Name, MIDI
+    /// channel, voice group, split point, mute and solo stay the group's.
+    pub fn set_snapshot_params(&mut self, public: &[u8; 24]) -> Result<(), Error> {
+        let mut reader = Cursor::new(&self.0.public_data);
+        reader.read_widestring_utf16()?;
+        let at = usize::try_from(reader.position())
+            .map_err(|_| Error::Static("Group name out of range"))?;
+        let (head, quality) = public.split_at(20);
+        let mut own = head.to_vec();
+        let tune = Cursor::new(head.get(8..12).unwrap_or_default()).read_f32_le()?;
+        own.splice(8..12, 2f32.powf(tune).to_le_bytes());
+        // volume..rls_trig_counter, then past midi channel (2), voice group,
+        // split point (4 each), mute and solo (1 each) to the quality.
+        for (offset, bytes) in [(at, own.as_slice()), (at + 32, quality)] {
+            self.0
+                .public_data
+                .get_mut(offset..offset + bytes.len())
+                .ok_or(Error::Static("Group public data too short"))?
+                .copy_from_slice(bytes);
+        }
         Ok(())
     }
 
@@ -423,5 +458,29 @@ mod tests {
         group.0.private_data[source + 1..source + 3].copy_from_slice(&0x104u16.to_le_bytes());
         group.0.private_data[source] = 1;
         assert!(group.source_identity().is_err());
+    }
+
+    #[test]
+    fn group_dynamics_reads_optional_0x4a_child_and_detects_nonzero_values() {
+        let mut group = Group(StructuredObject {
+            version: 1,
+            private_data: Vec::new(),
+            public_data: Vec::new(),
+            children: Vec::new(),
+        });
+        assert_eq!(group.dynamics().unwrap(), None);
+
+        let mut data = vec![0, 0x10, 0];
+        for i in 0..64 {
+            let v: f32 = if i == 5 { 0.5 } else { 0.0 };
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        group
+            .0
+            .children
+            .push(crate::kontakt::Chunk { id: 0x4A, data });
+        let dyn_chunk = group.dynamics().unwrap().unwrap();
+        assert!(dyn_chunk.has_nonzero());
+        assert_eq!(dyn_chunk.values[5], 0.5);
     }
 }

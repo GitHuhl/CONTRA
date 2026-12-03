@@ -58,6 +58,7 @@ fn plan_of(store: &mut Store, level: f32) -> Plan {
 
 fn part(name: &str) -> Part {
     Part {
+        editor_state: Default::default(),
         path: None,
         source: None,
         recall: contra_engine::Recall::Restart,
@@ -67,15 +68,18 @@ fn part(name: &str) -> Part {
         mix: Mix::DEFAULT,
         solo: false,
         mute: false,
+        note_length: false,
         script: Default::default(),
         plan: None,
         delays: None,
         view: None,
         slot_types: Vec::new(),
         slot_responses: Vec::new(),
+        load_overrides: Default::default(),
         modified: false,
         named: Default::default(),
         sounds: Default::default(),
+        mixer: Default::default(),
     }
 }
 
@@ -145,6 +149,52 @@ fn parts_listen_on_their_channel_and_play_into_their_output() {
     assert!(l0 > 0.05, "part a silent: {l0}");
 }
 
+/// Kontakt's ports A to D: a part on B1 (17) hears channel 1 of port B
+/// only, a part on A1 port A's, and the port rides on a controller's packet
+/// too.
+#[test]
+fn parts_listen_on_their_port_and_channel_a1_to_d16() {
+    let (mut rack, mut audio) = rack();
+    let a = engine(rack.store_mut(), 0.25);
+    let b = engine(rack.store_mut(), 0.5);
+    rack.install(0, a, part("a"));
+    rack.install(1, b, part("b"));
+    for (n, channel) in [(0, 1), (1, 17)] {
+        let output = n as u8;
+        rack.set_mix(
+            n,
+            Mix {
+                channel,
+                output,
+                ..Mix::DEFAULT
+            },
+        );
+    }
+    let on_port = |port: u8| match note(0) {
+        Event::NoteOn {
+            note,
+            velocity,
+            tune,
+        } => Event::NoteOn {
+            note: HostNote { port, ..note },
+            velocity,
+            tune,
+        },
+        other => other,
+    };
+    let [l0, l1] = play(&mut audio, &[(0, on_port(1))]);
+    assert!(l0.abs() < 1e-4, "A1 heard port B: {l0}");
+    assert!(l1 > 0.1, "B1 silent: {l1}");
+    let [l0, _] = play(&mut audio, &[(0, on_port(0))]);
+    assert!(l0 > 0.05, "A1 silent on port A: {l0}");
+    let cc = Event::midi1(0xB0, 7, 100);
+    let Event::Ump([word, extra]) = cc else {
+        panic!("a MIDI 1 controller is a UMP: {cc:?}")
+    };
+    let on_b = Event::Ump([word | 1 << 24, extra]);
+    assert_eq!((on_b.port(), on_b.port_channel()), (Some(1), Some(16)));
+}
+
 #[test]
 fn master_solo_and_panic_reach_the_audio_side() {
     let (mut rack, mut audio) = rack();
@@ -197,6 +247,74 @@ fn a_new_part_swaps_in_while_audio_runs_and_the_old_one_is_freed_off_audio() {
     assert!(gone.abs() < 1e-4);
     rack.tick();
     assert!(rack.stats().is_some());
+}
+
+/// A swap under a held note, as Kontakt loading over a playing
+/// instrument: the old voice fades out (never cut dead, never left
+/// sounding), the new instrument starts nothing for the key still held,
+/// and the key's note-off and next press sound one voice, not two.
+#[test]
+fn a_swap_under_a_held_note_leaves_no_voice_stuck_dropped_or_doubled() {
+    let (mut rack, mut audio) = rack();
+    let a = engine(rack.store_mut(), 0.25);
+    rack.install(0, a, part("a"));
+    let [held, _] = play(&mut audio, &[(0, note(0))]);
+    assert!(held > 0.1, "{held}");
+    let b = engine(rack.store_mut(), 0.5);
+    rack.install(0, b, part("b"));
+    audio.process(BLOCK, &[]);
+    let fading = level(&audio, 0);
+    assert!(
+        fading > 0.0 && fading < held,
+        "the old voice fades out: {held} → {fading}"
+    );
+    let [after, _] = play(&mut audio, &[]);
+    assert!(after.abs() < 1e-4, "a voice outlived the swap: {after}");
+    let off = Event::NoteOff(contra_engine::HostPattern {
+        port: 0,
+        channel: 0,
+        key: 60,
+        id: -1,
+        clap: true,
+    });
+    let [released, _] = play(&mut audio, &[(0, off)]);
+    assert!(released.abs() < 1e-4, "{released}");
+    let [again, _] = play(&mut audio, &[(0, note(0))]);
+    let (mut alone, mut audio_alone) = self::rack();
+    let b = engine(alone.store_mut(), 0.5);
+    alone.install(0, b, part("b"));
+    let [once, _] = play(&mut audio_alone, &[(0, note(0))]);
+    assert!(
+        (again - once).abs() < 1e-3,
+        "{again} is not one voice ({once})"
+    );
+    let [ended, _] = play(&mut audio, &[(0, off)]);
+    assert!(ended.abs() < 1e-4, "the new voice stuck: {ended}");
+}
+
+/// Swapping between two instruments 50 times holds no more sample pages
+/// than swapping twice.
+#[test]
+fn fifty_swaps_hold_no_more_than_two() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("swap-memory");
+    let _ = std::fs::remove_dir_all(&dir);
+    sfz_library(&dir, "");
+    std::fs::write(dir.join("b.wav"), tone_wav()).unwrap();
+    std::fs::write(dir.join("y.sfz"), "<region> sample=b.wav key=60\n").unwrap();
+    let (mut rack, mut audio) = rack();
+    let mut at = Vec::new();
+    for n in 0..50 {
+        let file = if n % 2 == 0 { "x.sfz" } else { "y.sfz" };
+        rack.load(0, &dir.join(file)).unwrap();
+        play(&mut audio, &[(0, note(0))]);
+        rack.tick();
+        at.push(rack.store().pinned_bytes());
+    }
+    // Process RSS is not checked: other tests in this binary allocate in parallel, so it
+    // measured their noise (a release gate failed on 4.7 MiB "growth").
+    assert_eq!(at[49], at[1], "sample pages held: {at:?}");
+    assert!(at[49] > 0);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -512,6 +630,8 @@ fn loading_response(wav: &[u8], name: &str) -> (Rack, RackAudio) {
         envelope: None,
         mix: None,
         size: [1.0, 1.0],
+        length: 1.0,
+        window_whole: false,
     };
     plan.impulse_laws = vec![("room".into(), law)];
     let sample = ir::Sample {
@@ -523,6 +643,7 @@ fn loading_response(wav: &[u8], name: &str) -> (Rack, RackAudio) {
         frames: 0,
         rate: 0,
         keystream: None,
+        raw: None,
     };
     plan.responses = vec![("half".into(), sample)];
     let script = contra_ksp::compile(
@@ -550,10 +671,51 @@ fn loading_response(wav: &[u8], name: &str) -> (Rack, RackAudio) {
     (rack, audio)
 }
 
+/// A recall reloads the response a script put into a convolution it made
+/// itself (no response yet, `Impulse::NONE`), prepared as a fresh one.
 #[test]
-fn a_response_a_script_loads_later_is_decoded_off_audio_swapped_in_and_saved() {
+fn a_recall_reloads_a_response_into_a_script_made_convolution() {
     use contra_engine::ir;
-    // One frame at half scale, 16-bit stereo.
+    let file = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("rack-none.wav");
+    std::fs::write(&file, half_wav()).unwrap();
+    let (mut rack, _audio) = rack();
+    let mut plan = plan_of(rack.store_mut(), 0.5);
+    plan.inserts = vec![Some(ir::Effect {
+        kind: ir::EffectKind::Convolution {
+            impulse: ir::Impulse::NONE,
+        },
+        bypass: false,
+        output: 1.0,
+        dry: 1.0,
+    })];
+    plan.responses = vec![(
+        "half".into(),
+        ir::Sample {
+            name: "Half.wav".into(),
+            file,
+            offset: 0,
+            len: None,
+            channels: 0,
+            frames: 0,
+            rate: 0,
+            keystream: None,
+            raw: None,
+        },
+    )];
+    assert!(plan.load_response(ir::RackAt::Inserts, 0, "Half", RATE));
+    let Some(Some(ir::Effect {
+        kind: ir::EffectKind::Convolution { impulse },
+        ..
+    })) = plan.inserts.first()
+    else {
+        panic!("no convolution");
+    };
+    assert_eq!(*impulse, 0);
+    assert_eq!(plan.impulse_laws[0].1, plan.slot_shapes.fresh_impulse());
+}
+
+/// One frame at half scale, 16-bit stereo.
+fn half_wav() -> Vec<u8> {
     let half = 16_384i16.to_le_bytes();
     let mut wav = b"RIFF".to_vec();
     wav.extend(40u32.to_le_bytes());
@@ -566,7 +728,13 @@ fn a_response_a_script_loads_later_is_decoded_off_audio_swapped_in_and_saved() {
     wav.extend(b"data");
     wav.extend(4u32.to_le_bytes());
     wav.extend(half.iter().chain(&half));
-    let (mut rack, mut audio) = loading_response(&wav, "rack-half.wav");
+    wav
+}
+
+#[test]
+fn a_response_a_script_loads_later_is_decoded_off_audio_swapped_in_and_saved() {
+    use contra_engine::ir;
+    let (mut rack, mut audio) = loading_response(&half_wav(), "rack-half.wav");
     rack.tick();
     let [half, _] = play(&mut audio, &[]);
     assert!(
@@ -743,6 +911,47 @@ fn a_sound_tab_decay_edit_is_heard_from_the_next_note() {
     );
 }
 
+/// A Lua script's state comes back on reload even when restoring it waits:
+/// `onLoad` here, as UVI's layer loads do, finishes in a task after a
+/// `wait`. The save must hold what the task set, not what was there before.
+#[test]
+fn a_lua_state_restored_after_a_wait_saves_as_restored() {
+    use contra_engine::ir;
+    let source = r#"
+        local layer = "default"
+        function onSave() return {layer = layer} end
+        function onLoad(data) run(function() wait(50) layer = data.layer end) end
+    "#;
+    let instrument = |saved: Vec<String>| ir::Instrument {
+        scripts: vec![ir::Script {
+            name: "state".into(),
+            slot: 0,
+            dialect: ir::Dialect::Lua,
+            source: source.into(),
+            saved,
+            data: Vec::new(),
+            links: Vec::new(),
+            container: None,
+            player: false,
+        }],
+        ..ir::Instrument::DEFAULT
+    };
+    let state = |rack: &Rack| {
+        let saved = rack.saved_scripts(0);
+        saved[0].iter().find(|s| s.starts_with("__state=")).cloned()
+    };
+    let saved = vec![r#"__state={["layer"]="chosen",}"#.to_owned()];
+    let (mut rack, mut audio) = rack();
+    rack.load_ir(0, instrument(saved.clone()), None).unwrap();
+    // A save asked for every block, over 200 ms: the wait ends inside it.
+    for _ in 0..40 {
+        rack.tick();
+        audio.process(BLOCK, &[]);
+    }
+    rack.tick();
+    assert_eq!(state(&rack), Some(saved[0].clone()));
+}
+
 /// A million-cell persistent array is captured a budget of cells a block,
 /// never all in one; an idle script is not read again, and what a callback
 /// wrote reaches the save once the next capture is read.
@@ -765,6 +974,8 @@ fn a_big_persistent_array_is_captured_over_blocks_and_saves_what_changed() {
             saved: Vec::new(),
             data: Vec::new(),
             links: Vec::new(),
+            container: None,
+            player: false,
         }],
         ..ir::Instrument::DEFAULT
     };
@@ -806,7 +1017,9 @@ fn a_big_persistent_array_is_captured_over_blocks_and_saves_what_changed() {
 
 /// An instrument read from "a.nki" whose one script keeps `$knob` and
 /// counts, in `$marker`, init (5) and each persistence-changed (+1); its
-/// snapshot type is `kind`, its saved values `saved`.
+/// snapshot type is `kind`, its saved values `saved`. It does not call
+/// `read_persistent_var` there: Kontakt rejects it outside on init
+/// (conformance `place_read_persistent_var_pc`); the recalled value has landed.
 fn snapshot_of(kind: u8, saved: &[&str]) -> contra_engine::ir::Instrument {
     use contra_engine::ir;
     let source = format!(
@@ -820,8 +1033,6 @@ fn snapshot_of(kind: u8, saved: &[&str]) -> contra_engine::ir::Instrument {
         end on
         on persistence_changed
             $marker := $marker + 1
-            $knob := 0
-            read_persistent_var($knob)
         end on"
     );
     ir::Instrument {
@@ -833,6 +1044,8 @@ fn snapshot_of(kind: u8, saved: &[&str]) -> contra_engine::ir::Instrument {
             saved: saved.iter().map(|&s| s.to_owned()).collect(),
             data: Vec::new(),
             links: Vec::new(),
+            container: None,
+            player: false,
         }],
         ..ir::Instrument::DEFAULT
     }
@@ -1132,6 +1345,8 @@ fn an_array_saved_by_path_loads_back_and_a_file_of_another_array_does_not() {
             saved: Vec::new(),
             data: Vec::new(),
             links: Vec::new(),
+            container: None,
+            player: false,
         }],
         ..ir::Instrument::DEFAULT
     };
@@ -1154,6 +1369,81 @@ fn an_array_saved_by_path_loads_back_and_a_file_of_another_array_does_not() {
     assert!(saved.contains(&"$result 11230000".to_owned()), "{saved:?}");
 }
 
+/// KSP manual (`save_midi_file`, `load_midi_file`, `on async_complete`):
+/// outside `on init` both run asynchronously and report through
+/// `$NI_ASYNC_EXIT_STATUS`. A save writes the MIDI object into the rack's
+/// save folder (never the library); `load_midi_file` replaces the object
+/// with the file's events.
+#[test]
+fn a_midi_object_saves_and_a_midi_file_loads_after_init() {
+    use contra_engine::midi_file::{Area, Event, Smf, write};
+    let scratch = Scratch::new("midi-files");
+    let dir = scratch.0.clone();
+    std::fs::create_dir_all(&dir).unwrap();
+    let smf = Smf {
+        events: vec![Event {
+            command: 0x90,
+            byte1: 64,
+            byte2: 100,
+            length: 240,
+            ..Event::default()
+        }],
+        division: 480,
+        tracks: 1,
+        area: Area::WHOLE,
+    };
+    std::fs::write(dir.join("in.mid"), write(&smf).unwrap()).unwrap();
+    let saves = dir.join("saves");
+    let mine = saves.join(dir.strip_prefix("/").unwrap_or(&dir));
+    std::fs::create_dir_all(&mine).unwrap();
+    let source = format!(
+        "on init
+            declare $step
+            declare $id
+            declare $result
+            make_persistent($result)
+            mf_set_buffer_size(4)
+        end on
+        on note
+            $id := mf_insert_event(0, 0, $MIDI_COMMAND_NOTE_ON, 60, 100)
+            $id := save_midi_file(\"{0}/out.mid\")
+        end on
+        on async_complete
+            select $step
+                case 0
+                    $result := $NI_ASYNC_EXIT_STATUS
+                    $id := load_midi_file(\"{0}/in.mid\")
+                case 1
+                    mf_get_first(-1)
+                    $result := $result * 10 + $NI_ASYNC_EXIT_STATUS
+                    $result := $result * 1000 + mf_get_byte_one()
+            end select
+            inc($step)
+        end on",
+        dir.display()
+    );
+    let (mut rack, mut audio) = rack();
+    rack.set_saves(saves.clone());
+    let instrument = scripted(&dir.join("i.nki"), contra_engine::ir::Dialect::Ksp, &source);
+    rack.load_ir(0, instrument, None).unwrap();
+    audio.process(BLOCK, &[(0, note(0))]);
+    run(&mut rack, &mut audio, 16);
+    let saved = saved_now(&mut rack, &mut audio);
+    let written = std::fs::read(mine.join("out.mid")).expect("the save lands in the save folder");
+    let back = contra_engine::midi_file::read(&written).expect("a MIDI file");
+    assert!(
+        back.events
+            .iter()
+            .any(|e| e.command == 0x90 && e.byte1 == 60)
+    );
+    assert!(
+        !dir.join("out.mid").exists(),
+        "a save never writes the library"
+    );
+    // Saved 1, loaded 1, the loaded file's note 64.
+    assert!(saved.contains(&"$result 11064".to_owned()), "{saved:?}");
+}
+
 /// Some blocks and ticks, for a script's waits and the control side.
 fn run(rack: &mut Rack, audio: &mut RackAudio, blocks: usize) {
     for _ in 0..blocks {
@@ -1163,17 +1453,24 @@ fn run(rack: &mut Rack, audio: &mut RackAudio, blocks: usize) {
 }
 
 /// An instrument at `source` with one script.
-fn scripted(source: &std::path::Path, code: &str) -> contra_engine::ir::Instrument {
+fn scripted(
+    source: &std::path::Path,
+    dialect: contra_engine::ir::Dialect,
+    code: &str,
+) -> contra_engine::ir::Instrument {
     use contra_engine::ir;
     ir::Instrument {
         source_path: Some(source.to_owned()),
         scripts: vec![ir::Script {
             name: "s".into(),
             slot: 0,
+            dialect,
             source: code.to_owned(),
             saved: Vec::new(),
             data: Vec::new(),
             links: Vec::new(),
+            container: None,
+            player: false,
         }],
         ..ir::Instrument::DEFAULT
     }
@@ -1184,6 +1481,7 @@ fn scripted(source: &std::path::Path, code: &str) -> contra_engine::ir::Instrume
 /// the answer goes on as a save or load by path under them.
 #[test]
 fn an_array_saved_by_dialog_loads_back_from_the_file_picked() {
+    use contra_engine::ir;
     let scratch = Scratch::new("array-dialog");
     let saves = scratch.0.join("saves");
     let source = scratch.0.join("lib/x.nki");
@@ -1208,7 +1506,8 @@ fn an_array_saved_by_dialog_loads_back_from_the_file_picked() {
         end on";
     let (mut rack, mut audio) = rack();
     rack.set_saves(saves.clone());
-    rack.load_ir(0, scripted(&source, code), None).unwrap();
+    rack.load_ir(0, scripted(&source, ir::Dialect::Ksp, code), None)
+        .unwrap();
     audio.process(BLOCK, &[(0, note(0))]);
     run(&mut rack, &mut audio, 4);
     let pick = rack.pick().expect("the save asks for a file");
@@ -1223,6 +1522,45 @@ fn an_array_saved_by_dialog_loads_back_from_the_file_picked() {
     let written = std::fs::read_to_string(own.join("Mine.nka"));
     assert_eq!(written.unwrap(), "%perf\n4\n5\n");
     assert!(saved.contains(&"$result 145".to_owned()), "{saved:?}");
+}
+
+/// A UVI script's own presets: `browseForFile` asks the editor, `saveState`
+/// is written under the instrument's saves, and a later load of the
+/// instrument reads it back as the bank's own file.
+#[test]
+fn a_script_preset_saved_to_disk_loads_after_a_reload() {
+    use contra_engine::ir;
+    let scratch = Scratch::new("script-presets");
+    let saves = scratch.0.join("saves");
+    let source = scratch.0.join("lib/x.uvip");
+    let code = r#"
+        local air = Knob('air', 0, 0, 100)
+        function onNote(e)
+            browseForFile('save', 'Save', '', '*.VHFPreset', function(t)
+                air.value = 40
+                saveState(t.result)
+            end)
+        end"#;
+    let (mut rack, mut audio) = rack();
+    rack.set_saves(saves.clone());
+    rack.load_ir(0, scripted(&source, ir::Dialect::Lua, code), None)
+        .unwrap();
+    audio.process(BLOCK, &[(0, note(0))]);
+    run(&mut rack, &mut audio, 4);
+    let pick = rack.pick().expect("browseForFile asks for a file");
+    assert!(pick.save, "{pick:?}");
+    rack.picked(Some("Mine"));
+    run(&mut rack, &mut audio, 40);
+    let own = saves.join(source.strip_prefix("/").unwrap_or(&source));
+    let written = std::fs::read_to_string(own.join("Mine.VHFPreset")).expect("written");
+    assert!(written.contains(r#"["air"]=40"#), "{written}");
+    // Loaded again, the script opens the preset it saved.
+    let reload =
+        "local air = Knob('air', 0, 0, 100)\nfunction onInit() loadState('Mine.VHFPreset') end";
+    rack.load_ir(0, scripted(&source, ir::Dialect::Lua, reload), None)
+        .unwrap();
+    let saved = saved_now(&mut rack, &mut audio);
+    assert!(saved.iter().any(|e| e == "air=40"), "{saved:?}");
 }
 
 /// An install fades out the engine it replaces instead of cutting its
@@ -1276,6 +1614,8 @@ fn a_rack_without_a_save_folder_writes_nothing() {
             saved: Vec::new(),
             data: Vec::new(),
             links: Vec::new(),
+            container: None,
+            player: false,
         }],
         ..ir::Instrument::DEFAULT
     };
@@ -1314,6 +1654,8 @@ fn an_array_loaded_in_init_saves_one_ended_line_per_value() {
             saved: Vec::new(),
             data: Vec::new(),
             links: Vec::new(),
+            container: None,
+            player: false,
         }],
         ..ir::Instrument::DEFAULT
     };
@@ -1482,18 +1824,21 @@ fn ramp_output(defer: bool) -> Vec<f32> {
 }
 
 #[test]
-fn a_note_before_its_heads_load_starts_from_the_samples_first_frame() {
+fn a_note_before_its_heads_load_stays_in_phase_without_stalling() {
     let loaded = ramp_output(false);
     let waited = ramp_output(true);
     let first = |v: &[f32]| v.iter().position(|x| x.abs() > 1e-4).unwrap();
     let (a, b) = (first(&loaded), first(&waited));
-    assert!(
-        waited[b] < 0.12,
-        "the note joined mid-sample at {}",
-        waited[b]
-    );
-    for (x, y) in loaded[a..a + 300].iter().zip(&waited[b..b + 300]) {
-        assert!((x - y).abs() < 1e-3, "the attack differs: {x} vs {y}");
+    assert_eq!(a, 0, "preloaded note sounds at frame 0");
+    assert!(b > 0, "deferred head starts silent until the page arrives");
+    // A voice never stalls for storage (02-ENGINE.md §5): once the page arrives
+    // at frame `b`, its cursor is already at frame `b`, staying phase-aligned
+    // with any preloaded layer rather than skewing back to frame 0.
+    for (x, y) in loaded[b..b + 300].iter().zip(&waited[b..b + 300]) {
+        assert!(
+            (x - y).abs() < 1e-3,
+            "deferred voice must join in phase at frame {b}: {x} vs {y}"
+        );
     }
 }
 
@@ -1626,61 +1971,6 @@ fn tone_wav() -> Vec<u8> {
     wav
 }
 
-/// An instrument playing each WAV file in `files` (as [`tone_wav`] writes
-/// them) on its key, one group, as a Kontakt instrument read into the IR.
-fn toned(
-    source: &std::path::Path,
-    files: &[(std::path::PathBuf, u8)],
-) -> contra_engine::ir::Instrument {
-    use contra_engine::ir;
-    let samples = files
-        .iter()
-        .map(|(file, _)| ir::Sample {
-            name: file.file_stem().unwrap().to_string_lossy().into_owned(),
-            file: file.clone(),
-            offset: 0,
-            len: None,
-            channels: 1,
-            frames: 4800,
-            rate: 48_000,
-            keystream: None,
-        })
-        .collect();
-    let zones = files
-        .iter()
-        .enumerate()
-        .map(|(n, &(_, key))| ir::Zone {
-            id: n as u32,
-            mix: Vec::new(),
-            sample: n,
-            keys: key..=key,
-            velocities: 1..=127,
-            velocity_fade: (0, 0),
-            key_fade: (0, 0),
-            root: key,
-            tune: 0.0,
-            volume_db: 0.0,
-            pan: 0.0,
-            start: 0,
-            end: 4800,
-            start_mod: 0,
-            loops: Vec::new(),
-            reverse: false,
-            slot: 0,
-        })
-        .collect();
-    ir::Instrument {
-        name: "x".into(),
-        source_path: Some(source.to_owned()),
-        samples,
-        groups: vec![ir::Group {
-            zones,
-            ..ir::Group::DEFAULT
-        }],
-        ..ir::Instrument::DEFAULT
-    }
-}
-
 /// The loudest block mean while a note plays.
 fn loudest(audio: &mut RackAudio) -> f32 {
     audio.process(BLOCK, &[(0, note(0))]);
@@ -1693,6 +1983,81 @@ fn loudest(audio: &mut RackAudio) -> f32 {
 }
 
 #[test]
+fn browser_keeps_protected_uvi_banks_without_listable_programs() {
+    use contra_host::browser::Browser;
+    use contra_library::{Format, ProtectionSystem};
+    use std::time::{Duration, Instant};
+
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("protected-uvi-browser");
+    let _ = std::fs::remove_dir_all(&root);
+    let banks = root.join("banks");
+    std::fs::create_dir_all(banks.join("Nested")).unwrap();
+
+    // Clear UFS directory metadata with one unlinked protected member.
+    let mut bank = vec![0; 320];
+    bank[..4].copy_from_slice(b"UFS2");
+    bank[4..8].copy_from_slice(&3u32.to_le_bytes());
+    let mut record = vec![0; 289];
+    record[..4].copy_from_slice(&0x6758_50e4u32.to_le_bytes());
+    record[4..14].copy_from_slice(b"Sample.bin");
+    record[260..268].copy_from_slice(&16u64.to_le_bytes());
+    record[268..276].copy_from_slice(&320u64.to_le_bytes());
+    record[276] = 9;
+    bank.extend_from_slice(&(record.len() as u64).to_le_bytes());
+    bank.extend_from_slice(&record);
+    let size = bank.len() as u64;
+    bank[32..40].copy_from_slice(&size.to_le_bytes());
+    let locked = banks.join("Locked.ufs");
+    std::fs::write(&locked, &bank).unwrap();
+    std::fs::write(banks.join("Nested/Locked.ufs"), &bank).unwrap();
+    bank[320 + 8 + 276] = 0;
+    std::fs::write(banks.join("Empty.ufs"), &bank).unwrap();
+    assert!(contra_format_uvi::programs(&locked).unwrap().is_empty());
+
+    let cache_dir = root.join("cache");
+    // Seed the old index exactly as the previous browser would have done.
+    let mut cache = contra_library::Cache::default();
+    contra_library::scan(
+        &[contra_library::Root {
+            path: banks.clone(),
+            single: false,
+            auto: false,
+        }],
+        &contra_library::Progress::default(),
+        &mut cache,
+        &|path| contra_format_uvi::programs(path).map_err(|e| e.to_string()),
+    )
+    .unwrap();
+    let index = cache_dir.join("contra-v3/library-index.json");
+    cache.save(&index).unwrap();
+    let mut old: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&index).unwrap()).unwrap();
+    old["version"] = 2.into();
+    std::fs::write(&index, serde_json::to_vec(&old).unwrap()).unwrap();
+
+    let mut browser = Browser::open(None, Some(&cache_dir));
+    browser.add_root(banks);
+    let start = Instant::now();
+    while browser.scanning() && start.elapsed() < Duration::from_secs(5) {
+        browser.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!browser.scanning(), "UVI scan did not finish");
+    let libraries = &browser.catalog.libraries;
+    assert_eq!(libraries.len(), 2, "{libraries:?}");
+    for name in ["Locked", "Nested"] {
+        let library = libraries.iter().find(|l| l.name == name).unwrap();
+        assert_eq!(library.format, Format::Uvi);
+        assert!(library.presets.is_empty());
+        assert_eq!(
+            library.protection.system(),
+            Some(&ProtectionSystem::PaceIlok)
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn a_moved_library_is_said_once_offered_found_and_plays_once_taken() {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("moved-library");
     let _ = std::fs::remove_dir_all(&dir);
@@ -1700,15 +2065,14 @@ fn a_moved_library_is_said_once_offered_found_and_plays_once_taken() {
     std::fs::create_dir_all(&found).unwrap();
     std::fs::create_dir_all(dir.join("inst")).unwrap();
     std::fs::write(found.join("a.wav"), tone_wav()).unwrap();
-    let nki = dir.join("inst/x.nki");
-    let instrument = toned(&nki, &[(dir.join("inst/Lib/a.wav"), 60)]);
+    let sfz = dir.join("inst/x.sfz");
+    std::fs::write(&sfz, "<region> sample=Lib/a.wav key=60\n").unwrap();
 
     let (mut rack, mut audio) = rack();
     let mut browser = contra_host::browser::Browser::open(Some(&dir.join("config")), None);
     browser.add_root(dir.join("found"));
     rack.know(&browser);
-    rack.load_ir(0, instrument.clone(), Some(nki.clone()))
-        .unwrap();
+    rack.load(0, &sfz).unwrap();
     // Missing: said once in plain text, and the part plays on without it.
     let said = rack.take_notices();
     assert!(said[0].contains("1 sample not found in "), "{said:?}");
@@ -1723,8 +2087,7 @@ fn a_moved_library_is_said_once_offered_found_and_plays_once_taken() {
     let o = rack.take_offer(&offer).unwrap();
     browser.relink(o.from, o.to);
     rack.know(&browser);
-    assert_eq!(o.path, nki);
-    rack.load_ir(o.part, instrument, Some(o.path)).unwrap();
+    rack.load(o.part, &o.path).unwrap();
     assert!(rack.take_notices().is_empty());
     assert_eq!(browser.prefs.moved.len(), 1);
     let d = &rack.parts()[0].as_ref().unwrap().diagnostics;
@@ -1753,14 +2116,33 @@ fn a_relinked_library_folder_is_remembered_by_the_next_session() {
 
 #[test]
 fn a_purged_group_loads_when_a_script_unpurges_it_and_plays_after() {
+    // By a control later, and while the instrument loads (Morphology's
+    // snapshots pick their sample group in `on persistence_changed`).
+    unpurged_plays(Unpurged::ByControl);
+    unpurged_plays(Unpurged::AtLoad);
+}
+
+/// When the script un-purges the purged group.
+#[derive(PartialEq)]
+enum Unpurged {
+    ByControl,
+    AtLoad,
+}
+
+fn unpurged_plays(when: Unpurged) {
     use contra_engine::ir;
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("unpurge");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("a.wav"), tone_wav()).unwrap();
     std::fs::write(dir.join("b.wav"), tone_wav()).unwrap();
-    let nki = dir.join("x.nki");
-    let mut instrument = toned(&nki, &[(dir.join("a.wav"), 60), (dir.join("b.wav"), 62)]);
+    let sfz = dir.join("x.sfz");
+    std::fs::write(
+        &sfz,
+        "<region> sample=a.wav key=60\n<region> sample=b.wav key=62\n",
+    )
+    .unwrap();
+    let mut instrument = contra_host::instrument::read(&sfz).unwrap();
     // The second group is saved purged, and a button un-purges it.
     let zone = instrument.groups[0].zones.pop().unwrap();
     let mut second = instrument.groups[0].clone();
@@ -1770,19 +2152,29 @@ fn a_purged_group_loads_when_a_script_unpurges_it_and_plays_after() {
     instrument.scripts = vec![ir::Script {
         name: "s".into(),
         slot: 0,
-        source: "on init
-            declare ui_button $go
-        end on
-        on ui_control ($go)
-            purge_group(1, 1)
-        end on"
-            .into(),
+        source: if when == Unpurged::ByControl {
+            "on init
+                declare ui_button $go
+            end on
+            on ui_control ($go)
+                purge_group(1, 1)
+            end on"
+        } else {
+            "on init
+            end on
+            on persistence_changed
+                purge_group(1, 1)
+            end on"
+        }
+        .into(),
         saved: Vec::new(),
         data: Vec::new(),
         links: Vec::new(),
+        container: None,
+        player: false,
     }];
     let (mut rack, mut audio) = rack();
-    rack.load_ir(0, instrument, Some(nki)).unwrap();
+    rack.load_ir(0, instrument, Some(sfz)).unwrap();
     let loudest = |audio: &mut RackAudio, key: u8| {
         // The sample's 0.1 s tail of the last note, gone.
         for _ in 0..400 {
@@ -1808,8 +2200,10 @@ fn a_purged_group_loads_when_a_script_unpurges_it_and_plays_after() {
         top
     };
     assert!(loudest(&mut audio, 60) > 1e-4, "the resident group plays");
-    assert!(loudest(&mut audio, 62) < 1e-6, "a purged group is silent");
-    rack.control(0, 0, None, 1.0, Default::default());
+    if when == Unpurged::ByControl {
+        assert!(loudest(&mut audio, 62) < 1e-6, "a purged group is silent");
+        rack.control(0, 0, None, 1.0, Default::default());
+    }
     // The group loads off the audio thread; the control side builds, the
     // audio side swaps in, a thread reads heads.
     let mut said = Vec::new();
@@ -1820,9 +2214,677 @@ fn a_purged_group_loads_when_a_script_unpurges_it_and_plays_after() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert!(
-        said.iter().any(|s| s.contains("loading purged group")),
-        "{said:?}"
+        !said.iter().any(|s| s.contains("loading purged group")),
+        "operational unpurge messages must not spam rack notices: {said:?}"
     );
     assert!(loudest(&mut audio, 62) > 1e-4, "the unpurged group plays");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn batched_unpurges_load_multiple_groups_without_notice_spam() {
+    use contra_engine::ir;
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("unpurge-batched");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["a.wav", "b.wav", "c.wav"] {
+        std::fs::write(dir.join(name), tone_wav()).unwrap();
+    }
+    let sfz = dir.join("batch.sfz");
+    std::fs::write(
+        &sfz,
+        "<region> sample=a.wav key=60\n<region> sample=b.wav key=62\n<region> sample=c.wav key=64\n",
+    )
+    .unwrap();
+    let mut instrument = contra_host::instrument::read(&sfz).unwrap();
+    let z2 = instrument.groups[0].zones.pop().unwrap();
+    let z1 = instrument.groups[0].zones.pop().unwrap();
+    for z in [z1, z2] {
+        let mut g = instrument.groups[0].clone();
+        g.zones = vec![z];
+        g.purged = true;
+        instrument.groups.push(g);
+    }
+    instrument.scripts = vec![ir::Script {
+        name: "s".into(),
+        slot: 0,
+        source: "on init
+            declare ui_button $go
+        end on
+        on ui_control ($go)
+            purge_group(1, 1)
+            purge_group(2, 1)
+        end on"
+            .into(),
+        saved: Vec::new(),
+        data: Vec::new(),
+        links: Vec::new(),
+        container: None,
+        player: false,
+    }];
+    let (mut rack, mut audio) = rack();
+    rack.load_ir(0, instrument, Some(sfz)).unwrap();
+    rack.control(0, 0, None, 1.0, Default::default());
+    let mut notices = Vec::new();
+    for _ in 0..200 {
+        rack.tick();
+        notices.extend(rack.take_notices());
+        audio.process(BLOCK, &[]);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(
+        notices.is_empty(),
+        "clean batched unpurge should produce zero notices: {notices:?}"
+    );
+    for key in [62u8, 64u8] {
+        for _ in 0..200 {
+            audio.process(BLOCK, &[]);
+        }
+        let on = Event::NoteOn {
+            note: HostNote {
+                port: 0,
+                channel: 0,
+                key,
+                id: -1,
+                clap: true,
+            },
+            velocity: 1.0,
+            tune: 0.0,
+        };
+        audio.process(BLOCK, &[(0, on)]);
+        let mut top = level(&audio, 0).abs();
+        for _ in 0..8 {
+            audio.process(BLOCK, &[]);
+            top = top.max(level(&audio, 0).abs());
+        }
+        assert!(top > 1e-4, "unpurged key {key} should sound, peak {top}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn resize_max_block_preserves_loaded_parts_and_renders_larger_blocks() {
+    let (mut rack, mut audio) = rack();
+    assert_eq!(audio.max_block(), BLOCK);
+    let a = engine(rack.store_mut(), 0.5);
+    rack.install(0, a, part("a"));
+    let [before, _] = play(&mut audio, &[(0, note(0))]);
+    assert!(before > 0.1, "part sounds before resize: {before}");
+
+    // Grow max_block on the main thread without destroying loaded parts.
+    let bigger = BLOCK * 4;
+    audio.resize_max_block(bigger);
+    assert_eq!(audio.max_block(), bigger);
+    audio.process(bigger, &[]);
+    let out = audio.output(0, bigger);
+    assert_eq!(out.len(), bigger);
+    let mean = out.iter().map(|s| s[0]).sum::<f32>() / out.len() as f32;
+    assert!(
+        mean > 0.1,
+        "loaded part keeps sounding across larger block after resize: {mean}"
+    );
+}
+
+#[test]
+fn recall_keep_fades_out_active_audio_without_step_click() {
+    use contra_engine::ir;
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("recall-fade");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // Constant DC WAV so any abrupt cut shows up as a huge sample-to-sample step.
+    let frames = RATE;
+    let mut wav = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
+    for field in [16u32, 1 | (1 << 16), RATE, RATE * 2, 2 | (16 << 16)] {
+        wav.extend(field.to_le_bytes());
+    }
+    wav.extend(b"data");
+    wav.extend((frames * 2).to_le_bytes());
+    for _ in 0..frames {
+        wav.extend(16_384i16.to_le_bytes());
+    }
+    let riff = (wav.len() - 8) as u32;
+    wav.splice(4..8, riff.to_le_bytes());
+    std::fs::write(dir.join("dc.wav"), wav).unwrap();
+    let sfz = dir.join("dc.sfz");
+    std::fs::write(
+        &sfz,
+        "<region> sample=dc.wav key=60 ampeg_attack=0.0 ampeg_release=0.5\n",
+    )
+    .unwrap();
+    let mut inst = contra_host::instrument::read(&sfz).unwrap();
+    inst.source_path = Some(std::path::PathBuf::from("dc.nki"));
+    inst.scripts = vec![ir::Script {
+        name: "s".into(),
+        slot: 0,
+        source: "on init
+            set_snapshot_type(1)
+            declare $knob := 1
+            make_persistent($knob)
+        end on"
+            .into(),
+        saved: Vec::new(),
+        data: Vec::new(),
+        links: Vec::new(),
+        container: None,
+        player: false,
+    }];
+
+    let (mut rack, mut audio) = rack();
+    rack.load_ir(0, inst, Some("dc.nki".into())).unwrap();
+    // Trigger note and wait until DC output is steady.
+    audio.process(BLOCK, &[(0, note(0))]);
+    for _ in 0..8 {
+        audio.process(BLOCK, &[]);
+    }
+    let mut prev = audio.output(0, BLOCK).last().unwrap()[0];
+    assert!(prev > 0.2, "note must be actively sounding: {prev}");
+
+    let generation = rack.parts()[0].as_ref().unwrap().script.generation();
+    let preset = contra_host::instrument::Preset {
+        name: "b".into(),
+        base: "dc.nki".into(),
+        saved: vec![vec!["$knob 99".into()]],
+        effects: false,
+    };
+    assert!(rack.recall(0, &preset, Some(std::path::Path::new("b.nksn"))));
+
+    // Render through the fade-out and measure the largest sample-to-sample jump.
+    let mut max_step = 0.0f32;
+    let mut recalled_done = false;
+    for _ in 0..16 {
+        audio.process(BLOCK, &[]);
+        for sample in audio.output(0, BLOCK) {
+            max_step = max_step.max((sample[0] - prev).abs());
+            prev = sample[0];
+        }
+        rack.tick();
+        if rack.parts()[0].as_ref().unwrap().script.generation() != generation {
+            recalled_done = true;
+            break;
+        }
+    }
+    assert!(recalled_done, "recall must complete after fade-out");
+    assert!(
+        max_step < 0.05,
+        "recall fade-out must not click (max sample delta {max_step})"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn an_install_during_a_recall_fade_carries_on_from_the_faded_level() {
+    use contra_engine::ir;
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("recall-fade-install");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // Constant DC WAV so any abrupt cut shows up as a huge sample-to-sample step.
+    let frames = RATE;
+    let mut wav = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
+    for field in [16u32, 1 | (1 << 16), RATE, RATE * 2, 2 | (16 << 16)] {
+        wav.extend(field.to_le_bytes());
+    }
+    wav.extend(b"data");
+    wav.extend((frames * 2).to_le_bytes());
+    for _ in 0..frames {
+        wav.extend(16_384i16.to_le_bytes());
+    }
+    let riff = (wav.len() - 8) as u32;
+    wav.splice(4..8, riff.to_le_bytes());
+    std::fs::write(dir.join("dc.wav"), wav).unwrap();
+    let sfz = dir.join("dc.sfz");
+    std::fs::write(
+        &sfz,
+        "<region> sample=dc.wav key=60 ampeg_attack=0.0 ampeg_release=0.5\n",
+    )
+    .unwrap();
+    let mut inst = contra_host::instrument::read(&sfz).unwrap();
+    inst.source_path = Some(std::path::PathBuf::from("dc.nki"));
+    inst.scripts = vec![ir::Script {
+        name: "s".into(),
+        slot: 0,
+        source: "on init
+            set_snapshot_type(1)
+            declare $knob := 1
+            make_persistent($knob)
+        end on"
+            .into(),
+        saved: Vec::new(),
+        data: Vec::new(),
+        links: Vec::new(),
+        container: None,
+        player: false,
+    }];
+
+    let (mut rack, mut audio) = rack();
+    rack.load_ir(0, inst, Some("dc.nki".into())).unwrap();
+    // Trigger note and wait until DC output is steady.
+    audio.process(BLOCK, &[(0, note(0))]);
+    for _ in 0..8 {
+        audio.process(BLOCK, &[]);
+    }
+    let mut prev = audio.output(0, BLOCK).last().unwrap()[0];
+    assert!(prev > 0.2, "note must be actively sounding: {prev}");
+
+    let preset = contra_host::instrument::Preset {
+        name: "b".into(),
+        base: "dc.nki".into(),
+        saved: vec![vec!["$knob 99".into()]],
+        effects: false,
+    };
+    assert!(rack.recall(0, &preset, Some(std::path::Path::new("b.nksn"))));
+
+    // Part way down the recall's fade, a new instrument replaces the part.
+    for _ in 0..3 {
+        audio.process(BLOCK, &[]);
+        for sample in audio.output(0, BLOCK) {
+            prev = sample[0];
+        }
+    }
+    let silent = engine(rack.store_mut(), 0.0);
+    rack.install(0, silent, part("next"));
+    let mut max_step = 0.0f32;
+    for _ in 0..16 {
+        audio.process(BLOCK, &[]);
+        for sample in audio.output(0, BLOCK) {
+            max_step = max_step.max((sample[0] - prev).abs());
+            prev = sample[0];
+        }
+    }
+    assert!(
+        max_step < 0.05,
+        "the replaced engine fades from the recall's level (max sample delta {max_step})"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A real multi (`CONTRA_MULTI`) fills a part per slot, and a project
+/// saved with it reopens the same parts by path, with no library scan.
+#[test]
+#[ignore = "reads a Kontakt multi on this machine"]
+fn a_multi_fills_a_part_per_slot_and_reopens_from_a_project() {
+    let Some(multi) = std::env::var_os("CONTRA_MULTI") else {
+        return;
+    };
+    let multi = std::path::PathBuf::from(multi);
+    let (mut first, _audio) = rack();
+    first.load(0, &multi).unwrap();
+    let paths = |r: &Rack| -> Vec<(Option<std::path::PathBuf>, String)> {
+        (r.parts().iter().flatten())
+            .map(|p| (p.path.clone(), p.name.clone()))
+            .collect()
+    };
+    let loaded = paths(&first);
+    assert!(loaded.len() > 1, "{loaded:?}");
+    assert_eq!(loaded[1].0, Some(multi.join("1")));
+    let saved = contra_host::state::Saved::parse(&first.save().write()).unwrap();
+    let (mut second, _audio) = rack();
+    assert_eq!(second.restore(&saved), Vec::new());
+    assert_eq!(paths(&second), loaded);
+}
+
+/// A multi script Kontakt 8 saved (native oracle, `probes/multi_script.lua`)
+/// moves channel 1 to channel 2 in `on midi_in`: a part on channel 2 then
+/// plays what arrives on channel 1, and a project keeps the multi.
+#[test]
+fn a_multi_script_hears_the_rack_first_and_reroutes_its_channels() {
+    let multi = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../format/kontakt/tests/data/multi-script.nkm");
+    let (mut rack, mut audio) = rack();
+    let b = engine(rack.store_mut(), 0.5);
+    rack.install(1, b, part("b"));
+    rack.set_mix(
+        1,
+        Mix {
+            channel: 2,
+            output: 1,
+            ..Mix::DEFAULT
+        },
+    );
+    let [_, alone] = play(&mut audio, &[(0, note(0))]);
+    assert!(
+        alone.abs() < 1e-4,
+        "channel 2 heard channel 1 with no multi script: {alone}"
+    );
+    rack.set_multi(Some(&multi));
+    assert!(rack.take_notices().is_empty());
+    let [_, routed] = play(&mut audio, &[(0, note(0))]);
+    assert!(
+        routed > 0.1,
+        "the multi script did not move channel 1 to 2: {routed}"
+    );
+    assert_eq!(rack.save().multi.as_deref(), Some(multi.as_path()));
+}
+
+/// Polls `b` until its scan is in (as the browser tests above do).
+fn settle(b: &mut contra_host::browser::Browser) {
+    for _ in 0..20_000 {
+        b.poll();
+        if !b.scanning() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    panic!("the scan never finished");
+}
+
+/// A library folder at `at` with one instrument, `x.sfz`, playing `a.wav`.
+fn sfz_library(at: &std::path::Path, extra: &str) {
+    std::fs::create_dir_all(at).unwrap();
+    std::fs::write(at.join("a.wav"), tone_wav()).unwrap();
+    let sfz = format!("<region> sample=a.wav key=60\n{extra}");
+    std::fs::write(at.join("x.sfz"), sfz).unwrap();
+}
+
+#[test]
+fn a_saved_state_loads_from_a_moved_library() {
+    use contra_host::browser::Browser;
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("relocate-state");
+    let _ = std::fs::remove_dir_all(&dir);
+    let (old, new) = (dir.join("hdd/Strings"), dir.join("ssd/Vendor/Strings"));
+    sfz_library(&old, "");
+    std::fs::create_dir_all(dir.join("ssd")).unwrap();
+    let config = dir.join("config");
+    let json = {
+        let (mut rack, _audio) = rack();
+        let mut b = Browser::open(Some(&config), None);
+        b.add_root(dir.join("hdd"));
+        b.add_root(dir.join("ssd"));
+        settle(&mut b);
+        assert_eq!(b.catalog.libraries.len(), 1);
+        rack.know(&b);
+        rack.load(0, &old.join("x.sfz")).unwrap();
+        let saved = rack.save();
+        assert_eq!(saved.ids.len(), 1);
+        assert_eq!(saved.ids[0].relative, std::path::Path::new("x.sfz"));
+        saved.write()
+    };
+    // Moved while the project was closed.
+    std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+    std::fs::rename(&old, &new).unwrap();
+    let mut b = Browser::open(Some(&config), None);
+    assert_eq!(
+        b.catalog.libraries.len(),
+        1,
+        "the index lists it before any scan"
+    );
+    let (mut part_rack, mut audio) = rack();
+    part_rack.know(&b);
+    let saved = contra_host::state::Saved::parse(&json).unwrap();
+    let failed = part_rack.restore(&saved);
+    assert_eq!(failed.len(), 1, "not found yet: {failed:?}");
+    assert!(failed[0].1.contains("moved or is missing"), "{failed:?}");
+    // The scan finds it by identity; the waiting part loads from there.
+    settle(&mut b);
+    assert_eq!(b.prefs.moved, [(old.clone(), new.clone())]);
+    assert_eq!(b.catalog.libraries[0].dir, new);
+    part_rack.know(&b);
+    assert_eq!(part_rack.save().parts[0].path, new.join("x.sfz"));
+    assert!(loudest(&mut audio) > 1e-4, "{}", level(&audio, 1));
+    // A fresh rack resolves the old state at once, through the index.
+    let (mut again, _audio) = rack();
+    again.know(&b);
+    assert!(again.restore(&saved).is_empty());
+    assert_eq!(again.save().parts[0].path, new.join("x.sfz"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn locate_relinks_by_identity_and_refuses_another_library() {
+    use contra_host::browser::Browser;
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("relocate-locate");
+    let _ = std::fs::remove_dir_all(&dir);
+    let (old, new, other) = (
+        dir.join("drive/Lib"),
+        dir.join("elsewhere/Lib"),
+        dir.join("other/Other"),
+    );
+    sfz_library(&old, "");
+    sfz_library(&other, "<region> sample=a.wav key=61\n");
+    let mut b = Browser::open(Some(&dir.join("config")), None);
+    b.add_root(dir.join("drive"));
+    settle(&mut b);
+    // Moved out of every root: offline, still listed.
+    std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+    std::fs::rename(&old, &new).unwrap();
+    b.rescan();
+    settle(&mut b);
+    assert_eq!(b.catalog.libraries.len(), 1);
+    assert_eq!(b.catalog.libraries[0].offline.as_deref(), Some("not found"));
+    // Another library: refused, and said.
+    b.locate(0, other.clone());
+    settle(&mut b);
+    let lost = b.catalog.libraries.iter().find(|l| l.offline.is_some());
+    assert!(
+        lost.is_some_and(|l| l.dir == old),
+        "{:?}",
+        b.catalog.libraries
+    );
+    assert!(
+        b.notices.iter().any(|n| n.contains("still missing")),
+        "{:?}",
+        b.notices
+    );
+    assert!(b.prefs.moved.is_empty());
+    // The same library: relinked and remembered.
+    let n = (b.catalog.libraries.iter())
+        .position(|l| l.offline.is_some())
+        .unwrap();
+    b.locate(n, new.clone());
+    settle(&mut b);
+    assert!(b.catalog.libraries.iter().all(|l| l.offline.is_none()));
+    assert!((b.catalog.libraries.iter()).any(|l| l.dir == new && l.moved_from == [old.clone()]));
+    assert_eq!(b.prefs.moved, [(old, new)]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn old_states_without_identity_still_load_and_are_upgraded() {
+    use contra_host::browser::Browser;
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("relocate-old-state");
+    let _ = std::fs::remove_dir_all(&dir);
+    let lib = dir.join("libs/Lib");
+    sfz_library(&lib, "");
+    let mut b = Browser::open(Some(&dir.join("config")), None);
+    b.add_root(dir.join("libs"));
+    settle(&mut b);
+    let path = lib.join("x.sfz").display().to_string();
+    let json = format!(
+        r#"{{"version": 1, "parts": [{{"part": 0, "path": {path:?}, "channel": 0,
+        "output": 0, "gain": 1.0, "pan": 0.0, "solo": false, "mute": false}}]}}"#
+    );
+    let saved = contra_host::state::Saved::parse(&json).unwrap();
+    assert!(saved.ids.is_empty());
+    let (mut rack, _audio) = rack();
+    rack.know(&b);
+    assert!(rack.restore(&saved).is_empty());
+    assert_eq!(rack.save().ids.len(), 1, "saved again with identity");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A load waiting on a slow disk (a FIFO no one writes yet) holds no
+/// caller: `load` returns at once, the part is not free, and it saves as
+/// what it loads. A later load of the same part is the one that lands.
+#[cfg(unix)]
+#[test]
+fn a_load_blocked_on_the_disk_returns_at_once_and_the_latest_wins() {
+    use std::time::{Duration, Instant};
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("slow-load");
+    let _ = std::fs::remove_dir_all(&dir);
+    sfz_library(&dir, "");
+    let slow = dir.join("slow.sfz");
+    let made = std::process::Command::new("mkfifo").arg(&slow).status();
+    assert!(made.unwrap().success());
+    let (mut rack, _audio) = rack();
+    rack.load_in_background(|| {});
+    let asked = Instant::now();
+    rack.load(0, &slow).unwrap();
+    assert!(
+        asked.elapsed() < Duration::from_millis(500),
+        "no wait on the read"
+    );
+    assert_eq!(rack.in_flight(), 1);
+    assert_eq!(rack.free(), Some(1), "a loading part is not free");
+    assert_eq!(rack.save().parts[0].path, slow, "it saves as what it loads");
+    assert_eq!(rack.finish_loads(), (vec![], vec![]));
+    let latest = dir.join("x.sfz");
+    rack.load(0, &latest).unwrap();
+    // The disk answers: every open of the FIFO reads the instrument. The
+    // writer is left waiting for an open that never comes.
+    std::thread::spawn(move || {
+        for _ in 0..8 {
+            let _ = std::fs::write(&slow, "<region> sample=a.wav key=72\n");
+        }
+    });
+    let mut failed = Vec::new();
+    let until = Instant::now() + Duration::from_secs(20);
+    while rack.in_flight() > 0 && Instant::now() < until {
+        failed.extend(rack.finish_loads().1);
+        std::thread::yield_now();
+    }
+    failed.extend(rack.finish_loads().1);
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(rack.in_flight(), 0, "both loads ended");
+    let part = rack.parts()[0].as_ref().expect("the latest load is in");
+    assert_eq!(part.path.as_deref(), Some(latest.as_path()));
+}
+
+/// A restore whose instrument waits on a slow disk (a FIFO no one writes
+/// yet) returns at once, a save meanwhile keeps the part as the state
+/// had it, and its mix, mute and the rest apply once the load lands.
+#[cfg(unix)]
+#[test]
+fn a_restore_blocked_on_the_disk_returns_at_once_and_its_settings_land_after() {
+    use contra_host::state::{Saved, SavedPart};
+    use std::time::{Duration, Instant};
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("slow-restore");
+    let _ = std::fs::remove_dir_all(&dir);
+    sfz_library(&dir, "");
+    let slow = dir.join("slow.sfz");
+    let made = std::process::Command::new("mkfifo").arg(&slow).status();
+    assert!(made.unwrap().success());
+    let mut part = SavedPart::new(0, slow.clone(), Mix::DEFAULT);
+    (part.channel, part.gain, part.mute) = (3, 0.5, true);
+    let (mut rack, _audio) = rack();
+    rack.load_in_background(|| {});
+    let asked = Instant::now();
+    assert!(rack.restore(&Saved::new(vec![part.clone()])).is_empty());
+    assert!(
+        asked.elapsed() < Duration::from_millis(500),
+        "no wait on the read"
+    );
+    assert_eq!(rack.in_flight(), 1);
+    assert_eq!(rack.save().parts, [part.clone()], "a save keeps the part");
+    // The disk answers: every open of the FIFO reads the instrument.
+    std::thread::spawn(move || {
+        for _ in 0..8 {
+            let _ = std::fs::write(&slow, "<region> sample=a.wav key=60\n");
+        }
+    });
+    let mut failed = Vec::new();
+    let until = Instant::now() + Duration::from_secs(20);
+    while rack.in_flight() > 0 && Instant::now() < until {
+        failed.extend(rack.finish_loads().1);
+        std::thread::yield_now();
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+    let p = rack.parts()[0].as_ref().expect("the restored part is in");
+    assert_eq!((p.mix.channel, p.mix.gain, p.mute), (3, 0.5, true));
+}
+
+#[test]
+fn note_length_switches_live_persists_in_saved_state_and_survives_reinstall() {
+    use contra_engine::NOTE_LENGTH_FADE_SECONDS;
+    use contra_host::state::{Saved, SavedPart};
+
+    let (mut rack, mut audio) = rack();
+    let mut plan = plan_of(rack.store_mut(), 0.5);
+    plan.zones[0].one_shot = true;
+    let plan = Arc::new(plan);
+    let e = Box::new(Engine::new(
+        Arc::clone(&plan),
+        rack.store_mut().client(),
+        RATE,
+    ));
+    rack.install(
+        0,
+        e,
+        Part {
+            path: Some("drums.s20".into()),
+            plan: Some(Arc::clone(&plan)),
+            ..part("drums")
+        },
+    );
+
+    let nl_fade = (NOTE_LENGTH_FADE_SECONDS * 48_000.0).round() as usize;
+    let render_block = |audio: &mut RackAudio, evs: &[(u32, Event)], frames: usize| -> f32 {
+        let mut left = frames;
+        let mut first = true;
+        let mut last = 0.0f32;
+        while left > 0 {
+            let n = left.min(BLOCK);
+            audio.process(n, if first { evs } else { &[] });
+            first = false;
+            last = audio.output(0, n).last().map_or(0.0, |s| s[0]);
+            left -= n;
+        }
+        last
+    };
+    let note_off = Event::NoteOff(contra_engine::HostPattern {
+        port: 0,
+        channel: 0,
+        key: 60,
+        id: -1,
+        clap: false,
+    });
+
+    // Default off: one-shot keeps ringing after note-off.
+    assert!(render_block(&mut audio, &[(0, note(0))], 256) > 0.4);
+    assert!(
+        render_block(&mut audio, &[(0, note_off)], nl_fade * 2) > 0.4,
+        "one-shot rings when note_length is off"
+    );
+    rack.panic();
+    render_block(&mut audio, &[], nl_fade * 2);
+
+    // Toggle on live (no reload): sustains while held, stops after note-off.
+    rack.set_note_length(0, true);
+    assert!(rack.parts()[0].as_ref().unwrap().note_length);
+    assert!(render_block(&mut audio, &[(0, note(0))], 256) > 0.4);
+    assert!(
+        render_block(&mut audio, &[(0, note_off)], nl_fade * 2).abs() < 1e-6,
+        "one-shot stops on note-off when note_length is toggled on live"
+    );
+
+    // Persists in Saved JSON round-trip.
+    let saved = rack.save();
+    assert!(saved.parts[0].note_length);
+    let json = saved.write();
+    let parsed = Saved::parse(&json).unwrap();
+    assert!(parsed.parts[0].note_length);
+    // Legacy JSON without `note_length` deserializes as `false`.
+    let legacy = Saved::new(vec![SavedPart::new(0, "old.nki".into(), Mix::DEFAULT)]);
+    assert!(!legacy.write().contains("note_length"));
+    assert!(!Saved::parse(&legacy.write()).unwrap().parts[0].note_length);
+
+    // Reinstalling a fresh engine into the same slot (as drum swap does) preserves `note_length`.
+    let e2 = Box::new(Engine::new(
+        Arc::clone(&plan),
+        rack.store_mut().client(),
+        RATE,
+    ));
+    rack.install(
+        0,
+        e2,
+        Part {
+            path: Some("drums.s20".into()),
+            plan: Some(plan),
+            ..part("drums")
+        },
+    );
+    assert!(rack.parts()[0].as_ref().unwrap().note_length);
+    assert!(render_block(&mut audio, &[(0, note(0))], 256) > 0.4);
+    assert!(
+        render_block(&mut audio, &[(0, note_off)], nl_fade * 2).abs() < 1e-6,
+        "note_length must survive reinstall/swap"
+    );
 }

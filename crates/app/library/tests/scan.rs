@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use contra_library::{Cache, Folder, Prefs, Progress, Root, clean_name, natural, scan};
+use contra_library::{Cache, Folder, Format, Prefs, Progress, Root, clean_name, natural, scan};
 
 /// A fresh folder holding `files` (path, contents).
 fn tree(name: &str, files: &[(&str, &str)]) -> PathBuf {
@@ -17,14 +17,22 @@ fn tree(name: &str, files: &[(&str, &str)]) -> PathBuf {
     dir
 }
 
+fn programs(bank: &Path) -> Result<Vec<String>, String> {
+    match std::fs::read_to_string(bank).unwrap().as_str() {
+        "bad" => Err("bank: no header".into()),
+        text => Ok(text.lines().map(String::from).collect()),
+    }
+}
+
 fn run(roots: &[Root], cache: &mut Cache) -> contra_library::Catalog {
-    scan(roots, &Progress::default(), cache).unwrap()
+    scan(roots, &Progress::default(), cache, &programs).unwrap()
 }
 
 fn root(dir: &Path) -> Root {
     Root {
         path: dir.to_path_buf(),
         single: false,
+        auto: false,
     }
 }
 
@@ -46,6 +54,10 @@ fn libraries_are_found_named_and_shelved() {
         // Unregistered, under a vendor folder: presets beside samples.
         ("Vendor X/Piano_v1.2 [Kontakt]/Piano.nki", ""),
         ("Vendor X/Piano_v1.2 [Kontakt]/Samples/a.wav", ""),
+        // A loose bank at the root is a library of its own.
+        ("Winds.ufs", "Flute.uvip\nOboe/Oboe.uvip"),
+        ("Winds.png", ""),
+        ("Broken.ufs", "bad"),
         // A folder with no presets is no library.
         ("Docs/readme.txt", ""),
     ];
@@ -61,10 +73,18 @@ fn libraries_are_found_named_and_shelved() {
         .iter()
         .map(|l| (l.name.as_str(), l.vendor.as_str()))
         .collect();
-    assert_eq!(names, [("Areia", "Audio Imperia"), ("Piano", "Vendor X"),]);
+    assert_eq!(
+        names,
+        [
+            ("Areia", "Audio Imperia"),
+            ("Piano", "Vendor X"),
+            ("Winds", "")
+        ]
+    );
 
     let areia = &catalog.libraries[0];
     assert!(areia.registered);
+    assert_eq!(areia.format, Format::Kontakt);
     assert_eq!(areia.multis, 1);
     let inside: Vec<_> = areia
         .presets
@@ -77,6 +97,7 @@ fn libraries_are_found_named_and_shelved() {
             "Instruments/2 Shorts/Spic.nki",
             "Instruments/10 Longs/Sus.nki",
             "Instruments/Legato.nki",
+            "Multis/All.nkm",
         ]
     );
     let art: Vec<_> = areia
@@ -87,7 +108,8 @@ fn libraries_are_found_named_and_shelved() {
     assert_eq!(art, ["wallpaper.png", "Areia.nicnt", "logo.png"]);
 
     let tree = areia.tree();
-    assert_eq!(tree.count, 3);
+    // A multi is listed too: picking one fills a part per slot.
+    assert_eq!(tree.count, 4);
     let instruments = &tree.folders[0];
     assert_eq!(
         (
@@ -104,11 +126,24 @@ fn libraries_are_found_named_and_shelved() {
         .collect();
     assert_eq!(sub, ["2 Shorts", "10 Longs"]);
 
+    let winds = &catalog.libraries[2];
+    assert_eq!(winds.format, Format::Uvi);
     assert_eq!(
-        catalog.of(&areia.presets[0]).map(|l| l.name.as_str()),
-        Some("Areia")
+        winds.presets,
+        [
+            dir.join("Winds.ufs/Flute.uvip"),
+            dir.join("Winds.ufs/Oboe/Oboe.uvip")
+        ]
     );
-    assert!(catalog.issues.is_empty());
+    // Its sidecar picture first, then the bank, which holds its own cover.
+    assert_eq!(winds.art, [dir.join("Winds.png"), dir.join("Winds.ufs")]);
+    assert_eq!(
+        catalog.of(&winds.presets[1]).map(|l| l.name.as_str()),
+        Some("Winds")
+    );
+
+    assert_eq!(catalog.issues.len(), 1);
+    assert_eq!(catalog.issues[0].path, dir.join("Broken.ufs"));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -127,6 +162,7 @@ fn a_single_root_is_one_library_and_names_are_told_apart() {
         .map(|d| Root {
             path: dir.join(d),
             single: false,
+            auto: false,
         })
         .collect();
     let catalog = run(&roots, &mut Cache::default());
@@ -136,6 +172,7 @@ fn a_single_root_is_one_library_and_names_are_told_apart() {
     let single = Root {
         path: dir.join("A/Strings"),
         single: true,
+        auto: false,
     };
     assert_eq!(
         run(&[single.clone(), single], &mut Cache::default())
@@ -148,30 +185,40 @@ fn a_single_root_is_one_library_and_names_are_told_apart() {
 
 #[test]
 fn the_cache_reads_a_file_once_and_again_when_it_changes() {
-    let dir = tree("cache", &[("Lib/Lib.nicnt", NICNT), ("Lib/Lib.nki", "")]);
+    let dir = tree(
+        "cache",
+        &[
+            ("Lib/Lib.nicnt", NICNT),
+            ("Lib/Lib.nki", ""),
+            ("Bank.ufs", "One.uvip"),
+        ],
+    );
     let file = dir.join("cache.json");
     let mut cache = Cache::default();
     run(&[root(&dir)], &mut cache);
-    assert_eq!(cache.reads, 1);
+    assert_eq!(cache.reads, 2);
     cache.save(&file).unwrap();
 
     let mut warm = Cache::load(&file);
     let catalog = run(&[root(&dir)], &mut warm);
-    assert_eq!((warm.reads, catalog.libraries.len()), (0, 1));
+    assert_eq!((warm.reads, catalog.libraries.len()), (0, 2));
 
-    // A changed product file is read again; a removed one is forgotten.
-    std::fs::write(dir.join("Lib/Lib.nicnt"), NICNT.replace("Areia", "Other")).unwrap();
+    // A changed bank is read again; a removed one is forgotten.
+    std::fs::write(dir.join("Bank.ufs"), "One.uvip\nTwo.uvip").unwrap();
     let catalog = run(&[root(&dir)], &mut warm);
     assert_eq!(warm.reads, 1);
-    assert_eq!(catalog.libraries[0].name, "Other");
-    std::fs::remove_file(dir.join("Lib/Lib.nicnt")).unwrap();
+    assert_eq!(
+        catalog
+            .libraries
+            .iter()
+            .map(|l| l.presets.len())
+            .sum::<usize>(),
+        3
+    );
+    std::fs::remove_file(dir.join("Bank.ufs")).unwrap();
     run(&[root(&dir)], &mut warm);
     warm.save(&file).unwrap();
-    assert!(
-        !std::fs::read_to_string(&file)
-            .unwrap()
-            .contains("Lib.nicnt")
-    );
+    assert!(!std::fs::read_to_string(&file).unwrap().contains("Bank.ufs"));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -199,10 +246,12 @@ fn prefs_keep_stars_and_recent_newest_first() {
     prefs.add_root(Root {
         path: "/libs".into(),
         single: false,
+        auto: false,
     });
     prefs.add_root(Root {
         path: "/libs".into(),
         single: true,
+        auto: false,
     });
     prefs.star(Path::new("/libs/Areia"), true);
     for n in 0..40 {
@@ -303,5 +352,560 @@ fn a_preset_folder_inside_a_library_stays_inside_it() {
             "Instruments/4 Tonality and FX/Two.nki"
         ]
     );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn sfz_decentsampler_and_sf2_banks_are_scanned_as_libraries() {
+    let dir = tree(
+        "multi_format",
+        &[
+            ("Pads/Warm.sfz", ""),
+            ("Keys/Felt.dspreset", ""),
+            ("GM.sf2", "000:000 Piano.sf2p\n000:001 Rhodes.sf2p"),
+        ],
+    );
+    let catalog = run(&[root(&dir)], &mut Cache::default());
+    let names: Vec<_> = catalog.libraries.iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(names, ["GM", "Keys", "Pads"]);
+
+    let gm = catalog.libraries.iter().find(|l| l.name == "GM").unwrap();
+    assert_eq!(
+        gm.presets,
+        [
+            dir.join("GM.sf2/000:000 Piano.sf2p"),
+            dir.join("GM.sf2/000:001 Rhodes.sf2p"),
+        ]
+    );
+    assert!(gm.art.is_empty(), "SF2 banks do not carry cover art");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn protected_banks_carry_structured_protection_status_and_cache_it() {
+    use contra_library::{
+        BankError, BankListing, ProtectionStatus, ProtectionSystem, scan_with_inspector,
+    };
+
+    let dir = tree(
+        "protected",
+        &[
+            ("OpenBank.ufs", "Lead.uvip"),
+            ("LockedReadableDir.ufs", "Pad.uvip"),
+            ("LockedOpaque.ufs", "locked"),
+        ],
+    );
+    let inspect = |bank: &Path| {
+        let name = bank.file_name().unwrap().to_string_lossy();
+        if name == "LockedReadableDir.ufs" {
+            Ok(BankListing {
+                presets: vec!["Pad.uvip".into()],
+                protection: ProtectionStatus::protected(
+                    ProtectionSystem::PaceIlok,
+                    "PACE/iLok content encryption",
+                ),
+            })
+        } else if name == "LockedOpaque.ufs" {
+            Err(BankError::protected(ProtectionStatus::protected(
+                ProtectionSystem::PaceIlok,
+                "PACE/iLok directory encryption",
+            )))
+        } else {
+            Ok(BankListing {
+                presets: vec!["Lead.uvip".into()],
+                protection: ProtectionStatus::Open,
+            })
+        }
+    };
+
+    let mut cache = Cache::default();
+    let catalog =
+        scan_with_inspector(&[root(&dir)], &Progress::default(), &mut cache, &inspect).unwrap();
+
+    let open = catalog
+        .libraries
+        .iter()
+        .find(|l| l.name == "OpenBank")
+        .unwrap();
+    assert!(open.protection.is_open());
+
+    let locked_dir = catalog
+        .libraries
+        .iter()
+        .find(|l| l.name == "LockedReadableDir")
+        .unwrap();
+    assert!(locked_dir.protection.is_protected());
+    assert_eq!(
+        locked_dir.protection.system(),
+        Some(&ProtectionSystem::PaceIlok)
+    );
+    assert_eq!(locked_dir.presets.len(), 1);
+
+    let locked_opaque = catalog
+        .libraries
+        .iter()
+        .find(|l| l.name == "LockedOpaque")
+        .unwrap();
+    assert!(locked_opaque.protection.is_protected());
+    assert!(locked_opaque.presets.is_empty());
+    assert_eq!(locked_opaque.format, Format::Uvi);
+
+    assert_eq!(catalog.issues.len(), 2);
+    assert!(catalog.issues.iter().all(|i| i.protection.is_protected()));
+
+    // Cached roundtrip preserves ProtectionStatus with 0 re-reads
+    // Outside the root: writing it must not change what the scan stamps.
+    let cache_file = dir.with_extension("cache.json");
+    cache.save(&cache_file).unwrap();
+    let mut warm = Cache::load(&cache_file);
+    let _ = std::fs::remove_file(&cache_file);
+    let again =
+        scan_with_inspector(&[root(&dir)], &Progress::default(), &mut warm, &inspect).unwrap();
+    assert_eq!(warm.reads, 0);
+    assert_eq!(again, catalog);
+
+    // Invalidating an unlocked bank evicts only its stale Protected entry and
+    // re-evaluates it as Open while leaving still-locked banks cached.
+    let unlocked_path = dir.join("LockedReadableDir.ufs");
+    let dropped = warm.invalidate_protected(|p| p == unlocked_path);
+    assert_eq!(dropped, 1);
+    let unlocked_inspect = |bank: &Path| {
+        if bank == unlocked_path {
+            Ok(BankListing {
+                presets: vec!["Pad.uvip".into()],
+                protection: ProtectionStatus::Open,
+            })
+        } else {
+            inspect(bank)
+        }
+    };
+    let refreshed = scan_with_inspector(
+        &[root(&dir)],
+        &Progress::default(),
+        &mut warm,
+        &unlocked_inspect,
+    )
+    .unwrap();
+    assert_eq!(warm.reads, 1, "only the invalidated bank is re-read");
+    let now_open = refreshed
+        .libraries
+        .iter()
+        .find(|l| l.name == "LockedReadableDir")
+        .unwrap();
+    assert!(now_open.protection.is_open());
+    let still_locked = refreshed
+        .libraries
+        .iter()
+        .find(|l| l.name == "LockedOpaque")
+        .unwrap();
+    assert!(still_locked.protection.is_protected());
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_libraries_are_discovered_and_symlink_cycles_do_not_loop() {
+    use std::os::unix::fs::symlink;
+
+    let external = tree(
+        "symlink-target",
+        &[
+            ("LinkedLib/LinkedLib.nicnt", NICNT),
+            ("LinkedLib/Instruments/Solo.nki", ""),
+        ],
+    );
+    let root_dir = tree("symlink-root", &[("Normal/Patch.nki", "")]);
+    symlink(external.join("LinkedLib"), root_dir.join("LinkedLib")).unwrap();
+    // Create a symlink cycle inside the root
+    symlink(&root_dir, root_dir.join("LoopBack")).unwrap();
+    // And a broken symlink
+    symlink(root_dir.join("DoesNotExist"), root_dir.join("BrokenLink")).unwrap();
+
+    let catalog = run(&[root(&root_dir)], &mut Cache::default());
+    let names: Vec<_> = catalog.libraries.iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(names, ["Areia", "Normal"]);
+    assert!(
+        catalog
+            .issues
+            .iter()
+            .any(|i| i.reason.contains("broken symlink"))
+    );
+
+    std::fs::remove_dir_all(root_dir).unwrap();
+    std::fs::remove_dir_all(external).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn native_backslashes_and_virtual_bank_separators_are_distinct() {
+    let dir = tree(
+        "native-paths",
+        &[
+            (r"Lib/Instruments/Strings\Pads/P.nki", ""),
+            ("Lib/Instruments/Strings/Pads/P.nki", ""),
+            ("Bank.ufs", r"Strings\Pads\P.uvip"),
+        ],
+    );
+    let catalog = run(&[root(&dir)], &mut Cache::default());
+    let lib = catalog.libraries.iter().find(|l| l.name == "Lib").unwrap();
+    let instruments = &Folder::tree(&lib.dir, lib.presets.iter().map(PathBuf::as_path)).folders[0];
+    assert_eq!(instruments.folders.len(), 2);
+    assert!(
+        instruments
+            .folders
+            .iter()
+            .any(|f| f.path == lib.dir.join(r"Instruments/Strings\Pads") && f.count == 1)
+    );
+    let bank = catalog.libraries.iter().find(|l| l.name == "Bank").unwrap();
+    assert_eq!(bank.presets, [bank.dir.join("Strings/Pads/P.uvip")]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn ordinary_bank_failures_are_not_protection_diagnostics() {
+    use contra_library::{BankError, ProtectionSystem};
+    for reason in [
+        "failed to read /workspace/Bank.ufs: invalid header",
+        "/lib/PACE/iLok/Bank.ufs: bank: malformed header",
+    ] {
+        assert!(BankError::failed(reason).protection.is_open());
+    }
+    assert_eq!(
+        BankError::failed("/lib/Bank.ufs: bank: protected (PACE / iLok): unavailable")
+            .protection
+            .system(),
+        Some(&ProtectionSystem::PaceIlok)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn aliases_neither_duplicate_targets_nor_cross_nested_library_boundaries() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tree(
+        "alias-ownership",
+        &[
+            ("Outer/Instruments/P.nki", ""),
+            ("Outer/Instruments/Bank.ufs", "X.uvip"),
+            ("Outer/Child/Child.nicnt", NICNT_INNER),
+            ("Outer/Child/OnlyThere.nki", ""),
+        ],
+    );
+    let outer_dir = dir.join("Outer");
+    symlink("Child", outer_dir.join("Alias")).unwrap();
+    symlink("P.nki", outer_dir.join("Instruments/Copy.nki")).unwrap();
+    symlink("Bank.ufs", outer_dir.join("Instruments/Copy.ufs")).unwrap();
+    let catalog = run(&[root(&dir)], &mut Cache::default());
+    let outer = catalog
+        .libraries
+        .iter()
+        .find(|l| l.dir == outer_dir)
+        .unwrap();
+    let child = catalog
+        .libraries
+        .iter()
+        .find(|l| l.name == "Bundle Library")
+        .unwrap();
+    assert_eq!(outer.presets.len(), 2);
+    assert_eq!(child.presets.len(), 1);
+    assert!(
+        outer
+            .presets
+            .iter()
+            .all(|p| p.starts_with(outer_dir.join("Instruments")))
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn deep_symlink_alias_at_depth_limit_does_not_suppress_shallower_real_directory() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tree(
+        "depth-alias",
+        &[
+            ("A/B/C/.keep", ""),
+            ("Z_RealVendor/SubLib/Instruments/Patch.nki", ""),
+            ("Z_RealVendor/DirectLib/Direct.nki", ""),
+        ],
+    );
+    // Depth-4 symlink visited alphabetically BEFORE `Z_RealVendor` (depth 1).
+    // At depth 4 the scan cannot descend into `SubLib`, so `Z_RealVendor` MUST
+    // still be visited again at depth 1.
+    symlink(dir.join("Z_RealVendor"), dir.join("A/B/C/AliasVendor")).unwrap();
+    // Symlink to a library visited before the real library itself; deduplication
+    // must keep the real directory once.
+    symlink(
+        dir.join("Z_RealVendor/DirectLib"),
+        dir.join("A/AliasDirect"),
+    )
+    .unwrap();
+
+    let catalog = run(&[root(&dir)], &mut Cache::default());
+    let names: Vec<_> = catalog.libraries.iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(names, ["DirectLib", "SubLib"]);
+    let direct = catalog
+        .libraries
+        .iter()
+        .find(|l| l.name == "DirectLib")
+        .unwrap();
+    assert_eq!(direct.dir, dir.join("Z_RealVendor/DirectLib"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn file_alias_deduplication_prefers_real_file_over_symlink_alias() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tree(
+        "prefer-real-file",
+        &[
+            ("Lib/Instruments/Z_Patch.nki", ""),
+            ("Lib/Instruments/Z_Bank.ufs", "Lead.uvip"),
+        ],
+    );
+    let inst = dir.join("Lib/Instruments");
+    // Name symlinks alphabetically BEFORE the real files so directory ordering
+    // visits the symlinks first.
+    symlink("Z_Patch.nki", inst.join("A_Copy.nksn")).unwrap();
+    symlink("Z_Bank.ufs", inst.join("A_Copy.ufs")).unwrap();
+
+    let catalog = run(&[root(&dir)], &mut Cache::default());
+    assert_eq!(catalog.libraries.len(), 1);
+    let lib = &catalog.libraries[0];
+    assert_eq!(
+        lib.presets,
+        [inst.join("Z_Bank.ufs/Lead.uvip"), inst.join("Z_Patch.nki"),]
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn shallower_alias_does_not_hide_the_real_library() {
+    use std::os::unix::fs::symlink;
+    let dir = tree(
+        "shallow-library-alias",
+        &[("Vendor/Library/Instruments/Patch.nki", "")],
+    );
+    symlink(dir.join("Vendor/Library"), dir.join("A_Alias")).unwrap();
+    let catalog = run(&[root(&dir)], &mut Cache::default());
+    assert_eq!(catalog.libraries.len(), 1);
+    assert_eq!(catalog.libraries[0].dir, dir.join("Vendor/Library"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn catalog_prefers_real_directory_routes_and_deduplicates_cross_format_aliases() {
+    use std::os::unix::fs::symlink;
+    let dir = tree(
+        "catalog-directory-alias",
+        &[
+            ("Lib/Lib.nicnt", NICNT),
+            ("Lib/A_Real/Patch.nki", ""),
+            ("Lib/A_Real/Bank.ufs", "Lead.uvip"),
+            ("Lib/A_Real/logo.png", ""),
+        ],
+    );
+    let lib = dir.join("Lib");
+    symlink("A_Real", lib.join("Z_Alias")).unwrap();
+    symlink("Bank.ufs", lib.join("A_Real/Copy.nki")).unwrap();
+    let catalog = run(&[root(&dir)], &mut Cache::default());
+    assert_eq!(catalog.libraries.len(), 1);
+    assert_eq!(
+        catalog.libraries[0].presets,
+        [
+            lib.join("A_Real/Bank.ufs/Lead.uvip"),
+            lib.join("A_Real/Patch.nki"),
+        ]
+    );
+    assert_eq!(
+        catalog.libraries[0]
+            .art
+            .iter()
+            .filter(|p| p.ends_with("logo.png"))
+            .collect::<Vec<_>>(),
+        [&lib.join("A_Real/logo.png")]
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// No depth limit: a library 7 levels below the root is found, and so is a
+/// vendor's `Documents`/`Data` folder above any library.
+#[test]
+fn deep_layouts_are_found_at_any_depth() {
+    let dir = tree(
+        "deep",
+        &[
+            (
+                "Audio/Sample Libraries/Kontakt/Vendor/Collection/Lib/Instruments/Deep.nki",
+                "",
+            ),
+            ("Data/Vendor/Other Lib/Instruments/Other.nki", ""),
+            ("a/b/c/d/e/f/g/Bank.ufs", "Lead.uvip"),
+        ],
+    );
+    let catalog = run(&[root(&dir)], &mut Cache::default());
+    let names: Vec<_> = catalog.libraries.iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(names, ["g", "Lib", "Other Lib"]);
+    assert_eq!(catalog.roots.len(), 1);
+    assert_eq!(catalog.roots[0].libraries, 3);
+    assert_eq!(
+        catalog.roots[0].summary(),
+        "3 libraries found \u{b7} presets 3 (Kontakt 2, UVI 1) \u{b7} files listed 3"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Each root says how it went; a missing and an unreadable root are told
+/// apart, and a sandboxed player gets the exact Flatpak override.
+#[test]
+fn each_root_reports_found_missing_unreadable_or_nothing_matched() {
+    use std::io::ErrorKind;
+    let dir = tree(
+        "status",
+        &[("Libs/One/Instruments/A.nki", ""), ("Empty/readme.txt", "")],
+    );
+    let missing = dir.join("Not Mounted");
+    let roots = [
+        root(&dir.join("Libs")),
+        root(&dir.join("Empty")),
+        root(&missing),
+    ];
+    let catalog = run(&roots, &mut Cache::default());
+    let said: Vec<_> = catalog
+        .roots
+        .iter()
+        .map(contra_library::RootStatus::summary)
+        .collect();
+    assert_eq!(
+        said,
+        [
+            "1 library found \u{b7} presets 1 (Kontakt 1) \u{b7} files listed 1",
+            "0 libraries \u{2014} nothing matched \u{b7} files listed 1",
+            "not found"
+        ]
+    );
+    let gone = &catalog.roots[2];
+    assert_eq!(gone.error.as_ref().unwrap().kind, Some(ErrorKind::NotFound));
+    assert_eq!(gone.hint(None), None);
+    assert_eq!(
+        gone.hint(Some("com.bitwig.BitwigStudio")).unwrap(),
+        format!(
+            "Sandboxed (Flatpak): run  flatpak override --user --filesystem='{}' com.bitwig.BitwigStudio  then restart the DAW.",
+            missing.display()
+        )
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = dir.join("Locked");
+        std::fs::create_dir_all(locked.join("Lib/Instruments")).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads anything; the check only means something for a user.
+        if std::fs::read_dir(&locked).is_err() {
+            let catalog = run(&[root(&locked)], &mut Cache::default());
+            let status = &catalog.roots[0];
+            assert_eq!(
+                status.error.as_ref().unwrap().kind,
+                Some(ErrorKind::PermissionDenied)
+            );
+            assert_eq!(status.summary(), "can't read: permission denied");
+            assert!(status.hint(None).unwrap().contains("NTFS"));
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Each root says what it recognised and what it passed over, by reason, and
+/// each library is handed over as soon as it is catalogued.
+#[test]
+fn each_root_reports_what_it_recognised_and_skipped() {
+    let dir = tree(
+        "report",
+        &[
+            ("Banks/Good.ufs", "Presets/Lead.uvip\nPresets/Pad.uvip"),
+            ("Banks/Broken.ufs", "bad"),
+            ("Banks/readme.pdf", ""),
+            ("Banks/notes.rtf", ""),
+            ("Pads/Warm.sfz", ""),
+        ],
+    );
+    let progress = Progress::default();
+    let roots = [root(&dir), root(&dir)];
+    let catalog = scan(&roots, &progress, &mut Cache::default(), &programs).unwrap();
+    let names: Vec<_> = progress
+        .take_partial()
+        .into_iter()
+        .map(|l| l.name)
+        .collect();
+    assert_eq!(names.len(), catalog.libraries.len(), "{names:?}");
+    let first = catalog.roots[0].summary();
+    assert_eq!(
+        first,
+        "2 libraries found \u{b7} presets 3 (UVI 2, SFZ 1) \u{b7} files listed 5 \u{b7} \
+         skipped: other file types 1, parse error 1",
+        "{first}"
+    );
+    // The same root again lists libraries already catalogued.
+    let second = catalog.roots[1].summary();
+    assert!(second.ends_with("duplicate 2"), "{second}");
+    let missing = Root {
+        path: dir.join("Gone"),
+        ..root(&dir)
+    };
+    let catalog = scan(&[missing], &progress, &mut Cache::default(), &programs).unwrap();
+    assert_eq!(catalog.roots[0].summary(), "not found");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// An SDX folder (a `Name` file beside `Sounds/*.obw`) is a Toontrack
+/// library named by its `Name` title, offering the kits (`.s20`) inside it;
+/// a `Name` and `Sounds` without banks is not one.
+#[test]
+fn an_sdx_folder_is_a_toontrack_library_offering_its_kits() {
+    let dir = tree(
+        "sdx",
+        &[
+            (
+                "Toontrack/SL-Avatar/Name",
+                "\"N.Y. - AVATAR\" SL-AVATAR\n\"Description\" a.pdf\n",
+            ),
+            ("Toontrack/SL-Avatar/Sounds/soundb1.obw", ""),
+            ("Toontrack/SL-Avatar/Sounds/soundstats", ""),
+            ("Toontrack/SL-Avatar/SampleProjs/Natural.s20", "#V 2.0\n"),
+            ("Toontrack/SL-Avatar/SampleProjs/Gated.s20", "#V 2.0\n"),
+            ("Toontrack/SL-Avatar/uberconf", ""),
+            ("Other/Name", "\"Not a library\"\n"),
+            ("Other/Sounds/readme.txt", ""),
+            ("Other/Kit.nki", ""),
+        ],
+    );
+    let catalog = run(&[root(&dir)], &mut Cache::default());
+    let sdx: Vec<_> = catalog
+        .libraries
+        .iter()
+        .filter(|l| l.format == Format::Toontrack)
+        .collect();
+    assert_eq!(sdx.len(), 1, "{:?}", catalog.libraries);
+    let l = sdx[0];
+    assert_eq!(l.name, "N.Y. - AVATAR");
+    assert_eq!(l.vendor, "Toontrack");
+    assert_eq!(l.dir, dir.join("Toontrack/SL-Avatar"));
+    let kits: Vec<_> = l.presets.iter().map(|p| p.file_name().unwrap()).collect();
+    assert_eq!(kits, ["Gated.s20", "Natural.s20"]);
+    let other = catalog
+        .libraries
+        .iter()
+        .find(|l| l.dir == dir.join("Other"))
+        .unwrap();
+    assert_eq!(other.format, Format::Kontakt);
     std::fs::remove_dir_all(dir).unwrap();
 }

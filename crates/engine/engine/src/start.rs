@@ -11,6 +11,7 @@ impl Engine {
         accept: impl Fn(Trigger) -> bool,
     ) {
         let Some(mut n) = self.notes.get(note).copied() else {
+            std::hint::cold_path();
             return;
         };
         let plan = self.plan.clone();
@@ -21,9 +22,19 @@ impl Engine {
         if restarts && let Some(r) = self.behaviour.rls_reset.get_mut(key) {
             *r = self.now.0;
         }
-        let step = if attack { Step::Advance } else { Step::Reuse };
+        let step = if attack {
+            Step::Advance
+        } else {
+            Step::Reuse {
+                release_random: self.behaviour.random(),
+            }
+        };
         let since = self.behaviour.rls_reset.get(key).map_or(n.at.0, |&r| r);
-        let held_seconds = self.now.0.saturating_sub(since) as f32 / self.rate as f32;
+        let held_seconds = if n.key_up {
+            n.held
+        } else {
+            self.now.0.saturating_sub(since) as f32 / self.rate as f32
+        };
         // Every route reads the counter through the note, shaped or not.
         n.held = held_seconds;
         if let Some(live) = self.notes.get_mut(note) {
@@ -34,12 +45,17 @@ impl Engine {
         let index_of = Arc::clone(&self.zone_index);
         let listed = index_of.listed(n.key);
         let count = listed.map_or(plan.zones.len(), <[u32]>::len);
+        if count == 0 {
+            return;
+        }
+        let now_secs = self.now.0 as f32 / self.rate as f32;
+        let now_us = self.now.0 * 1_000_000 / u64::from(self.rate.max(1));
         for at in 0..count {
             let index = match listed.and_then(|l| l.get(at)) {
                 Some(&zone) => zone as usize,
                 None => at,
             };
-            if listed.is_none() && !index_of.holds(index, n.key) {
+            if !index_of.pre_matches(index, n.key, n.velocity_byte, &accept) {
                 continue;
             }
             let Some(zone) = plan.zones.get(index) else {
@@ -50,25 +66,38 @@ impl Engine {
                 && self
                     .groups
                     .get(zone.group as usize)
-                    .is_none_or(|g| !g.purged)
+                    .is_none_or(|g| !g.purged && !g.muted)
                 && zone.keys.contains(&n.key)
                 && zone.velocities.contains(&n.velocity_byte)
                 && (n.zone_slot < 0 || n.zone_slot == i32::from(zone.slot))
+                && (self.only_voice_group).is_none_or(|v| zone.voice_group == Some(v))
                 && self
                     .buses
                     .get(plan::bus(&self.groups, zone))
                     .is_some_and(|b| b.enabled);
             if !selected
-                || !self
-                    .behaviour
-                    .starts(zone, n.host.channel, n.key, n.draw, step)
+                || !self.behaviour.starts(
+                    zone,
+                    (n.host.port_channel(), n.key, now_us),
+                    n.draw,
+                    step,
+                )
             {
                 continue;
             }
-            self.choke_by(zone.group, note);
+            // Before the limits steal the note it may slide from.
+            let slide = self.slide_for(zone.group, note, n.key);
+            if let Some(vg) = zone.voice_group
+                && self.mono_line(vg, note, slide)
+            {
+                continue;
+            }
+            if let Some(vg) = zone.voice_group {
+                self.choke_by(vg, note);
+            }
             self.limit_group(zone.group);
             if let Some(vg) = zone.voice_group {
-                self.limit_voice_group(vg);
+                self.limit_voice_group(vg, note);
             }
             let factor = if zone.trigger == Trigger::Release {
                 crate::ir::common::DB_GAIN.eval_unclamped(-zone.release_decay_db * held_seconds)
@@ -80,55 +109,123 @@ impl Engine {
                 trace.routes.begin_onset(index);
             }
             let mut region = zone.region.clone();
-            if !region.reverse {
-                let script = u64::from(n.offset) * u64::from(zone.sample_rate) / 1_000_000;
-                let frames = self.start_offset(zone, &n);
+            let span = region.end.saturating_sub(region.start);
+            let script = if n.offset == 0 {
+                0
+            } else {
+                let raw = u64::from(n.offset) * u64::from(zone.sample_rate) / 1_000_000;
+                if zone.offset_limited {
+                    if raw > zone.start_mod { 0 } else { raw }
+                } else {
+                    raw.min(span)
+                }
+            };
+            let pre_age = modulators::Age {
+                now: now_secs,
+                ..modulators::Age::START
+            };
+            let mut lfo_phase = std::mem::take(&mut self.lfo_phase_scratch);
+            self.lfo_phase_offsets(zone, &n, pre_age, &mut lfo_phase);
+            let pre_onset = modulators::Age {
+                lfo_phase: &lfo_phase,
+                ..pre_age
+            };
+            let frames = self.start_offset(zone, &n, pre_onset);
+            if region.reverse {
+                // Kontakt reverse offset: subtract from end.
+                region.end = region
+                    .end
+                    .saturating_sub(script)
+                    .saturating_add_signed(frames.saturating_neg())
+                    .clamp(region.start, zone.region.end);
+            } else {
                 region.start = region
                     .start
                     .saturating_add(script)
                     .saturating_add_signed(frames)
-                    .min(region.end);
+                    .clamp(zone.region.start, region.end);
             }
-            if let [start, length] = self.loop_shift(zone, &n)
-                && (start != 0.0 || length != 0.0)
-                && !region.reverse
-            {
-                region.shift_loops(start, length);
-            }
-            // Read first: the onset targets below see the stretched envelopes.
-            let stretch = self.stretches(zone, &n);
-            let onset = modulators::Age {
-                stretch,
-                ..self.age(self.now, None)
+            // A reversed region shifts its mirrored loops the other way.
+            let loop_shift = match self.loop_shift(zone, &n, pre_onset) {
+                [start, length] if region.reverse => [-start, -length],
+                shift => shift,
             };
-            if let Some(mix) = self.voice_mix(zone, &n, onset) {
-                region.mix = Some(mix);
-            }
-            if let (Some(read), Some(table)) =
-                (self.voice_read(zone, &n, onset), region.table.as_mut())
-            {
-                table.read = read;
-            }
+            let start_frame = if region.reverse {
+                zone.region.end.saturating_sub(region.end) as f64
+            } else {
+                region.start as f64
+            };
+            let timing_age = modulators::Age {
+                now: now_secs,
+                ..modulators::Age::at_start(start_frame)
+            };
+            // Read first: the onset targets below see the stretched envelopes
+            // and the note-on latched LFO phase offsets.
+            let mut stretch = std::mem::take(&mut self.stretch_scratch);
+            self.stretches(
+                zone,
+                &n,
+                modulators::Age {
+                    lfo_phase: &lfo_phase,
+                    ..timing_age
+                },
+                &mut stretch,
+            );
+            let onset_base = modulators::Age {
+                stretch: &stretch,
+                ..timing_age
+            };
+            self.lfo_phase_offsets(zone, &n, onset_base, &mut lfo_phase);
+            let onset = modulators::Age {
+                lfo_phase: &lfo_phase,
+                ..onset_base
+            };
+            let mix = self.voice_mix(zone, &n, onset);
+            let read = self.voice_read(zone, &n, onset);
             let pan = self.group_pan(zone);
             let (gain, lag) = self.voice_gain(zone, &n, factor, onset, pan);
             let (step, bend) = self.step(zone, &n, onset);
+            let (release_base, oscillator, granular, speed) =
+                match self.groups.get(zone.group as usize) {
+                    Some(g) => (
+                        g.envelope.release,
+                        g.oscillator,
+                        g.granular
+                            .map(|spec| contra_voice::Granular::new(spec, self.rate)),
+                        g.speed.map_or(1.0, f64::from),
+                    ),
+                    None => (0, None, None, 1.0),
+                };
             let start = VoiceStart {
                 region,
-                step: voice_gain::bent(self.plan.route_pitch, step, bend.instant + bend.semitones),
+                loop_shift,
+                mix,
+                read,
+                oscillator,
+                granular,
+                step: voice_gain::bent(
+                    self.plan.route_pitch,
+                    step,
+                    bend.instant + bend.lagged() + slide.map_or(0.0, |s| s.offset(self.now.0)),
+                ),
                 gain,
                 lag,
-                envelope: self.envelope(zone, &n),
+                envelope: self.envelope(zone, &n, onset),
                 fade: n.fade.filter(|_| attack),
-                speed: (self.groups.get(zone.group as usize))
-                    .and_then(|g| g.speed)
-                    .map_or(1.0, f64::from),
+                speed,
             };
             let now = self.now;
-            let Some(i) = self.free_slot() else {
+            let Some(i) = self
+                .free_slot()
+                .inspect(|&i| self.live_end = self.live_end.max(i + 1))
+            else {
+                std::hint::cold_path();
                 #[cfg(feature = "trace")]
                 if let Some(trace) = &self.trace {
                     trace.routes.finish_onset(None);
                 }
+                self.lfo_phase_scratch = lfo_phase;
+                self.stretch_scratch = stretch;
                 continue;
             };
             #[cfg(feature = "trace")]
@@ -139,24 +236,27 @@ impl Engine {
             if self.trace.is_some()
                 && let Some(group) = self.groups.get(zone.group as usize)
             {
-                for m in group.mods.iter().filter(|m| {
-                    !m.bypass
-                        && matches!(
-                            m.kind,
-                            ir::ModKind::SampleStart { .. }
-                                | ir::ModKind::Attack { .. }
-                                | ir::ModKind::Release { .. }
-                                | ir::ModKind::LoopShift { .. }
-                                | ir::ModKind::LfoPhase { .. }
-                                | ir::ModKind::LfoRate { .. }
-                        )
-                }) {
-                    let source = plan::route_source(m.kind).and_then(|s| match (m.kind, s) {
-                        (
-                            ir::ModKind::LfoPhase { .. } | ir::ModKind::LfoRate { .. },
-                            ir::Source::Lfo(_),
-                        ) => None,
-                        _ => self.source(zone, s, &n, modulators::Age::START),
+                use ir::{EnvStage as S, LfoParam as L, ParamAddr as A};
+                for m in group.mods.iter().filter(|m| !m.bypass) {
+                    let route = m.route;
+                    let (onset_timed, lfo_start) = match route.target {
+                        A::EnvelopeStage {
+                            stage: S::Attack | S::Release,
+                            ..
+                        } => (true, false),
+                        A::LfoParam {
+                            param: L::Phase | L::Rate,
+                            ..
+                        } => (true, true),
+                        A::SampleStart | A::LoopShift { .. } | A::EnvelopeStage { .. } => {
+                            (false, false)
+                        }
+                        _ => continue,
+                    };
+                    let source = route.driver().and_then(|s| match s {
+                        ir::Source::Lfo(_) if lfo_start => None,
+                        _ if onset_timed => self.source(zone, s, &n, onset),
+                        _ => self.source(zone, s, &n, onset),
                     });
                     if let Some(trace) = &mut self.trace {
                         trace.push(TraceEvent::RouteOnset {
@@ -165,13 +265,17 @@ impl Engine {
                             zone: index,
                             mod_slot: m.slot,
                             target: m.target,
-                            kind: m.kind,
+                            route,
                             source,
                         });
                     }
                 }
             }
+            self.behaviour.started(zone.group, now_us);
             let Some(slot) = self.voices.get_mut(i) else {
+                std::hint::cold_path();
+                self.lfo_phase_scratch = lfo_phase;
+                self.stretch_scratch = stretch;
                 continue;
             };
             #[cfg(feature = "trace")]
@@ -183,7 +287,10 @@ impl Engine {
                     event: VoiceEvent::Start,
                     position: start.region.start as f64,
                     step: start.step,
-                    gain: start.gain.map(|row| row.map(|v| v * start.lag.gain)),
+                    gain: start.gain.map(|row| {
+                        let lagged: f32 = start.lag.iter().map(|l| l.gain).product();
+                        row.map(|v| v * lagged)
+                    }),
                 });
             }
             slot.voice.start(start);
@@ -191,18 +298,29 @@ impl Engine {
             slot.zone = index;
             slot.started = now;
             slot.factor = factor;
-            slot.bend = [bend.semitones; 2];
+            slot.bend = bend.lagging.map(|(st, _)| [st; 2]);
             slot.pan = [pan; 2];
-            slot.warp = [0.0; modulators::WARPS];
-            slot.chaos = [modulators::CHAOS_START; modulators::WARPS];
-            slot.stretch = stretch;
+            slot.warp.fill(0.0);
+            slot.chaos.fill(modulators::CHAOS_START);
+            slot.release_base = release_base;
+            slot.slide = slide;
+            slot.start_frame = start_frame;
             #[cfg(feature = "trace")]
             slot.pending_trace_cc.set(0);
+            if slide.is_some() {
+                self.set_pitch(i, step, bend.instant + bend.lagged());
+            }
             #[cfg(feature = "trace")]
             if let Some(trace) = &self.trace {
                 trace.routes.begin_onset(index);
             }
             self.start_rack(i, zone, &n, onset);
+            if let Some(slot) = self.voices.get_mut(i) {
+                std::mem::swap(&mut slot.lfo_phase, &mut lfo_phase);
+                std::mem::swap(&mut slot.stretch, &mut stretch);
+            }
+            self.lfo_phase_scratch = lfo_phase;
+            self.stretch_scratch = stretch;
             #[cfg(feature = "trace")]
             if let Some(trace) = &self.trace {
                 trace.routes.finish_onset(Some(i));
