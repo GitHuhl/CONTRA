@@ -7,7 +7,8 @@
 //! The same transform applied to KONTRA's old base and its new head gives a
 //! diff in CONTRA's terms (see `README.md` here).
 //!
-//! - Deletes what CONTRA does not carry: other formats (UVI, SFZ), UVI Lua
+//! - Deletes what CONTRA does not carry: other formats (UVI, SFZ, Toontrack, SF2,
+//!   DecentSampler), UVI Lua
 //!   scripting, the website, release/CI/publishing, the old author's
 //!   workflow, non-Rust tooling, and docs other than the Kontakt
 //!   reverse-engineering evidence.
@@ -46,6 +47,9 @@ const DELETE: &[&str] = &[
     "crates/format/uvi",
     "crates/format/sfz",
     "crates/format/native",
+    "crates/format/toontrack",
+    "crates/format/sf2",
+    "crates/format/decentsampler",
     "vendor/uvi-file",
     "vendor/derpcat-flight-recorder",
     "vendor/buffr-durable-file",
@@ -104,6 +108,17 @@ fn doomed(rel: &str) -> bool {
         .any(|k| rel["crates/script/lua/".len()..].starts_with(k))
     {
         return true;
+    }
+    // Files of other formats that sit among shared code (UVI, SFZ,
+    // Toontrack, SF2, DecentSampler); the compiler finds what used them.
+    if rel.starts_with("crates/") || rel.starts_with("plugin/") {
+        let name = rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase();
+        if ["uvi", "sfz", "toontrack", "ttpw", "sf2", "decentsampler"]
+            .iter()
+            .any(|f| name.contains(f))
+        {
+            return true;
+        }
     }
     if rel.starts_with("docs/") {
         let name = rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase();
