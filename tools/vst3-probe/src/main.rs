@@ -40,6 +40,16 @@ const fn iid(a: u32, b: u32, c: u32, d: u32) -> Tuid {
 const FUNKNOWN: Tuid = iid(0x00000000, 0x00000000, 0xC0000000, 0x00000046);
 const ICOMPONENT: Tuid = iid(0xE831FF31, 0xF2D54301, 0x928EBBEE, 0x25697802);
 const IEDIT_CONTROLLER: Tuid = iid(0xDCD7BBE3, 0x7742448D, 0xA874AACC, 0x979C759E);
+const IAUDIO_PROCESSOR: Tuid = iid(0x42043F99, 0xB7DA453C, 0xA569E79D, 0x9AAEC33D);
+
+/// `Steinberg::Vst::ProcessSetup`.
+#[repr(C)]
+struct ProcessSetup {
+    process_mode: i32,
+    symbolic_sample_size: i32,
+    max_samples_per_block: i32,
+    sample_rate: f64,
+}
 const IPLUG_FRAME: Tuid = iid(0x367FAF01, 0xAFA94693, 0x8D4DA2A0, 0xED0882A3);
 const IRUN_LOOP: Tuid = iid(0x18C35366, 0x97764F1A, 0x9C5B8385, 0x7A871389);
 
@@ -70,6 +80,10 @@ unsafe fn method<F: Copy>(obj: *mut c_void, index: usize) -> F {
 
 /// A window showing at least this many colours has drawn the editor.
 const DRAWN: usize = 16;
+/// How long the editor stays open after its first frame: MORF draws on the
+/// CPU first and moves to the GPU in the background, which under a loaded
+/// software Vulkan can take seconds.
+const SETTLE: Duration = Duration::from_secs(5);
 
 fn fail(why: impl std::fmt::Display) -> ! {
     eprintln!("vst3-probe: {why}");
@@ -282,6 +296,28 @@ fn main() {
     if unsafe { method::<Initialize>(component, 3)(component, ptr(&HOST)) } != OK {
         fail("IComponent::initialize failed");
     }
+    // Set up and active before the editor opens, as a DAW has it: the
+    // editor shows its rack only once the plugin has one.
+    let mut processor = std::ptr::null_mut();
+    if unsafe { method::<Qi>(component, 0)(component, &IAUDIO_PROCESSOR, &mut processor) } != OK
+        || processor.is_null()
+    {
+        fail("no IAudioProcessor");
+    }
+    let setup = ProcessSetup {
+        process_mode: 0,
+        symbolic_sample_size: 0,
+        max_samples_per_block: 512,
+        sample_rate: 48_000.0,
+    };
+    type SetupProcessing = unsafe extern "C" fn(*mut c_void, *const ProcessSetup) -> TResult;
+    type SetActive = unsafe extern "C" fn(*mut c_void, u8) -> TResult;
+    if unsafe { method::<SetupProcessing>(processor, 7)(processor, &setup) } != OK {
+        fail("setupProcessing failed");
+    }
+    if unsafe { method::<SetActive>(component, 11)(component, 1) } != OK {
+        fail("setActive failed");
+    }
     // A single-component plugin answers IEditController itself; otherwise
     // the controller is its own class, created and initialised separately.
     let mut controller = std::ptr::null_mut();
@@ -393,12 +429,12 @@ fn main() {
         println!("host window shown after {:?}", started.elapsed());
     }
 
-    // Until the editor has drawn (and a second more to settle), or the
+    // Until the editor has drawn (and SETTLE more, for the GPU), or the
     // deadline: a software renderer under load can take many seconds.
     let deadline = Instant::now() + Duration::from_secs_f64(wait);
     let (mut drawn, mut looked) = (None::<Instant>, Instant::now());
     while Instant::now() < deadline {
-        if drawn.is_some_and(|t| t.elapsed() > Duration::from_secs(1)) {
+        if drawn.is_some_and(|t| t.elapsed() > SETTLE) {
             break;
         }
         if drawn.is_none() && looked.elapsed() > Duration::from_millis(250) {
@@ -449,6 +485,8 @@ fn main() {
             method::<Terminate>(controller, 4)(controller);
         }
         method::<Release>(controller, 2)(controller);
+        method::<SetActive>(component, 11)(component, 0);
+        method::<Release>(processor, 2)(processor);
         method::<Terminate>(component, 4)(component);
         method::<Release>(component, 2)(component);
         method::<Release>(factory, 2)(factory);

@@ -66,6 +66,10 @@ unsafe extern "C" fn nothing(_: *const clap_host) {}
 
 /// A window showing at least this many colours has drawn the editor.
 const DRAWN: usize = 16;
+/// How long the editor stays open after its first frame: MORF draws on the
+/// CPU first and moves to the GPU in the background, which under a loaded
+/// software Vulkan can take seconds.
+const SETTLE: Duration = Duration::from_secs(5);
 const RATE: f64 = 48_000.0;
 const BLOCK: u32 = 256;
 
@@ -382,12 +386,12 @@ fn open_editor(
         println!("host window shown after {:?}", started.elapsed());
     }
 
-    // Until the editor has drawn (and a second more to settle), or the
+    // Until the editor has drawn (and SETTLE more, for the GPU), or the
     // deadline: a software renderer under load can take many seconds.
     let deadline = Instant::now() + wait;
     let (mut drawn, mut looked) = (None::<Instant>, Instant::now());
     while Instant::now() < deadline {
-        if drawn.is_some_and(|t| t.elapsed() > Duration::from_secs(1)) {
+        if drawn.is_some_and(|t| t.elapsed() > SETTLE) {
             break;
         }
         if drawn.is_none() && looked.elapsed() > Duration::from_millis(250) {

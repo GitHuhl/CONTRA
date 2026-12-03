@@ -56,7 +56,10 @@ git fetch upstream main
    their sibling dependencies at `../<crate>` paths, keep only Linux
    targets, drop MORF's `reporting` feature (it posts errors to a remote
    endpoint) and re-apply CONTRA's X11 fixes in `vendor/moose-baseview`
-   (see `docs/UPSTREAM_CANDIDATES.md`).
+   (see `docs/UPSTREAM_CANDIDATES.md`), the stderr "GPU ready" line in
+   `vendor/morf-vello/src/host/initialization.rs` and the
+   `MORF_ALLOW_CPU_ADAPTER` switch in `vendor/morf-vello/src/host/selection.rs`
+   (the UI checks grep the one and need the other to reach lavapipe).
 
 ## What the scope tool does
 

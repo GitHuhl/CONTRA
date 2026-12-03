@@ -62,9 +62,12 @@ pub(super) fn validate_renderer_requirements(
         info,
         requested,
         supported,
-        cfg!(feature = "test-support")
-            && (std::env::var("MORF_TEST_ALLOW_CPU_ADAPTER").is_ok_and(|value| value == "1")
-                || std::env::var("MORF_TEST_ALLOW_WARP").is_ok_and(|value| value == "1")),
+        // CONTRA: `MORF_ALLOW_CPU_ADAPTER=1` also lets one through in a
+        // release build, for the flake's UI checks on software Vulkan.
+        std::env::var("MORF_ALLOW_CPU_ADAPTER").is_ok_and(|value| value == "1")
+            || cfg!(feature = "test-support")
+                && (std::env::var("MORF_TEST_ALLOW_CPU_ADAPTER").is_ok_and(|value| value == "1")
+                    || std::env::var("MORF_TEST_ALLOW_WARP").is_ok_and(|value| value == "1")),
     )
 }
 
