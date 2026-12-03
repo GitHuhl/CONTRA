@@ -444,14 +444,8 @@ impl WindowThreadControl {
         Ok(())
     }
 
-    /// Showing needs no answer: a window thread still busy opening maps the
-    /// window when it reaches the queued request, so a timeout is not a
-    /// failure. A request that never reached the thread is.
     pub fn show(&self) -> Result<()> {
-        match self.request(WindowThreadRequest::Show) {
-            Err(PlatformError::RequestFromMainThreadFailed(RequestFailed::Timeout)) => Ok(()),
-            shown => shown,
-        }
+        self.request(WindowThreadRequest::Show)
     }
 
     pub fn hide(&self) -> Result<()> {
